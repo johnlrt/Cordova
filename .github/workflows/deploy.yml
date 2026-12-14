@@ -21,8 +21,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: bash scripts/config-check.sh
       - name: Verify immutable sha256 deployment target
+        env:
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
-          echo "${{ inputs.image_digest }}" | grep -qE '^sha256:[0-9a-f]{64}$'
+          echo "$IMAGE_DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$'
       - name: Execute release qualification gate
         run: make release-gate
       - name: Verify pre-deployment snapshot and single wallet writer invariant

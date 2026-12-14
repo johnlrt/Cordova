@@ -25,7 +25,7 @@ var (
 	ErrAlreadyTerminal      = errors.New("already_terminal")
 	ErrBillingCircuitClosed = errors.New("billing_circuit_closed")
 	ErrCorruptLedger        = errors.New("corrupt_ledger")
-	ErrInvalidAmount     = errors.New("invalid amount")
+	ErrInvalidAmount        = errors.New("invalid amount")
 )
 
 func addMoney(a, b types.Money) (types.Money, error) {

@@ -947,9 +947,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				},
 			})
 			if claimDev {
-				go func(nid string) {
-					_, _ = antifraud.QuarantineAndHoldNode(context.Background(), s.Store, s.Router, s.Hub, bus, nid, "system:t01", "t01_claim_deviation", s.Store.Now())
-				}(chosenNode)
+				qCtx := context.WithoutCancel(r.Context())
+				go func(baseCtx context.Context, nid string) {
+					qRunCtx, qCancel := context.WithTimeout(baseCtx, 10*time.Second)
+					defer qCancel()
+					_, _ = antifraud.QuarantineAndHoldNode(qRunCtx, s.Store, s.Router, s.Hub, bus, nid, "system:t01", "t01_claim_deviation", s.Store.Now())
+				}(qCtx, chosenNode)
 			}
 			if billable {
 				_ = s.Store.WithLock(func(tx *store.Tx) error {

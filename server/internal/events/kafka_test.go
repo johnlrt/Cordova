@@ -194,3 +194,27 @@ func TestFranzGoLiveKafkaRoundTrip(t *testing.T) {
 		t.Fatalf("did not consume published event %s from live Kafka 4.0.0", env.EventID)
 	}
 }
+
+func TestFranzConfigFromEnvReadsSecretFileAndTLSCA(t *testing.T) {
+	dir := t.TempDir()
+	passFile := dir + "/kafka_sasl_pass"
+	if err := os.WriteFile(passFile, []byte("super-secret-sasl\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	caFile := dir + "/kafka-ca.crt"
+	if err := os.WriteFile(caFile, []byte("-----BEGIN CERTIFICATE-----\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KAFKA_SASL_USER", "cordova-publisher")
+	t.Setenv("KAFKA_SASL_PASSWORD", "")
+	t.Setenv("KAFKA_SASL_PASSWORD_FILE", passFile)
+	t.Setenv("KAFKA_TLS_CA", caFile)
+
+	cfg, err := events.FranzConfigFromEnv([]string{"kafka:9092"})
+	if err != nil {
+		t.Fatalf("FranzConfigFromEnv failed: %v", err)
+	}
+	if cfg.SASLUser != "cordova-publisher" || cfg.SASLPassword != "super-secret-sasl" || cfg.TLSCAFile != caFile {
+		t.Fatalf("unexpected FranzConfig: %+v", cfg)
+	}
+}

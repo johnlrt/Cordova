@@ -54,12 +54,11 @@ func main() {
 	log.Println("cordova-ranker worker started")
 
 	if len(brokers) > 0 {
-		cons, err := events.NewConsumer(events.FranzConfig{
-			Brokers:      brokers,
-			SASLUser:     os.Getenv("KAFKA_SASL_USER"),
-			SASLPassword: os.Getenv("KAFKA_SASL_PASSWORD"),
-			TLSCAFile:    os.Getenv("KAFKA_TLS_CA"),
-		}, "ranker-v1", events.TopicNodeEvents)
+		cfg, err := events.FranzConfigFromEnv(brokers)
+		if err != nil {
+			log.Fatalf("kafka config: %v", err)
+		}
+		cons, err := events.NewConsumer(cfg, "ranker-v1", events.TopicNodeEvents)
 		if err != nil {
 			log.Fatalf("kafka consumer init: %v", err)
 		}

@@ -283,16 +283,16 @@ type SessionView struct {
 }
 
 type ModelDefinition struct {
-	ID                          string `json:"id"`
-	Object                      string `json:"object"`
-	Created                     int64  `json:"created"`
-	OwnedBy                     string `json:"owned_by"`
-	ContextTokens               int    `json:"context_tokens"`
-	MaxOutputTokens             int    `json:"max_output_tokens"`
-	InputRatePiconeroPerMillion Money  `json:"input_rate_piconero_per_million"`
-	OutputRatePiconeroPerMillion Money `json:"output_rate_piconero_per_million"`
-	OwnerShareBps               int    `json:"owner_share_bps"`
-	PriceVersion                string `json:"price_version"`
+	ID                           string `json:"id"`
+	Object                       string `json:"object"`
+	Created                      int64  `json:"created"`
+	OwnedBy                      string `json:"owned_by"`
+	ContextTokens                int    `json:"context_tokens"`
+	MaxOutputTokens              int    `json:"max_output_tokens"`
+	InputRatePiconeroPerMillion  Money  `json:"input_rate_piconero_per_million"`
+	OutputRatePiconeroPerMillion Money  `json:"output_rate_piconero_per_million"`
+	OwnerShareBps                int    `json:"owner_share_bps"`
+	PriceVersion                 string `json:"price_version"`
 }
 
 type CatalogManifest struct {
@@ -312,17 +312,17 @@ type CatalogManifest struct {
 }
 
 type Model struct {
-	ID                          string `json:"id"`
-	Object                      string `json:"object"`
-	Created                     int64  `json:"created"`
-	OwnedBy                     string `json:"owned_by"`
-	ContextTokens               int    `json:"context_tokens"`
-	MaxOutputTokens             int    `json:"max_output_tokens"`
-	Availability                string `json:"availability"`
-	InputRatePiconeroPerMillion Money  `json:"input_rate_piconero_per_million"`
-	OutputRatePiconeroPerMillion Money `json:"output_rate_piconero_per_million"`
-	OwnerShareBps               int    `json:"owner_share_bps"`
-	PriceVersion                string `json:"price_version"`
+	ID                           string `json:"id"`
+	Object                       string `json:"object"`
+	Created                      int64  `json:"created"`
+	OwnedBy                      string `json:"owned_by"`
+	ContextTokens                int    `json:"context_tokens"`
+	MaxOutputTokens              int    `json:"max_output_tokens"`
+	Availability                 string `json:"availability"`
+	InputRatePiconeroPerMillion  Money  `json:"input_rate_piconero_per_million"`
+	OutputRatePiconeroPerMillion Money  `json:"output_rate_piconero_per_million"`
+	OwnerShareBps                int    `json:"owner_share_bps"`
+	PriceVersion                 string `json:"price_version"`
 }
 
 type ModelList struct {
@@ -362,22 +362,22 @@ type NodeModel struct {
 }
 
 type Node struct {
-	ID                       string      `json:"id"`
-	Name                     string      `json:"name"`
-	Status                   string      `json:"status"`
-	Rank                     *int        `json:"rank"`
-	RankUpdatedAt            *string     `json:"rank_updated_at"`
-	Hardware                 *Hardware   `json:"hardware"`
-	VerifiedCapacityBytes    *uint64     `json:"verified_capacity_bytes"`
-	MeasuredTokensPerSecond  *float64    `json:"measured_tokens_per_second"`
-	LatencyMS                *uint64     `json:"latency_ms"`
-	UptimeRatio              *float64    `json:"uptime_ratio"`
-	SuccessRatio             *float64    `json:"success_ratio"`
-	LastSeenAt               *string     `json:"last_seen_at"`
-	Models                   []NodeModel `json:"models"`
-	EarningsPendingPiconero  *Money      `json:"earnings_pending_piconero"`
-	EarningsAvailablePiconero *Money     `json:"earnings_available_piconero"`
-	HoldUntil                *string     `json:"hold_until"`
+	ID                        string      `json:"id"`
+	Name                      string      `json:"name"`
+	Status                    string      `json:"status"`
+	Rank                      *int        `json:"rank"`
+	RankUpdatedAt             *string     `json:"rank_updated_at"`
+	Hardware                  *Hardware   `json:"hardware"`
+	VerifiedCapacityBytes     *uint64     `json:"verified_capacity_bytes"`
+	MeasuredTokensPerSecond   *float64    `json:"measured_tokens_per_second"`
+	LatencyMS                 *uint64     `json:"latency_ms"`
+	UptimeRatio               *float64    `json:"uptime_ratio"`
+	SuccessRatio              *float64    `json:"success_ratio"`
+	LastSeenAt                *string     `json:"last_seen_at"`
+	Models                    []NodeModel `json:"models"`
+	EarningsPendingPiconero   *Money      `json:"earnings_pending_piconero"`
+	EarningsAvailablePiconero *Money      `json:"earnings_available_piconero"`
+	HoldUntil                 *string     `json:"hold_until"`
 }
 
 type NodePage struct {
@@ -434,11 +434,11 @@ type LedgerPage struct {
 }
 
 type PayoutSettings struct {
-	Address        *string `json:"address"`
-	Network        string  `json:"network"`
-	MinimumPiconero Money  `json:"minimum_piconero"`
-	ChangedAt      *string `json:"changed_at"`
-	EligibleAfter  *string `json:"eligible_after"`
+	Address         *string `json:"address"`
+	Network         string  `json:"network"`
+	MinimumPiconero Money   `json:"minimum_piconero"`
+	ChangedAt       *string `json:"changed_at"`
+	EligibleAfter   *string `json:"eligible_after"`
 }
 
 type Payout struct {
@@ -631,17 +631,17 @@ type WsInferenceParameters struct {
 }
 
 type WsInferenceStartPayload struct {
-	AttemptID           string                `json:"attempt_id"`
-	LeaseID             string                `json:"lease_id"`
-	ModelID             string                `json:"model_id"`
-	CatalogVersion      string                `json:"catalog_version"`
-	InputTokenIDs       []int                 `json:"input_token_ids"`
-	InputTokens         int                   `json:"input_tokens"`
-	TokenizationVerified bool                 `json:"tokenization_verified"`
-	MaxTokens           int                   `json:"max_tokens"`
-	Parameters          WsInferenceParameters `json:"parameters"`
-	DeadlineAt          string                `json:"deadline_at"`
-	Kind                string                `json:"kind"`
+	AttemptID            string                `json:"attempt_id"`
+	LeaseID              string                `json:"lease_id"`
+	ModelID              string                `json:"model_id"`
+	CatalogVersion       string                `json:"catalog_version"`
+	InputTokenIDs        []int                 `json:"input_token_ids"`
+	InputTokens          int                   `json:"input_tokens"`
+	TokenizationVerified bool                  `json:"tokenization_verified"`
+	MaxTokens            int                   `json:"max_tokens"`
+	Parameters           WsInferenceParameters `json:"parameters"`
+	DeadlineAt           string                `json:"deadline_at"`
+	Kind                 string                `json:"kind"`
 }
 
 type WsAttemptLeasePayload struct {
@@ -704,10 +704,10 @@ type WsBenchmarkSlotResult struct {
 }
 
 type WsBenchmarkResultPayload struct {
-	BenchmarkID            string                  `json:"benchmark_id"`
-	Slots                  []WsBenchmarkSlotResult `json:"slots"`
-	ReportedPeakVRAMBytes  uint64                  `json:"reported_peak_vram_bytes"`
-	CompletedSlots         int                     `json:"completed_slots"`
+	BenchmarkID           string                  `json:"benchmark_id"`
+	Slots                 []WsBenchmarkSlotResult `json:"slots"`
+	ReportedPeakVRAMBytes uint64                  `json:"reported_peak_vram_bytes"`
+	CompletedSlots        int                     `json:"completed_slots"`
 }
 
 type WsDrainPayload struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sort"
 	"strconv"
@@ -612,7 +613,7 @@ func (r *Router) onNodeStateChange(nodeID, sessionID, ownerID, status string, mo
 					rank = *rec.Rank
 				}
 				if rec.LatencyMS != nil && *rec.LatencyMS > 0 {
-					p50MS = int64(*rec.LatencyMS)
+					p50MS = clampLatencyMS(*rec.LatencyMS)
 				}
 				storeModels = rec.Models
 			}
@@ -623,6 +624,13 @@ func (r *Router) onNodeStateChange(nodeID, sessionID, ownerID, status string, mo
 		models = storeModels
 	}
 	_ = r.leases.SyncNodeSession(ctx, nodeID, sessionID, ownerID, status, rank, p50MS, models, 5*time.Minute)
+}
+
+func clampLatencyMS(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
 }
 
 type nodeCandidate struct {
@@ -694,7 +702,7 @@ func (r *Router) syncNodeFromStore(ctx context.Context, nodeID, sessionID, reqMo
 	}
 	p50 := int64(10000)
 	if recCopy.LatencyMS != nil && *recCopy.LatencyMS > 0 {
-		p50 = int64(*recCopy.LatencyMS)
+		p50 = clampLatencyMS(*recCopy.LatencyMS)
 	}
 	models := recCopy.Models
 	if implicitLegacy && len(models) == 0 {
@@ -753,7 +761,7 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 			}
 			p50 := int64(10000)
 			if rec.LatencyMS != nil && *rec.LatencyMS > 0 {
-				p50 = int64(*rec.LatencyMS)
+				p50 = clampLatencyMS(*rec.LatencyMS)
 			}
 			base := nodeCandidate{
 				nodeID:    nodeID,

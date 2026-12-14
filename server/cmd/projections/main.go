@@ -51,11 +51,9 @@ func main() {
 	log.Println("cordova-projections worker started")
 
 	if len(brokers) > 0 {
-		cfg := events.FranzConfig{
-			Brokers:      brokers,
-			SASLUser:     os.Getenv("KAFKA_SASL_USER"),
-			SASLPassword: os.Getenv("KAFKA_SASL_PASSWORD"),
-			TLSCAFile:    os.Getenv("KAFKA_TLS_CA"),
+		cfg, err := events.FranzConfigFromEnv(brokers)
+		if err != nil {
+			log.Fatalf("kafka config: %v", err)
 		}
 		var wg sync.WaitGroup
 		for _, topic := range []string{events.TopicAccountUsage, events.TopicNodeRank} {

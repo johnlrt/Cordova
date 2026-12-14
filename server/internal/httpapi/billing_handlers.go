@@ -73,33 +73,57 @@ func (s *Server) handleBillingAddress(w http.ResponseWriter, r *http.Request) {
 	now := s.Store.Now()
 	var addr string
 	var createdAt time.Time
-	err = s.Store.WithLock(func(tx *store.Tx) error {
+	var found bool
+	err = s.Store.WithReadLock(func(tx *store.Tx) error {
 		acc := tx.Accounts[ses.AccountID]
 		if acc == nil {
 			return store.ErrNotFound
 		}
-		if acc.DepositAddress == "" {
-			if !s.DevMode || s.Wallet == nil {
-				return store.ErrConflict
+		if acc.DepositAddress != "" {
+			found = true
+			addr = acc.DepositAddress
+			if acc.DepositAddrCreatedAt != nil {
+				createdAt = *acc.DepositAddrCreatedAt
+			} else {
+				createdAt = now
 			}
-			a, err := s.Wallet.CreateSubaddress(acc.ID)
-			if err != nil {
-				return err
-			}
-			acc.DepositAddress = a
-			acc.DepositAddrCreatedAt = &now
-		}
-		addr = acc.DepositAddress
-		if acc.DepositAddrCreatedAt != nil {
-			createdAt = *acc.DepositAddrCreatedAt
-		} else {
-			createdAt = now
 		}
 		return nil
 	})
 	if err != nil {
 		writeErr(w, r, contracts.ErrCodeWalletUnavailable, "deposit subaddress not yet allocated by payments service", nil)
 		return
+	}
+	if !found {
+		if !s.DevMode || s.Wallet == nil {
+			writeErr(w, r, contracts.ErrCodeWalletUnavailable, "deposit subaddress not yet allocated by payments service", nil)
+			return
+		}
+		err = s.Store.WithLock(func(tx *store.Tx) error {
+			acc := tx.Accounts[ses.AccountID]
+			if acc == nil {
+				return store.ErrNotFound
+			}
+			if acc.DepositAddress == "" {
+				a, err := s.Wallet.CreateSubaddress(acc.ID)
+				if err != nil {
+					return err
+				}
+				acc.DepositAddress = a
+				acc.DepositAddrCreatedAt = &now
+			}
+			addr = acc.DepositAddress
+			if acc.DepositAddrCreatedAt != nil {
+				createdAt = *acc.DepositAddrCreatedAt
+			} else {
+				createdAt = now
+			}
+			return nil
+		})
+		if err != nil {
+			writeErr(w, r, contracts.ErrCodeWalletUnavailable, "deposit subaddress not yet allocated by payments service", nil)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, types.DepositAddress{
 		Address:               addr,

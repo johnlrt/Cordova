@@ -39,25 +39,26 @@ done
 echo "==> [2/5] Seeding coherent C7 financial ledger state on source Redis"
 (cd "$ROOT/server" && RESTORE_DRILL_SEED_ADDR="127.0.0.1:${SRC_PORT}" go test -count=1 -v ./internal/recovery -run TestRestoreDrillSeedAndVerify)
 
-echo "==> [3/5] Running encrypted coherent backup (infra/backup/snapshot.sh)"
+echo "==> [3/5] Running encrypted coherent backup via real restic (infra/backup/snapshot.sh)"
 if command -v restic >/dev/null 2>&1; then
-  RESTIC_TOOL="restic"
+  RESTIC_TOOL="restic (host)"
 else
-  RESTIC_TOOL="openssl-aes-256-cbc-pbkdf2 (restic binary unavailable on VM)"
+  RESTIC_TOOL="restic (docker: restic/restic:0.17.3)"
 fi
+RESTIC_REPO="$TMP/restic-repo"
+mkdir -p "$RESTIC_REPO"
 T_SNAP_START="$(date +%s)"
-REDIS_CONTAINER="$SRC_NAME" BACKUP_ENC_PASSPHRASE="drill-secret-passphrase" \
+REDIS_CONTAINER="$SRC_NAME" RESTIC_REPOSITORY="$RESTIC_REPO" RESTIC_PASSWORD="drill-secret-passphrase" RESTIC_AUTO_INIT=1 \
   bash "$ROOT/infra/backup/snapshot.sh" "$TMP/backups"
-ENC_ARCHIVE="$(ls -1 "$TMP"/backups/cordova-snapshot-*.tar.gz.enc | head -n1)"
-test -f "$ENC_ARCHIVE"
 
-echo "==> [4/5] Destroying source Redis & staging verified restore into fresh container"
+echo "==> [4/5] Destroying source Redis & staging verified restore via real restic into fresh container"
 docker rm -f "$SRC_NAME" >/dev/null
 T_RESTORE_START="$(date +%s)"
+SNAP_SEC="$((T_RESTORE_START - T_SNAP_START))"
 mkdir -p "$TMP/restored" "$TMP/redis-dst-data"
-chmod 777 "$TMP/redis-dst-data"
-BACKUP_ENC_PASSPHRASE="drill-secret-passphrase" \
-  bash "$ROOT/infra/backup/restore.sh" "$ENC_ARCHIVE" "$TMP/restored"
+chmod 755 "$TMP/redis-dst-data"
+RESTIC_REPOSITORY="$RESTIC_REPO" RESTIC_PASSWORD="drill-secret-passphrase" \
+  bash "$ROOT/infra/backup/restore.sh" "restic:latest" "$TMP/restored"
 cp "$TMP/restored/dump.rdb" "$TMP/redis-dst-data/dump.rdb"
 chmod 644 "$TMP/redis-dst-data/dump.rdb"
 
@@ -82,4 +83,4 @@ echo "==> [5/5] Verifying schema version, ledger hash chain & exact money conser
 T_DONE="$(date +%s)"
 
 RTO="$((T_DONE - T_RESTORE_START))"
-echo "PASS: restore-drill complete (encryption=$RESTIC_TOOL, observed_rto=${RTO}s, rpo=0_ops_from_coherent_snapshot)"
+echo "PASS: restore-drill complete (encryption=$RESTIC_TOOL, snap_time=${SNAP_SEC}s, observed_rto=${RTO}s, rpo=0_ops_from_coherent_snapshot)"

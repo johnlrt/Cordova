@@ -39,12 +39,12 @@ type BenchmarkChallenge struct {
 }
 
 type BenchmarkOutcome struct {
-	Passed                bool
-	Disqualified          bool
-	VerifiedTPS           float64
-	CalibratedMaxSlots    int
-	SafeCapacityBytes     uint64
-	FailureReason         string
+	Passed             bool
+	Disqualified       bool
+	VerifiedTPS        float64
+	CalibratedMaxSlots int
+	SafeCapacityBytes  uint64
+	FailureReason      string
 }
 
 // BenchmarkTracker evaluates C6 capacity/speed benchmarks using server-measured timings & token counts,
@@ -53,8 +53,8 @@ type BenchmarkTracker struct {
 	st  store.Store
 	bus events.Bus
 
-	mu            sync.Mutex
-	consecFails   map[string]int // nodeID:modelID -> consecutive failure count
+	mu          sync.Mutex
+	consecFails map[string]int // nodeID:modelID -> consecutive failure count
 }
 
 func NewBenchmarkTracker(st store.Store, bus events.Bus) *BenchmarkTracker {
@@ -132,9 +132,8 @@ func (b *BenchmarkTracker) RecordResult(
 		out.Passed = true
 		slots := completedSlots
 		if estimatedPerSlotBytes > 0 && safeCap > 0 {
-			byMem := int(safeCap / estimatedPerSlotBytes)
-			if byMem < slots {
-				slots = byMem
+			if q := safeCap / estimatedPerSlotBytes; q <= math.MaxInt && int(q) < slots {
+				slots = int(q)
 			}
 		}
 		if slots < 1 {

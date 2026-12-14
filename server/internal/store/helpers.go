@@ -264,4 +264,3 @@ func RecordEarningLot(ctx context.Context, st Store, lot *EarningLot) error {
 		return nil
 	})
 }
-

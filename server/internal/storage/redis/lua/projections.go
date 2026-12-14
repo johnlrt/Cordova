@@ -40,8 +40,9 @@ end
 // and consumer-offset:<group>:<topic>:<partition>, deduplicating repeated offsets and rejecting stale sequences.
 // KEYS: [1]=offsetKey, [2]=rankKey, [3]=winKey
 // ARGV: [1]=offsetStr, [2]=sessionID, [3]=seqStr, [4]=newRank, [5]=formulaVer, [6]=updatedAt,
-//       [7]=benchmarked, [8]=quarantined, [9]=capBytes, [10]=tps, [11]=upConn, [12]=upExp,
-//       [13]=p50MS, [14]=succAtt, [15]=finAtt, [16]=succInc, [17]=finInc, [18]=latMS, [19]=hbInc
+//
+//	[7]=benchmarked, [8]=quarantined, [9]=capBytes, [10]=tps, [11]=upConn, [12]=upExp,
+//	[13]=p50MS, [14]=succAtt, [15]=finAtt, [16]=succInc, [17]=finInc, [18]=latMS, [19]=hbInc
 var ApplyNodeRankEventScript = redis.NewScript(`
 local offsetKey, rankKey, winKey = KEYS[1], KEYS[2], KEYS[3]
 local offsetVal = tonumber(ARGV[1])
@@ -110,8 +111,9 @@ return {1, newRank}
 // appends an invalidation record to live:<account>, and records consumer-offset:* in one script.
 // KEYS: [1]=offsetKey, [2]=analyticsKey, [3]=liveKey, [4]=liveAccountsSet, [5]=revHashKey
 // ARGV: [1]=offsetStr, [2]=accountID, [3]=topic, [4]=resourceID, [5]=eventID,
-//       [6]=updateAnalytics("1"/"0"), [7]=isSuccess("1"/"0"), [8]=isFailure("1"/"0"),
-//       [9]=inTokens, [10]=outTokens, [11]=spendPiconero, [12]=latencyMS, [13]=nowISO
+//
+//	[6]=updateAnalytics("1"/"0"), [7]=isSuccess("1"/"0"), [8]=isFailure("1"/"0"),
+//	[9]=inTokens, [10]=outTokens, [11]=spendPiconero, [12]=latencyMS, [13]=nowISO
 var ApplyUsageProjectionScript = redis.NewScript(luaStringDecAdd + `
 local offsetKey, analyticsKey, liveKey, liveSetKey, revKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local offsetVal = tonumber(ARGV[1])

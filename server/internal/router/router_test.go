@@ -467,14 +467,14 @@ func TestTier4BackgroundDownloadDedupAndTier5NoCapacityHTTP(t *testing.T) {
 		vh := authCfg.HashWithPepper(apiSecret)
 		tx.KeyHashIndex[vh] = kid
 		tx.APIKeys[kid] = &store.APIKeyRecord{
-			ID:          kid,
-			AccountID:   accID,
-			Name:        "test",
+			ID:           kid,
+			AccountID:    accID,
+			Name:         "test",
 			Prefix:       apiSecret[:12],
 			VerifierHash: vh,
 			Permissions:  []string{"chat:write"},
 			ModelIDs:     []string{modelID},
-			CreatedAt:   now,
+			CreatedAt:    now,
 		}
 		return nil
 	})

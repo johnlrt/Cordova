@@ -47,9 +47,28 @@ echo
 echo "=================================================================="
 echo "External / Host Capability Honest Inventory"
 echo "=================================================================="
+GOPATH_BIN=""
+if command -v go >/dev/null 2>&1; then
+  GOPATH_DIR="$(go env GOPATH 2>/dev/null || true)"
+  if [ -n "$GOPATH_DIR" ]; then
+    GOPATH_BIN="$GOPATH_DIR/bin"
+  fi
+fi
+TOOL_PATH="$PATH"
+for candidate in "$GOPATH_BIN" "${CARGO_HOME:-$HOME/.cargo}/bin" "$HOME/.cargo/bin" "/opt/cargo/bin"; do
+  if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+    TOOL_PATH="$TOOL_PATH:$candidate"
+  fi
+done
+DOCKER_READY=0
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  DOCKER_READY=1
+fi
 for tool in restic shellcheck hadolint actionlint gosec govulncheck trivy cosign syft cargo-audit; do
-  if command -v "$tool" >/dev/null 2>&1; then
+  if PATH="$TOOL_PATH" command -v "$tool" >/dev/null 2>&1; then
     echo "TOOL PRESENT: $tool"
+  elif [ "$DOCKER_READY" -eq 1 ] && { [ "$tool" = "restic" ] || [ "$tool" = "hadolint" ] || [ "$tool" = "trivy" ]; }; then
+    echo "TOOL PRESENT: $tool (Docker)"
   else
     echo "UNAVAILABLE (CI-only / not installed on VM): $tool"
   fi
@@ -63,7 +82,31 @@ fi
 if [ "${LOAD_DURATION:-15s}" != "3600s" ]; then
   echo "UNAVAILABLE: full 1-hour sustained pilot soak (executed shortened soak LOAD_DURATION=${LOAD_DURATION:-15s})"
 fi
-echo "UNAVAILABLE: native Firefox/WebKit browsers, Windows x86_64 & macOS hosts (executed Chromium Linux + CI matrix)"
+PW_ENGINES=()
+PW_MISSING=()
+for engine in chromium firefox webkit; do
+  pw_found=0
+  for dir in "${PLAYWRIGHT_BROWSERS_PATH:-}" "$HOME/.cache/ms-playwright" "/opt/ms-playwright"; do
+    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+      continue
+    fi
+    if compgen -G "$dir/${engine}-*" >/dev/null; then
+      pw_found=1
+      break
+    fi
+  done
+  if [ "$pw_found" -eq 1 ]; then
+    PW_ENGINES+=("$engine")
+  else
+    PW_MISSING+=("$engine")
+  fi
+done
+if [ "${#PW_MISSING[@]}" -eq 0 ]; then
+  echo "BROWSERS PRESENT (Playwright): ${PW_ENGINES[*]}"
+else
+  echo "UNAVAILABLE: Playwright ${PW_MISSING[*]} (executed ${PW_ENGINES[*]:-none} Linux)"
+fi
+echo "UNAVAILABLE: Windows x86_64 & macOS hosts (executed Linux x86_64 + CI matrix)"
 
 echo
 echo "=================================================================="

@@ -720,4 +720,3 @@ redis.call("HSET", opKey, "op_id", opID, "kind", "reorg_reversal", "success", "1
 redis.call("XADD", outboxKey, "*", "op_id", opID, "kind", "reorg_reversal", "ref_id", refID, "amount", depositD, "ts", now)
 return {1, "ok"}
 `)
-

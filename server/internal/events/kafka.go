@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
@@ -30,23 +31,23 @@ var (
 )
 
 var forbiddenEventKeys = map[string]bool{
-	"prompt":         true,
-	"prompts":        true,
-	"messages":       true,
-	"content":        true,
-	"output":         true,
-	"output_text":    true,
-	"response_text":  true,
-	"token_ids":      true,
+	"prompt":          true,
+	"prompts":         true,
+	"messages":        true,
+	"content":         true,
+	"output":          true,
+	"output_text":     true,
+	"response_text":   true,
+	"token_ids":       true,
 	"input_token_ids": true,
-	"delta":          true,
-	"authorization":  true,
-	"password":       true,
-	"recovery_codes": true,
-	"private_key":    true,
-	"spend_key":      true,
-	"tx_metadata":    true,
-	"secret":         true,
+	"delta":           true,
+	"authorization":   true,
+	"password":        true,
+	"recovery_codes":  true,
+	"private_key":     true,
+	"spend_key":       true,
+	"tx_metadata":     true,
+	"secret":          true,
 }
 
 // EventEnvelope implements the C7 Kafka JSON envelope:
@@ -230,13 +231,26 @@ type FranzBus struct {
 	client *kgo.Client
 }
 
-func NewKafkaBus(brokers []string) (*FranzBus, error) {
-	return NewFranzBus(FranzConfig{
+// FranzConfigFromEnv builds FranzConfig from KAFKA_SASL_USER, KAFKA_SASL_PASSWORD/_FILE, and KAFKA_TLS_CA.
+func FranzConfigFromEnv(brokers []string) (FranzConfig, error) {
+	saslPass, err := auth.ReadSecretEnv("KAFKA_SASL_PASSWORD")
+	if err != nil {
+		return FranzConfig{}, err
+	}
+	return FranzConfig{
 		Brokers:      brokers,
-		SASLUser:     os.Getenv("KAFKA_SASL_USER"),
-		SASLPassword: os.Getenv("KAFKA_SASL_PASSWORD"),
-		TLSCAFile:    os.Getenv("KAFKA_TLS_CA"),
-	})
+		SASLUser:     strings.TrimSpace(os.Getenv("KAFKA_SASL_USER")),
+		SASLPassword: saslPass,
+		TLSCAFile:    strings.TrimSpace(os.Getenv("KAFKA_TLS_CA")),
+	}, nil
+}
+
+func NewKafkaBus(brokers []string) (*FranzBus, error) {
+	cfg, err := FranzConfigFromEnv(brokers)
+	if err != nil {
+		return nil, err
+	}
+	return NewFranzBus(cfg)
 }
 
 func NewFranzBus(cfg FranzConfig) (*FranzBus, error) {
@@ -331,12 +345,11 @@ func (c *Consumer) Close() {
 
 // EnsureTopics creates C7 topics if absent when auto-topic creation is disabled.
 func EnsureTopics(ctx context.Context, brokers []string, partitions int32, replicationFactor int16) error {
-	bus, err := NewFranzBus(FranzConfig{
-		Brokers:      brokers,
-		SASLUser:     os.Getenv("KAFKA_SASL_USER"),
-		SASLPassword: os.Getenv("KAFKA_SASL_PASSWORD"),
-		TLSCAFile:    os.Getenv("KAFKA_TLS_CA"),
-	})
+	cfg, err := FranzConfigFromEnv(brokers)
+	if err != nil {
+		return err
+	}
+	bus, err := NewFranzBus(cfg)
 	if err != nil {
 		return err
 	}

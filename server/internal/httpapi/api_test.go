@@ -20,6 +20,7 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
 	"github.com/johnlrt/deliciouscow/server/internal/wallet"
+	"github.com/johnlrt/deliciouscow/server/internal/worker"
 	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
 
@@ -157,7 +158,9 @@ func enrollAndConnectNode(t *testing.T, ts *httptest.Server, client *http.Client
 	resp.Body.Close()
 
 	resp = postJSON(t, &http.Client{}, ts.URL+"/api/node/auth/challenge", "", "", map[string]any{"node_id": tokResp.NodeID})
-	var chal struct{ Nonce string `json:"nonce"` }
+	var chal struct {
+		Nonce string `json:"nonce"`
+	}
 	_ = json.NewDecoder(resp.Body).Decode(&chal)
 	resp.Body.Close()
 
@@ -168,7 +171,9 @@ func enrollAndConnectNode(t *testing.T, ts *httptest.Server, client *http.Client
 	if resp.StatusCode != 200 {
 		t.Fatalf("node auth token status=%d", resp.StatusCode)
 	}
-	var authTok struct{ AccessToken string `json:"access_token"` }
+	var authTok struct {
+		AccessToken string `json:"access_token"`
+	}
 	_ = json.NewDecoder(resp.Body).Decode(&authTok)
 	resp.Body.Close()
 
@@ -750,6 +755,140 @@ func TestPerChunkOutputLimitEnforcedBeforeEmit(t *testing.T) {
 	case <-cancelAck:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected node cancel on max_tokens overflow")
+	}
+}
+
+func TestProdBillingAddressAllocatedByPaymentsWorker(t *testing.T) {
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := tokenizer.DefaultCatalog()
+	hub := ws.NewHub(st, authCfg, cat)
+	// Prod configuration: DevMode=false, Wallet=nil (gateway never accesses monero-wallet-rpc).
+	srv := httpapi.NewServer(st, authCfg, tokenizer.SimpleEstimator{}, nil, hub, cat, false, "")
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	regResp := postJSON(t, client, ts.URL+"/api/auth/register", "", "", map[string]any{
+		"username":               "produser",
+		"password":               "correcthorsebatterystaple",
+		"privacy_notice_version": contracts.PrivacyNoticeVersion,
+	})
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("register status=%d", regResp.StatusCode)
+	}
+	var reg types.SessionView
+	if err := json.NewDecoder(regResp.Body).Decode(&reg); err != nil {
+		t.Fatal(err)
+	}
+	regResp.Body.Close()
+
+	// Before payments worker allocates a subaddress, gateway returns 503 wallet_unavailable.
+	addrResp, err := client.Get(ts.URL + "/api/billing/address")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addrResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 before payments allocation, got %d", addrResp.StatusCode)
+	}
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(addrResp.Body).Decode(&errBody); err != nil {
+		t.Fatal(err)
+	}
+	addrResp.Body.Close()
+	if errBody.Error.Code != contracts.ErrCodeWalletUnavailable {
+		t.Fatalf("expected error code %q, got %q", contracts.ErrCodeWalletUnavailable, errBody.Error.Code)
+	}
+
+	mw := wallet.NewMockWallet("stagenet")
+	var addrs []wallet.SubaddressEntry
+	var createCalls, storeCalls int
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "get_address":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result":  map[string]any{"addresses": addrs},
+			})
+		case "create_address":
+			createCalls++
+			label, _ := req.Params["label"].(string)
+			a, _ := mw.CreateSubaddress(label)
+			idx := uint32(len(addrs) + 1)
+			addrs = append(addrs, wallet.SubaddressEntry{Address: a, AddressIndex: idx, Label: label})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result":  map[string]any{"address": a, "address_index": idx},
+			})
+		case "store":
+			storeCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result":  map[string]any{},
+			})
+		default:
+			http.Error(w, "unexpected rpc method", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(rpcSrv.Close)
+
+	rpc := wallet.NewMoneroRPCWallet(rpcSrv.URL, "stagenet")
+	alloc, err := worker.AllocateDepositSubaddresses(context.Background(), st, rpc)
+	if err != nil {
+		t.Fatalf("AllocateDepositSubaddresses failed: %v", err)
+	}
+	if alloc != 1 || createCalls != 1 || storeCalls < 1 {
+		t.Fatalf("unexpected allocation counts: alloc=%d create=%d store=%d", alloc, createCalls, storeCalls)
+	}
+	expectedAddr, _ := mw.CreateSubaddress(reg.Account.ID)
+
+	addrResp2, err := client.Get(ts.URL + "/api/billing/address")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addrResp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after payments allocation, got %d", addrResp2.StatusCode)
+	}
+	var got types.DepositAddress
+	if err := json.NewDecoder(addrResp2.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	addrResp2.Body.Close()
+	if got.Address != expectedAddr || got.Network != "stagenet" || got.ConfirmationsRequired != 10 || got.URI != "monero:"+expectedAddr || got.CreatedAt == "" {
+		t.Fatalf("unexpected DepositAddress payload: %+v", got)
+	}
+
+	// Second worker pass must be idempotent without calling create_address again.
+	alloc2, err := worker.AllocateDepositSubaddresses(context.Background(), st, rpc)
+	if err != nil || alloc2 != 0 || createCalls != 1 {
+		t.Fatalf("second worker pass not idempotent: alloc=%d create=%d err=%v", alloc2, createCalls, err)
+	}
+	addrResp3, err := client.Get(ts.URL + "/api/billing/address")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got3 types.DepositAddress
+	_ = json.NewDecoder(addrResp3.Body).Decode(&got3)
+	addrResp3.Body.Close()
+	if addrResp3.StatusCode != http.StatusOK || got3.Address != expectedAddr {
+		t.Fatalf("expected identical 200 address after repeat worker pass, status=%d got=%+v", addrResp3.StatusCode, got3)
 	}
 }
 

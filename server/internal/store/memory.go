@@ -72,34 +72,80 @@ func NewMemoryStore(snapPath string, clock func() time.Time) (*MemoryStore, erro
 }
 
 func (s *MemoryStore) ensureMaps(t *Tx) {
-	if t.Accounts == nil { t.Accounts = make(map[string]*Account) }
-	if t.UsernameIndex == nil { t.UsernameIndex = make(map[string]string) }
-	if t.Sessions == nil { t.Sessions = make(map[string]*Session) }
-	if t.StepUpTokens == nil { t.StepUpTokens = make(map[string]*StepUpToken) }
-	if t.LiveTickets == nil { t.LiveTickets = make(map[string]*LiveTicket) }
-	if t.UsedTOTPSteps == nil { t.UsedTOTPSteps = make(map[string]int64) }
-	if t.APIKeys == nil { t.APIKeys = make(map[string]*APIKeyRecord) }
-	if t.KeyHashIndex == nil { t.KeyHashIndex = make(map[string]string) }
-	if t.Enrollments == nil { t.Enrollments = make(map[string]*Enrollment) }
-	if t.UserCodeIndex == nil { t.UserCodeIndex = make(map[string]string) }
-	if t.DeviceCodeIdx == nil { t.DeviceCodeIdx = make(map[string]string) }
-	if t.Nodes == nil { t.Nodes = make(map[string]*NodeRecord) }
-	if t.NodeChallenges == nil { t.NodeChallenges = make(map[string]*NodeChallenge) }
-	if t.UsedJTIs == nil { t.UsedJTIs = make(map[string]time.Time) }
-	if t.Tombstones == nil { t.Tombstones = make(map[string]*OperationTombstone) }
-	if t.EarningLots == nil { t.EarningLots = make(map[string]*EarningLot) }
-	if t.Holds == nil { t.Holds = make(map[string]*HoldRecord) }
-	if t.ActiveRequests == nil { t.ActiveRequests = make(map[string]*ActiveRequest) }
-	if t.ReqTerminals == nil { t.ReqTerminals = make(map[string]string) }
-	if t.Idempotency == nil { t.Idempotency = make(map[string]*IdempotencyRecord) }
-	if t.Controls == nil { t.Controls = make(map[string]string) }
+	if t.Accounts == nil {
+		t.Accounts = make(map[string]*Account)
+	}
+	if t.UsernameIndex == nil {
+		t.UsernameIndex = make(map[string]string)
+	}
+	if t.Sessions == nil {
+		t.Sessions = make(map[string]*Session)
+	}
+	if t.StepUpTokens == nil {
+		t.StepUpTokens = make(map[string]*StepUpToken)
+	}
+	if t.LiveTickets == nil {
+		t.LiveTickets = make(map[string]*LiveTicket)
+	}
+	if t.UsedTOTPSteps == nil {
+		t.UsedTOTPSteps = make(map[string]int64)
+	}
+	if t.APIKeys == nil {
+		t.APIKeys = make(map[string]*APIKeyRecord)
+	}
+	if t.KeyHashIndex == nil {
+		t.KeyHashIndex = make(map[string]string)
+	}
+	if t.Enrollments == nil {
+		t.Enrollments = make(map[string]*Enrollment)
+	}
+	if t.UserCodeIndex == nil {
+		t.UserCodeIndex = make(map[string]string)
+	}
+	if t.DeviceCodeIdx == nil {
+		t.DeviceCodeIdx = make(map[string]string)
+	}
+	if t.Nodes == nil {
+		t.Nodes = make(map[string]*NodeRecord)
+	}
+	if t.NodeChallenges == nil {
+		t.NodeChallenges = make(map[string]*NodeChallenge)
+	}
+	if t.UsedJTIs == nil {
+		t.UsedJTIs = make(map[string]time.Time)
+	}
+	if t.Tombstones == nil {
+		t.Tombstones = make(map[string]*OperationTombstone)
+	}
+	if t.EarningLots == nil {
+		t.EarningLots = make(map[string]*EarningLot)
+	}
+	if t.Holds == nil {
+		t.Holds = make(map[string]*HoldRecord)
+	}
+	if t.ActiveRequests == nil {
+		t.ActiveRequests = make(map[string]*ActiveRequest)
+	}
+	if t.ReqTerminals == nil {
+		t.ReqTerminals = make(map[string]string)
+	}
+	if t.Idempotency == nil {
+		t.Idempotency = make(map[string]*IdempotencyRecord)
+	}
+	if t.Controls == nil {
+		t.Controls = make(map[string]string)
+	}
 	for _, dom := range []string{"billing", "payouts", "inference"} {
 		if t.Controls[dom] == "" {
 			t.Controls[dom] = "open"
 		}
 	}
-	if t.LiveEvents == nil { t.LiveEvents = make(map[string][]LiveEvent) }
-	if t.ResourceRev == nil { t.ResourceRev = make(map[string]int64) }
+	if t.LiveEvents == nil {
+		t.LiveEvents = make(map[string][]LiveEvent)
+	}
+	if t.ResourceRev == nil {
+		t.ResourceRev = make(map[string]int64)
+	}
 }
 
 func (s *MemoryStore) Now() time.Time {
@@ -126,7 +172,7 @@ func (s *MemoryStore) WithReadLock(fn func(tx *Tx) error) error {
 
 func (s *MemoryStore) persistLocked() error {
 	dir := filepath.Dir(s.snapPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(s.data, "", "  ")

@@ -991,7 +991,7 @@ func (h *Hub) ServeLiveWS(w http.ResponseWriter, r *http.Request) {
 			validTopics := len(p.Topics) > 0
 			seenTopics := make(map[string]struct{}, len(p.Topics))
 			for _, t := range p.Topics {
-				if (t != "nodes" && t != "usage" && t != "billing") {
+				if t != "nodes" && t != "usage" && t != "billing" {
 					validTopics = false
 					break
 				}

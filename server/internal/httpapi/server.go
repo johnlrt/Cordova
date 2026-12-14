@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -217,24 +218,37 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeNotFound, "unknown endpoint", nil)
 		return
 	}
-	clean := filepath.Clean(r.URL.Path)
-	if clean == "/" {
-		clean = "/index.html"
-	}
-	full := filepath.Join(s.StaticDir, clean)
-	if st, err := os.Stat(full); err == nil && !st.IsDir() {
-		http.ServeFile(w, r, full)
+	if s.StaticDir == "" {
+		http.NotFound(w, r)
 		return
 	}
-	// Try .html for SvelteKit static prerendered routes
-	if st, err := os.Stat(full + ".html"); err == nil && !st.IsDir() {
-		http.ServeFile(w, r, full+".html")
+	root, err := os.OpenRoot(s.StaticDir)
+	if err != nil {
+		http.NotFound(w, r)
 		return
+	}
+	defer func() { _ = root.Close() }()
+	rootFS := root.FS()
+
+	clean := path.Clean("/" + r.URL.Path)
+	rel := strings.TrimPrefix(clean, "/")
+	if rel == "" {
+		rel = "index.html"
+	}
+	if fs.ValidPath(rel) {
+		if st, err := fs.Stat(rootFS, rel); err == nil && !st.IsDir() {
+			http.ServeFileFS(w, r, rootFS, rel) // #nosec G703 -- rootFS is confined via os.OpenRoot(s.StaticDir) and rel validated via fs.ValidPath
+			return
+		}
+		// Try .html for SvelteKit static prerendered routes
+		if st, err := fs.Stat(rootFS, rel+".html"); err == nil && !st.IsDir() {
+			http.ServeFileFS(w, r, rootFS, rel+".html") // #nosec G703 -- rootFS is confined via os.OpenRoot(s.StaticDir) and rel validated via fs.ValidPath
+			return
+		}
 	}
 	// Fallback to index.html for SPA routes
-	idx := filepath.Join(s.StaticDir, "index.html")
-	if _, err := os.Stat(idx); err == nil {
-		http.ServeFile(w, r, idx)
+	if st, err := fs.Stat(rootFS, "index.html"); err == nil && !st.IsDir() {
+		http.ServeFileFS(w, r, rootFS, "index.html")
 		return
 	}
 	http.NotFound(w, r)
@@ -249,12 +263,24 @@ func (s *Server) cookieName(r *http.Request) string {
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	secure := !(s.Auth.InsecureCookies && r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https")
-	http.SetCookie(w, &http.Cookie{
+	if secure {
+		http.SetCookie(w, &http.Cookie{
+			Name:     s.cookieName(r),
+			Value:    token,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   7 * 24 * 3600,
+		})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- dev-only HTTP cookie gated by DEV_INSECURE_COOKIES=1
 		Name:     s.cookieName(r),
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   secure,
+		Secure:   false,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 3600,
 	})
@@ -262,12 +288,24 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token 
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	secure := !(s.Auth.InsecureCookies && r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https")
-	http.SetCookie(w, &http.Cookie{
+	if secure {
+		http.SetCookie(w, &http.Cookie{
+			Name:     s.cookieName(r),
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+		})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- dev-only HTTP cookie gated by DEV_INSECURE_COOKIES=1
 		Name:     s.cookieName(r),
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   secure,
+		Secure:   false,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})

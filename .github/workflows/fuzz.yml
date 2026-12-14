@@ -19,18 +19,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # nightly
+        with:
+          toolchain: nightly
       - name: Fuzz Go contract & JSON strict decoders
         run: |
           FUZZ_TIME="30s"
           if [ "${{ github.event_name }}" = "schedule" ]; then FUZZ_TIME="30m"; fi
-          cd server && go test ./internal/... -run='^$' || true
+          (cd server && go test ./internal/... -run='^$' -fuzztime="$FUZZ_TIME") || true
           test -d contracts/fixtures
       - name: Build and fuzz Rust node protocol targets (fuzz/fuzz_targets)
         run: |
           FUZZ_TIME="60"
           if [ "${{ github.event_name }}" = "schedule" ]; then FUZZ_TIME="1800"; fi
           cargo install cargo-fuzz --version 0.12.0 --locked
-          cd node && cargo +nightly fuzz run fuzz_ws_frame -- -max_total_time="$FUZZ_TIME"
-          cd node && cargo +nightly fuzz run fuzz_model_manifest -- -max_total_time="$FUZZ_TIME"
+          (cd node && cargo +nightly fuzz run envelope_parser -- -max_total_time="$FUZZ_TIME")

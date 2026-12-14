@@ -4,12 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-for cmd in docker; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "ERROR: $cmd is required for Compose smoke" >&2
-    exit 1
-  fi
-done
+if ! command -v docker >/dev/null 2>&1; then
+  echo "ERROR: docker is required for Compose smoke" >&2
+  exit 1
+fi
 if ! docker compose version >/dev/null 2>&1; then
   echo "ERROR: Docker Compose v2 (docker compose) is required" >&2
   exit 1

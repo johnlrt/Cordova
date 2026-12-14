@@ -9,6 +9,34 @@ services:
       DEV_INSECURE_COOKIES: "0"
       REDIS_REQUIRE_REPLICA: "1"
       KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
+
+  event-publisher:
+    environment:
+      KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
+
+  ranker:
+    environment:
+      KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
+
+  projections:
+    environment:
+      KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
 
   kafka:
     environment:

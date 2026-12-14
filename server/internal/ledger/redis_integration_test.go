@@ -214,7 +214,7 @@ func TestRedisGranularC7MigrationAndNoLegacyKey(t *testing.T) {
 				CreatedAt:                 now,
 			},
 		},
-		UsernameIndex: map[string]string{"miguser": "u1"},
+		UsernameIndex:  map[string]string{"miguser": "u1"},
 		PlatformEquity: 100,
 		CashHot:        9007199254741141,
 		Controls:       map[string]string{"billing": "open", "payouts": "open", "inference": "open"},
@@ -554,4 +554,3 @@ func TestRedisSSECancelAndQuarantineConservation(t *testing.T) {
 		t.Fatalf("integrity check failed: %v", err)
 	}
 }
-

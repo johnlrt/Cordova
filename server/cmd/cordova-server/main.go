@@ -84,7 +84,7 @@ func main() {
 		}
 		schemaCancel()
 		st = rs
-		log.Printf("using RedisStore (%s)", redisAddr)
+		log.Printf("using RedisStore (%s)", strings.NewReplacer("\r", "", "\n", "").Replace(redisAddr)) // #nosec G706 -- operator startup env config sanitized
 	} else {
 		ms, err := store.NewMemoryStore(snapPath, nil)
 		if err != nil {
@@ -101,7 +101,7 @@ func main() {
 		}
 		defer kb.Close()
 		bus = kb
-		log.Printf("using KafkaBus (%s)", brokers)
+		log.Printf("using KafkaBus (%s)", strings.NewReplacer("\r", "", "\n", "").Replace(brokers)) // #nosec G706 -- operator startup env config sanitized
 	}
 
 	// Gateway never accesses monero-wallet-rpc directly (B9 / Security).
@@ -121,7 +121,7 @@ func main() {
 		log.Fatalf("tokenizer init: %v", err)
 	}
 	if tokURL := os.Getenv("TOKENIZER_URL"); tokURL != "" {
-		log.Printf("using trusted tokenizer helper (%s, pinned_models=%d)", tokURL, pinnedModels)
+		log.Printf("using trusted tokenizer helper (%s, pinned_models=%d)", strings.NewReplacer("\r", "", "\n", "").Replace(tokURL), pinnedModels) // #nosec G706 -- operator startup env config sanitized
 	} else {
 		log.Printf("using SimpleEstimator tokenizer (unverified, non-billable)")
 	}
@@ -144,7 +144,7 @@ func main() {
 		log.Fatalf("startup recovery failed (readiness remains false): %v", err)
 	}
 	log.Printf("startup recovery complete: nodes_fenced=%d leases_reaped=%d orphans_refunded=%d already_settled=%d unreserved_cleared=%d",
-		recRep.NodesFenced, recRep.LeasesReaped, recRep.OrphansRefunded, recRep.AlreadySettled, recRep.UnreservedCleared)
+		recRep.NodesFenced, recRep.LeasesReaped, recRep.OrphansRefunded, recRep.AlreadySettled, recRep.UnreservedCleared) // #nosec G706 -- integer recovery counts only
 
 	reaperCtx, reaperCancel := context.WithCancel(context.Background())
 	defer reaperCancel()
@@ -159,9 +159,14 @@ func main() {
 			srv.Metrics.ActiveNodes.Store(int64(hub.ConnectedCount()))
 			srv.Metrics.Handler().ServeHTTP(w, r)
 		})
+		metricsSrv := &http.Server{
+			Addr:              metricsAddr,
+			Handler:           mmux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 		go func() {
-			log.Printf("metrics listening on %s", metricsAddr)
-			_ = http.ListenAndServe(metricsAddr, mmux)
+			log.Printf("metrics listening on %s", strings.NewReplacer("\r", "", "\n", "").Replace(metricsAddr)) // #nosec G706 -- operator startup env config sanitized
+			_ = metricsSrv.ListenAndServe()
 		}()
 	}
 

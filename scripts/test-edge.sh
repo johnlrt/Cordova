@@ -12,8 +12,8 @@ for cmd in docker curl openssl; do
 done
 
 bash scripts/bootstrap-dev.sh
-# shellcheck source=/dev/null
 set -a
+# shellcheck source=/dev/null
 . ./.local/dev.env
 set +a
 
