@@ -1,0 +1,34 @@
+{
+  "v": 1,
+  "type": "heartbeat",
+  "message_id": "c9eb01e9-899f-4edb-87fd-66e585ec9f79",
+  "request_id": null,
+  "session_id": "4e345523-1a8c-4f4b-9d48-0593cf3e7eca",
+  "seq": 2,
+  "sent_at": "2026-10-09T10:00:00Z",
+  "payload": {
+    "active_leases": [
+      "3e29a7c0-7f24-4b66-8a21-6c5d4e3f2a44"
+    ],
+    "hardware": {
+      "platform": "linux",
+      "arch": "x86_64",
+      "backend": "cpu",
+      "gpu_name": null,
+      "reported_total_vram_bytes": 0,
+      "reported_free_vram_bytes": 0,
+      "ram_bytes": 8589934592
+    },
+    "models": [
+      {
+        "model_id": "cordova-chat-small-v1",
+        "state": "loaded",
+        "active_slots": 0,
+        "max_slots": 2,
+        "verified_capacity_bytes": 4294967296,
+        "updated_at": "2026-10-09T10:00:00Z"
+      }
+    ]
+  },
+  "error": null
+}

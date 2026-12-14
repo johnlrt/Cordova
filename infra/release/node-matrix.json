@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "llama_cpp_commit": "5dbb191752a217f1269217fbaa3cb71b811da5d8",
+  "rust_toolchain": "1.93.0",
+  "targets": [
+    {
+      "target": "x86_64-unknown-linux-musl",
+      "os": "linux",
+      "arch": "x86_64",
+      "runner": "ubuntu-24.04",
+      "archive_ext": "tar.gz",
+      "node_binary": "cordova-node",
+      "llama_binary": "llama-server",
+      "gpu_backends": ["cpu", "cuda", "vulkan"]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "os": "linux",
+      "arch": "aarch64",
+      "runner": "ubuntu-24.04-arm",
+      "archive_ext": "tar.gz",
+      "node_binary": "cordova-node",
+      "llama_binary": "llama-server",
+      "gpu_backends": ["cpu", "cuda", "vulkan"]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "os": "windows",
+      "arch": "x86_64",
+      "runner": "windows-2022",
+      "archive_ext": "zip",
+      "node_binary": "cordova-node.exe",
+      "llama_binary": "llama-server.exe",
+      "gpu_backends": ["cpu", "cuda", "vulkan"]
+    },
+    {
+      "target": "x86_64-apple-darwin",
+      "os": "macos",
+      "arch": "x86_64",
+      "runner": "macos-14",
+      "archive_ext": "tar.gz",
+      "node_binary": "cordova-node",
+      "llama_binary": "llama-server",
+      "gpu_backends": ["cpu", "metal"]
+    },
+    {
+      "target": "aarch64-apple-darwin",
+      "os": "macos",
+      "arch": "aarch64",
+      "runner": "macos-14",
+      "archive_ext": "tar.gz",
+      "node_binary": "cordova-node",
+      "llama_binary": "llama-server",
+      "gpu_backends": ["cpu", "metal"]
+    }
+  ]
+}

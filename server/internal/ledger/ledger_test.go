@@ -126,8 +126,8 @@ func TestLedgerAbove2Pow53AndOverflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.AvailablePiconero != 2 || bal.ReservedPiconero != resAmt {
-		t.Fatalf("precision loss above 2^53: avail=%d reserved=%d", bal.AvailablePiconero, bal.ReservedPiconero)
+	if bal.AvailablePiconero != "2" || bal.ReservedPiconero != types.ContractMoney(resAmt) {
+		t.Fatalf("precision loss above 2^53: avail=%s reserved=%s", bal.AvailablePiconero, bal.ReservedPiconero)
 	}
 
 	// Settle with odd 1-piconero cost
@@ -196,7 +196,7 @@ func TestConcurrentReserveAndSpendCap(t *testing.T) {
 		t.Fatalf("expected exactly 5 reservations within 5000 cap, got %d", got)
 	}
 	bal, _ := ledger.GetBalance(ctx, st, "u1")
-	if bal.ReservedPiconero != 5000 || bal.AvailablePiconero != 5000 {
+	if bal.ReservedPiconero != "5000" || bal.AvailablePiconero != "5000" {
 		t.Fatalf("unexpected balances after concurrent reserve: %+v", bal)
 	}
 	l, c, balanced, err := ledger.ExecReconcile(ctx, st)
@@ -306,7 +306,7 @@ func TestFailureAndRecoveryLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	bal, _ := ledger.GetBalance(ctx, st, "u1")
-	if bal.AvailablePiconero != 1700 || bal.ReservedPiconero != 0 {
+	if bal.AvailablePiconero != "1700" || bal.ReservedPiconero != "0" {
 		t.Fatalf("unexpected user balance after recovery+settle: %+v", bal)
 	}
 	l, c, balanced, err := ledger.ExecReconcile(ctx, st)

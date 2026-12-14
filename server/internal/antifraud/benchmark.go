@@ -1,0 +1,199 @@
+package antifraud
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/johnlrt/deliciouscow/server/internal/events"
+	"github.com/johnlrt/deliciouscow/server/internal/store"
+)
+
+const (
+	BenchmarkVersion      = "bench-v1"
+	BenchmarkMaxTokens    = 256
+	MinVerifiedTPS        = 2.0
+	MaxVerifiedFirstTok   = 30 * time.Second
+	CapacityHeadroomRatio = 0.80 // 20% memory headroom per C6
+)
+
+var (
+	ErrModelDisqualified = errors.New("model failed two consecutive benchmark challenges")
+)
+
+type BenchmarkChallenge struct {
+	BenchmarkID         string
+	Version             string
+	NodeID              string
+	ModelID             string
+	CatalogVersion      string
+	PromptNonce         string
+	MaxTokens           int
+	RequiredConcurrency int
+	LeaseIDs            []string
+}
+
+type BenchmarkOutcome struct {
+	Passed                bool
+	Disqualified          bool
+	VerifiedTPS           float64
+	CalibratedMaxSlots    int
+	SafeCapacityBytes     uint64
+	FailureReason         string
+}
+
+// BenchmarkTracker evaluates C6 capacity/speed benchmarks using server-measured timings & token counts,
+// reserving 20% memory headroom and disqualifying models after 2 consecutive <2 tok/s or >30s TTFT runs.
+type BenchmarkTracker struct {
+	st  store.Store
+	bus events.Bus
+
+	mu            sync.Mutex
+	consecFails   map[string]int // nodeID:modelID -> consecutive failure count
+}
+
+func NewBenchmarkTracker(st store.Store, bus events.Bus) *BenchmarkTracker {
+	return &BenchmarkTracker{
+		st:          st,
+		bus:         bus,
+		consecFails: make(map[string]int),
+	}
+}
+
+func NewChallenge(nodeID, modelID, catalogVer string, requiredConcurrency int, leaseIDs []string) BenchmarkChallenge {
+	if requiredConcurrency < 1 {
+		requiredConcurrency = 1
+	}
+	var nonceBytes [8]byte
+	_, _ = rand.Read(nonceBytes[:])
+	return BenchmarkChallenge{
+		BenchmarkID:         uuid.NewString(),
+		Version:             BenchmarkVersion,
+		NodeID:              nodeID,
+		ModelID:             modelID,
+		CatalogVersion:      catalogVer,
+		PromptNonce:         hex.EncodeToString(nonceBytes[:]),
+		MaxTokens:           BenchmarkMaxTokens,
+		RequiredConcurrency: requiredConcurrency,
+		LeaseIDs:            leaseIDs,
+	}
+}
+
+func (b *BenchmarkTracker) RecordResult(
+	ctx context.Context,
+	ch BenchmarkChallenge,
+	completedSlots int,
+	verifiedOutputTokens int,
+	totalElapsed time.Duration,
+	firstTokenElapsed time.Duration,
+	reportedPeakVRAM uint64,
+	estimatedPerSlotBytes uint64,
+) (*BenchmarkOutcome, error) {
+	now := time.Now().UTC()
+	if b.st != nil {
+		now = b.st.Now().UTC()
+	}
+
+	out := &BenchmarkOutcome{}
+	if totalElapsed <= 0 {
+		totalElapsed = time.Millisecond
+	}
+	tps := float64(verifiedOutputTokens) / totalElapsed.Seconds()
+	out.VerifiedTPS = tps
+
+	safeCap := uint64(math.Floor(float64(reportedPeakVRAM) * CapacityHeadroomRatio))
+	out.SafeCapacityBytes = safeCap
+
+	failReason := ""
+	if completedSlots < ch.RequiredConcurrency {
+		failReason = "incomplete_concurrent_slots"
+	} else if tps < MinVerifiedTPS {
+		failReason = "throughput_below_2_tps"
+	} else if firstTokenElapsed > MaxVerifiedFirstTok {
+		failReason = "first_token_latency_exceeded_30s"
+	}
+
+	key := ch.NodeID + ":" + ch.ModelID
+	b.mu.Lock()
+	if failReason != "" {
+		b.consecFails[key]++
+		out.Passed = false
+		out.FailureReason = failReason
+		if b.consecFails[key] >= 2 {
+			out.Disqualified = true
+		}
+	} else {
+		b.consecFails[key] = 0
+		out.Passed = true
+		slots := completedSlots
+		if estimatedPerSlotBytes > 0 && safeCap > 0 {
+			byMem := int(safeCap / estimatedPerSlotBytes)
+			if byMem < slots {
+				slots = byMem
+			}
+		}
+		if slots < 1 {
+			slots = 1
+		}
+		out.CalibratedMaxSlots = slots
+	}
+	b.mu.Unlock()
+
+	if b.st != nil {
+		_ = b.st.WithLock(func(tx *store.Tx) error {
+			rec, ok := tx.Nodes[ch.NodeID]
+			if !ok {
+				return nil
+			}
+			if out.Passed {
+				capCopy := safeCap
+				rec.VerifiedCapacityBytes = &capCopy
+				tpsCopy := out.VerifiedTPS
+				rec.ThroughputTPS = &tpsCopy
+				for i := range rec.Models {
+					if rec.Models[i].ModelID == ch.ModelID {
+						rec.Models[i].MaxSlots = out.CalibratedMaxSlots
+						rec.Models[i].VerifiedCapacityBytes = safeCap
+						break
+					}
+				}
+			} else if out.Disqualified {
+				for i := range rec.Models {
+					if rec.Models[i].ModelID == ch.ModelID {
+						rec.Models[i].State = "failed"
+						rec.Models[i].MaxSlots = 0
+						break
+					}
+				}
+			}
+			store.EmitEventLocked(tx, rec.OwnerAccountID, "nodes", rec.ID)
+			return nil
+		})
+	}
+
+	nodeCopy := ch.NodeID
+	_ = events.AppendOutbox(ctx, b.st, b.bus, events.StreamOutboxNode, events.TopicNodeEvents, ch.NodeID, events.EventEnvelope{
+		V:          1,
+		EventID:    uuid.NewString(),
+		EventType:  "node.benchmark",
+		OccurredAt: now.Format(time.RFC3339Nano),
+		ObservedAt: now.Format(time.RFC3339Nano),
+		NodeID:     &nodeCopy,
+		Payload: map[string]any{
+			"benchmark_id":           ch.BenchmarkID,
+			"model_id":               ch.ModelID,
+			"tested_capacity_bytes":  out.SafeCapacityBytes,
+			"verified_slots":         out.CalibratedMaxSlots,
+			"verified_output_tokens": verifiedOutputTokens,
+			"elapsed_ms":             totalElapsed.Milliseconds(),
+			"passed":                 out.Passed,
+			"disqualified":           out.Disqualified,
+		},
+	})
+	return out, nil
+}

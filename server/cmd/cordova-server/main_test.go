@@ -21,7 +21,7 @@ func TestConfigureTokenizerModes(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("expected 0 pins, got %d", count)
 	}
-	prep, err := tokenizer.PrepareInput(tok, "cordova-tiny-chat", []tokenizer.ChatMessage{{Role: "user", Content: "hi"}})
+	prep, err := tokenizer.PrepareInput(tok, "cordova-chat-small-v1", []tokenizer.ChatMessage{{Role: "user", Content: "hi"}})
 	if err != nil || prep.Verified {
 		t.Fatalf("expected SimpleEstimator Verified=false, got %+v err=%v", prep, err)
 	}

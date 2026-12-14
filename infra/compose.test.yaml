@@ -1,0 +1,14 @@
+services:
+  redis:
+    command: ["redis-server", "--dir", "/tmp", "--appendonly", "yes", "--appendfsync", "everysec"]
+
+  kafka:
+    environment:
+      KAFKA_LOG_DIRS: /tmp/kraft-test
+
+  server:
+    environment:
+      DEV_MODE: "1"
+      DEV_INSECURE_COOKIES: "0"
+      REDIS_REQUIRE_REPLICA: "0"
+      MONERO_NETWORK: "stagenet"

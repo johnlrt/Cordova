@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cordova.local/schemas/node-release-manifest.v1.json",
+  "title": "Cordova Node Release Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "version",
+    "git_sha",
+    "llama_cpp_commit",
+    "built_at",
+    "signing_key_fingerprint",
+    "targets"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "version": { "type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.]+)?$" },
+    "git_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "llama_cpp_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "built_at": { "type": "string", "format": "date-time" },
+    "signing_key_fingerprint": { "type": "string", "minLength": 16 },
+    "targets": {
+      "type": "array",
+      "minItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "target",
+          "os",
+          "arch",
+          "archive_name",
+          "archive_sha256",
+          "archive_size_bytes",
+          "node_binary",
+          "llama_binary",
+          "smoke_verified"
+        ],
+        "properties": {
+          "target": {
+            "enum": [
+              "x86_64-unknown-linux-musl",
+              "aarch64-unknown-linux-gnu",
+              "x86_64-pc-windows-msvc",
+              "x86_64-apple-darwin",
+              "aarch64-apple-darwin"
+            ]
+          },
+          "os": { "enum": ["linux", "windows", "macos"] },
+          "arch": { "enum": ["x86_64", "aarch64"] },
+          "archive_name": { "type": "string", "minLength": 1 },
+          "archive_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "archive_size_bytes": { "type": "integer", "minimum": 1 },
+          "node_binary": { "type": "string" },
+          "llama_binary": { "type": "string" },
+          "smoke_verified": { "type": "boolean" },
+          "sbom_name": { "type": "string" },
+          "signature_name": { "type": "string" }
+        }
+      }
+    }
+  }
+}

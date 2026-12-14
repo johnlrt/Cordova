@@ -1,0 +1,20 @@
+[package]
+name = "cordova-node-model-manager"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+cordova-contracts.workspace = true
+cordova-node-protocol = { path = "../protocol" }
+cordova-node-proxy = { path = "../proxy" }
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+url.workspace = true

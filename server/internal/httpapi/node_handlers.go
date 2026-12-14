@@ -6,54 +6,79 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
+	"github.com/johnlrt/deliciouscow/server/internal/limits"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
 )
 
+func (s *Server) serverOrigin(r *http.Request) string {
+	if s.PublicOrigin != "" {
+		return s.PublicOrigin
+	}
+	scheme := "https"
+	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
+		scheme = "http"
+	}
+	return scheme + "://" + r.Host
+}
+
 func (s *Server) toNodeDTO(n *store.NodeRecord) types.Node {
 	status := n.Status
-	if n.RevokedAt != nil {
-		status = "revoked"
-	} else if !s.Hub.IsNodeConnected(n.ID) && status == "online" {
+	if status == "" || status == "revoked" {
+		status = "offline"
+	}
+	if !s.Hub.IsNodeConnected(n.ID) && (status == "online" || status == "busy") {
 		status = "offline"
 	}
 	models := n.Models
 	if models == nil {
 		models = []types.NodeModel{}
 	}
+	var hw *types.Hardware
+	if n.Hardware != nil {
+		cp := *n.Hardware
+		hw = &cp
+	}
 	return types.Node{
-		ID:            n.ID,
-		Name:          n.Name,
-		Status:        status,
-		NodeVersion:   n.NodeVersion,
-		Hardware:      n.Hardware,
-		Models:        models,
-		RankScore:     n.RankScore,
-		ThroughputTPS: n.ThroughputTPS,
-		ActiveSlots:   n.ActiveSlots,
-		MaxSlots:      n.MaxSlots,
-		LastSeenAt:    types.FormatTSPtr(n.LastSeenAt),
-		CreatedAt:     types.FormatTS(n.CreatedAt),
-		RevokedAt:     types.FormatTSPtr(n.RevokedAt),
+		ID:                        n.ID,
+		Name:                      n.Name,
+		Status:                    status,
+		Rank:                      n.Rank,
+		RankUpdatedAt:             types.FormatTSPtr(n.RankUpdatedAt),
+		Hardware:                  hw,
+		VerifiedCapacityBytes:     n.VerifiedCapacityBytes,
+		MeasuredTokensPerSecond:   n.ThroughputTPS,
+		LatencyMS:                 n.LatencyMS,
+		UptimeRatio:               n.UptimeRatio,
+		SuccessRatio:              n.SuccessRatio,
+		LastSeenAt:                types.FormatTSPtr(n.LastSeenAt),
+		Models:                    models,
+		EarningsPendingPiconero:   types.NullableContractMoney(n.EarningsPending),
+		EarningsAvailablePiconero: types.NullableContractMoney(n.EarningsAvailable),
+		HoldUntil:                 types.FormatTSPtr(n.HoldUntil),
 	}
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	var out []types.Node
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for _, n := range tx.Nodes {
-			if n.OwnerAccountID == ses.AccountID {
+			if n.OwnerAccountID == ses.AccountID && n.RevokedAt == nil {
 				out = append(out, s.toNodeDTO(n))
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if out == nil {
 		out = []types.Node{}
 	}
@@ -63,20 +88,23 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	id := r.PathValue("id")
 	var dto *types.Node
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
-		if n, ok := tx.Nodes[id]; ok && n.OwnerAccountID == ses.AccountID {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+		if n, ok := tx.Nodes[id]; ok && n.OwnerAccountID == ses.AccountID && n.RevokedAt == nil {
 			d := s.toNodeDTO(n)
 			dto = &d
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if dto == nil {
-		writeErr(w, r, "not_found", "node not found", nil)
+		writeErr(w, r, contracts.ErrCodeNotFound, "node not found", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, dto)
@@ -89,16 +117,42 @@ func (s *Server) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) 
 		DeviceName  string `json:"device_name"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
-	if len(req.HWIDHash) != 64 {
-		writeErr(w, r, "invalid_request", "hwid_hash must be 64 hex chars", types.ErrPtr("hwid_hash"))
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckEnrollmentCreateRate(r.Context(), srcHash); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many enrollment requests", nil)
+			return
+		}
+	}
+	if _, err := contracts.ParseHash(req.HWIDHash); err != nil {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "hwid_hash must be 64 lowercase hex chars", types.ErrPtr("hwid_hash"))
 		return
 	}
-	rawUC, _ := auth.RandomHex(4)
+	req.NodeVersion = strings.TrimSpace(req.NodeVersion)
+	req.DeviceName = strings.TrimSpace(req.DeviceName)
+	if req.NodeVersion == "" {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "node_version is required", types.ErrPtr("node_version"))
+		return
+	}
+	if len(req.DeviceName) > 64 {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "device_name exceeds 64 characters", types.ErrPtr("device_name"))
+		return
+	}
+	rawUC, err := auth.RandomHex(4)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
 	userCode := strings.ToUpper(rawUC[:4] + "-" + rawUC[4:8])
-	deviceCode, _ := auth.RandomHex(32) // 256 random bits
+	deviceCode, err := auth.RandomHex(32) // 256 random bits
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
 	now := s.Store.Now()
 	exp := now.Add(10 * time.Minute)
 	id := uuid.NewString()
@@ -112,17 +166,16 @@ func (s *Server) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) 
 		ExpiresAt:      exp,
 		CreatedAt:      now,
 	}
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
 		tx.Enrollments[id] = enr
 		tx.UserCodeIndex[userCode] = id
 		tx.DeviceCodeIdx[enr.DeviceCodeHash] = id
 		return nil
-	})
-	scheme := "https"
-	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
-		scheme = "http"
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
 	}
-	origin := scheme + "://" + r.Host
+	origin := s.serverOrigin(r)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"enrollment_id":         id,
 		"user_code":             userCode,
@@ -143,15 +196,31 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 		Name     string `json:"name"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
+	}
+	if s.Limits != nil {
+		if err := s.Limits.CheckEnrollmentApprovalDaily(r.Context(), ses.AccountID); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "daily node enrollment approval limit reached", nil)
+			return
+		}
 	}
 	uc := strings.ToUpper(strings.TrimSpace(req.UserCode))
 	now := s.Store.Now()
-	nodeSecret, _ := auth.RandomHex(32)
+	nodeSecret, err := auth.RandomHex(32)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
+	encSecret, err := s.Auth.EncryptNodeSecret(nodeSecret)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
 	nodeID := uuid.NewString()
 	var dto types.Node
-	err := s.Store.WithLock(func(tx *store.Tx) error {
+	err = s.Store.WithLock(func(tx *store.Tx) error {
 		eid, exists := tx.UserCodeIndex[uc]
 		if !exists {
 			return store.ErrNotFound
@@ -170,9 +239,8 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 		if name == "" {
 			name = "node-" + nodeID[:8]
 		}
-		encSecret, err := s.Auth.EncryptNodeSecret(nodeSecret)
-		if err != nil {
-			return err
+		if len(name) > 64 {
+			name = name[:64]
 		}
 		rec := &store.NodeRecord{
 			ID:             nodeID,
@@ -182,6 +250,8 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 			SecretVersion:  1,
 			HWIDHash:       enr.HWIDHash,
 			NodeVersion:    enr.NodeVersion,
+			Hardware:       nil,
+			Models:         []types.NodeModel{},
 			Status:         "offline",
 			RankScore:      1.0,
 			CreatedAt:      now,
@@ -189,7 +259,7 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 		tx.Nodes[nodeID] = rec
 		enr.ApprovedBy = &ses.AccountID
 		enr.NodeID = &nodeID
-		enr.NodeSecretPlain = &nodeSecret
+		enr.NodeSecretEnc = &encSecret
 		readUntil := now.Add(10 * time.Minute)
 		enr.TokenReadUntil = &readUntil
 		store.EmitEventLocked(tx, ses.AccountID, "nodes", nodeID)
@@ -197,11 +267,15 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err == store.ErrNotFound {
-		writeErr(w, r, "not_found", "invalid or expired user_code", nil)
+		writeErr(w, r, contracts.ErrCodeNotFound, "invalid or expired user_code", nil)
 		return
 	}
 	if err == store.ErrConflict {
-		writeErr(w, r, "conflict", "enrollment already linked", nil)
+		writeErr(w, r, contracts.ErrCodeConflict, "enrollment already linked", nil)
+		return
+	}
+	if err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
 	}
 	s.Hub.NotifyAccount(ses.AccountID, "nodes", nodeID)
@@ -213,21 +287,21 @@ func (s *Server) handlePollEnrollmentToken(w http.ResponseWriter, r *http.Reques
 		DeviceCode string `json:"device_code"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.DeviceCode == "" {
-		writeErr(w, r, "invalid_request", "device_code required", nil)
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "device_code required", nil)
 		return
 	}
 	dch := auth.SHA256Hex(req.DeviceCode)
 	now := s.Store.Now()
-	var nodeID, nodeSecret string
+	var nodeID, nodeSecretEnc string
 	var status string
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
 		eid, ok := tx.DeviceCodeIdx[dch]
 		if !ok {
 			status = "not_found"
 			return nil
 		}
 		enr := tx.Enrollments[eid]
-		if enr == nil || now.After(enr.ExpiresAt) && enr.ApprovedBy == nil {
+		if enr == nil || (now.After(enr.ExpiresAt) && enr.ApprovedBy == nil) {
 			status = "not_found"
 			return nil
 		}
@@ -236,34 +310,38 @@ func (s *Server) handlePollEnrollmentToken(w http.ResponseWriter, r *http.Reques
 			return nil
 		}
 		if enr.TokenReadUntil != nil && now.After(*enr.TokenReadUntil) {
-			enr.NodeSecretPlain = nil
+			enr.NodeSecretEnc = nil
 			status = "not_found"
 			return nil
 		}
-		if enr.NodeSecretPlain == nil || enr.NodeID == nil {
+		if enr.NodeSecretEnc == nil || enr.NodeID == nil {
 			status = "not_found"
 			return nil
 		}
 		nodeID = *enr.NodeID
-		nodeSecret = *enr.NodeSecretPlain
+		nodeSecretEnc = *enr.NodeSecretEnc
 		status = "ok"
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	switch status {
 	case "pending":
-		writeErr(w, r, "enrollment_pending", "waiting for owner approval", nil)
+		writeErr(w, r, contracts.ErrCodeEnrollmentPending, "waiting for owner approval", nil)
 	case "ok":
-		scheme := "https"
-		if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
-			scheme = "http"
+		nodeSecret, err := s.Auth.DecryptNodeSecret(nodeSecretEnc)
+		if err != nil {
+			writeErr(w, r, "server_error", "failed to unwrap node secret", nil)
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"node_id":       nodeID,
 			"node_secret":   nodeSecret,
-			"server_origin": scheme + "://" + r.Host,
+			"server_origin": s.serverOrigin(r),
 		})
 	default:
-		writeErr(w, r, "not_found", "enrollment not found or expired", nil)
+		writeErr(w, r, contracts.ErrCodeNotFound, "enrollment not found or expired", nil)
 	}
 }
 
@@ -277,26 +355,29 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 		Name string `json:"name"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		writeErr(w, r, "invalid_request", "name is required", types.ErrPtr("name"))
+	if req.Name == "" || len(req.Name) > 64 {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "name must be 1-64 characters", types.ErrPtr("name"))
 		return
 	}
 	var dto *types.Node
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
-		if n, exists := tx.Nodes[id]; exists && n.OwnerAccountID == ses.AccountID {
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
+		if n, exists := tx.Nodes[id]; exists && n.OwnerAccountID == ses.AccountID && n.RevokedAt == nil {
 			n.Name = req.Name
 			d := s.toNodeDTO(n)
 			dto = &d
 			store.EmitEventLocked(tx, ses.AccountID, "nodes", id)
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if dto == nil {
-		writeErr(w, r, "not_found", "node not found", nil)
+		writeErr(w, r, contracts.ErrCodeNotFound, "node not found", nil)
 		return
 	}
 	s.Hub.NotifyAccount(ses.AccountID, "nodes", id)
@@ -311,18 +392,21 @@ func (s *Server) handleRevokeNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	now := s.Store.Now()
 	var found bool
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
-		if n, exists := tx.Nodes[id]; exists && n.OwnerAccountID == ses.AccountID {
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
+		if n, exists := tx.Nodes[id]; exists && n.OwnerAccountID == ses.AccountID && n.RevokedAt == nil {
 			found = true
 			n.RevokedAt = &now
-			n.Status = "revoked"
+			n.Status = "offline"
 			n.SecretVersion++
 			store.EmitEventLocked(tx, ses.AccountID, "nodes", id)
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if !found {
-		writeErr(w, r, "not_found", "node not found", nil)
+		writeErr(w, r, contracts.ErrCodeNotFound, "node not found", nil)
 		return
 	}
 	s.Hub.RevokeNode(id)
@@ -335,14 +419,18 @@ func (s *Server) handleNodeChallenge(w http.ResponseWriter, r *http.Request) {
 		NodeID string `json:"node_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.NodeID == "" {
-		writeErr(w, r, "invalid_request", "node_id required", nil)
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "node_id required", nil)
 		return
 	}
-	nonce, _ := auth.RandomHex(32) // 256 bits
+	nonce, err := auth.RandomHex(32) // 256 bits
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
 	now := s.Store.Now()
 	exp := now.Add(60 * time.Second)
 	var exists bool
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
 		if n, ok := tx.Nodes[req.NodeID]; ok && n.RevokedAt == nil {
 			exists = true
 			tx.NodeChallenges[nonce] = &store.NodeChallenge{
@@ -352,9 +440,12 @@ func (s *Server) handleNodeChallenge(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if !exists {
-		writeErr(w, r, "unauthenticated", "unknown or revoked node", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "unknown or revoked node", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -370,7 +461,7 @@ func (s *Server) handleNodeAuthToken(w http.ResponseWriter, r *http.Request) {
 		Proof  string `json:"proof"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.NodeID == "" || req.Nonce == "" || req.Proof == "" {
-		writeErr(w, r, "invalid_request", "node_id, nonce, proof required", nil)
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "node_id, nonce, proof required", nil)
 		return
 	}
 	now := s.Store.Now()
@@ -393,7 +484,7 @@ func (s *Server) handleNodeAuthToken(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "invalid node proof or expired challenge", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid node proof or expired challenge", nil)
 		return
 	}
 	jti := uuid.NewString()

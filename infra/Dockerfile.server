@@ -1,12 +1,14 @@
-FROM node:24-alpine AS front
+FROM node:24.12.0-alpine@sha256:c921b97d4b74f51744057454b306b418cf693865e73b8100559189605f6955b8 AS front
 WORKDIR /app/frontend
+COPY contracts/generated/typescript /app/contracts/generated/typescript
 COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM golang:1.27-alpine AS back
+FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS back
 WORKDIR /app/server
+COPY contracts/generated/go /app/contracts/generated/go
 COPY server/go.* ./
 RUN go mod download
 COPY server/ ./
@@ -15,11 +17,14 @@ RUN CGO_ENABLED=0 go build -o /cordova-server ./cmd/cordova-server \
  && CGO_ENABLED=0 go build -o /cordova-payments ./cmd/payments \
  && CGO_ENABLED=0 go build -o /cordova-ranker ./cmd/ranker \
  && CGO_ENABLED=0 go build -o /cordova-event-publisher ./cmd/event-publisher \
- && CGO_ENABLED=0 go build -o /cordova-projections ./cmd/projections
+ && CGO_ENABLED=0 go build -o /cordova-projections ./cmd/projections \
+ && CGO_ENABLED=0 go build -o /cordova-migrate ./cmd/migrate
 
-FROM alpine:3.21
+FROM alpine:3.21.3@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c
+RUN adduser -D -u 10001 cordova
 WORKDIR /app
 COPY --from=back /cordova-* /app/
 COPY --from=front /app/frontend/build /app/frontend-build
+USER cordova
 EXPOSE 8080
 CMD ["/app/cordova-server"]

@@ -1,0 +1,5 @@
+{
+  "setup_id": "4e345523-1a8c-4f4b-9d48-0593cf3e7eca",
+  "otpauth_uri": "otpauth://totp/Cordova:alice?secret=JBSWY3DPEHPK3PXP&issuer=Cordova",
+  "expires_at": "2026-10-09T10:10:00Z"
+}

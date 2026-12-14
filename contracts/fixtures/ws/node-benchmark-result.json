@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "type": "benchmark.result",
+  "message_id": "c9eb01e9-899f-4edb-87fd-66e585ec9f79",
+  "request_id": null,
+  "session_id": "4e345523-1a8c-4f4b-9d48-0593cf3e7eca",
+  "seq": 2,
+  "sent_at": "2026-10-09T10:00:00Z",
+  "payload": {
+    "benchmark_id": "9c06308d-5c30-4f7a-ae83-2a56d94fb155",
+    "slots": [
+      {
+        "slot_index": 0,
+        "lease_id": "3e29a7c0-7f24-4b66-8a21-6c5d4e3f2a44",
+        "claimed_output_tokens": 256,
+        "finish_reason": "length"
+      }
+    ],
+    "reported_peak_vram_bytes": 1073741824,
+    "completed_slots": 1
+  },
+  "error": null
+}

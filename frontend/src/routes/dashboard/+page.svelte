@@ -1,65 +1,121 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api } from '$lib/api';
+	import { formatUTC, formatXMR } from '$lib/format';
 	import { connectLive } from '$lib/live';
-	import { formatXMR } from '$lib/format';
+	import { sessionStore } from '$lib/state/session.svelte';
 	import type { Balance, Node, UsageRow } from '$lib/types';
 
 	let balance = $state<Balance | null>(null);
 	let nodes = $state<Node[]>([]);
 	let usage = $state<UsageRow[]>([]);
+	let loading = $state(true);
 	let err = $state('');
 
-	async function load() {
+	async function load(signal?: AbortSignal) {
+		const gen = sessionStore.generation;
 		try {
-			const [b, n, u] = await Promise.all([api.getBalance(), api.listNodes(), api.listUsage()]);
+			const [b, n, u] = await Promise.all([
+				api.getBalance(signal),
+				api.listNodes({}, signal),
+				api.listUsage({}, signal)
+			]);
+			if (signal?.aborted || gen !== sessionStore.generation) return;
 			balance = b;
 			nodes = n.data;
 			usage = u.data;
-		} catch (x: any) {
-			err = x?.message || 'Ошибка загрузки';
+			err = '';
+		} catch (x: unknown) {
+			if (!signal?.aborted && gen === sessionStore.generation) {
+				err = x instanceof Error ? x.message : 'Failed to load dashboard summary.';
+			}
+		} finally {
+			if (!signal?.aborted) {
+				loading = false;
+			}
 		}
 	}
 
 	onMount(() => {
-		load();
-		return connectLive(() => load());
+		const ctrl = new AbortController();
+		void load(ctrl.signal);
+		const stopLive = connectLive((topic) => {
+			if (topic === 'billing' || topic === 'nodes' || topic === 'usage') {
+				void load();
+			}
+		});
+		return () => {
+			ctrl.abort();
+			stopLive();
+		};
 	});
 
-	let onlineCount = $derived(nodes.filter((n) => n.status === 'online').length);
+	let onlineCount = $derived(nodes.filter((n) => n.status === 'online' || n.status === 'busy').length);
 </script>
 
-<h1>Обзор</h1>
-{#if err}<div class="card err-box" role="alert">{err}</div>{/if}
+<h1>Account Overview</h1>
+{#if err}
+	<div class="card err-box" role="alert">{err}</div>
+{/if}
 
-<div class="grid">
+<div class="grid" data-testid="overview-cards">
 	<div class="card">
-		<div class="mut">Доступный баланс</div>
-		<div class="big">{formatXMR(balance?.available_piconero)}</div>
-		<div class="mut">Резерв: {formatXMR(balance?.reserved_piconero)}</div>
-		<a href="/dashboard/billing">Пополнить</a>
+		<div class="mut">Available spend balance</div>
+		<div class="big" data-testid="overview-available">{formatXMR(balance?.available_piconero)}</div>
+		<div class="mut">Reserved: <span class="num">{formatXMR(balance?.reserved_piconero)}</span></div>
+		<p style="margin: 8px 0 0 0;"><a href="/dashboard/billing">Manage billing &amp; deposits</a></p>
 	</div>
 	<div class="card">
-		<div class="mut">Заработок владельца</div>
+		<div class="mut">Owner earnings (available)</div>
 		<div class="big">{formatXMR(balance?.earnings_available_piconero)}</div>
-		<div class="mut">Ожидает созревания: {formatXMR(balance?.earnings_pending_piconero)}</div>
-		<a href="/dashboard/billing/payouts">Выплаты</a>
+		<div class="mut">Pending maturity: <span class="num">{formatXMR(balance?.earnings_pending_piconero)}</span></div>
+		<p style="margin: 8px 0 0 0;"><a href="/dashboard/billing/payouts">Payout settings</a></p>
 	</div>
 	<div class="card">
-		<div class="mut">Мои ноды</div>
-		<div class="big">{onlineCount} / {nodes.length} онлайн</div>
-		<a href="/dashboard/nodes">Управление нодами</a>
+		<div class="mut">My community nodes</div>
+		<div class="big">{loading ? 'Loading…' : `${onlineCount} / ${nodes.length} online`}</div>
+		<p style="margin: 8px 0 0 0;"><a href="/dashboard/nodes">Manage nodes</a></p>
 	</div>
 	<div class="card">
-		<div class="mut">Запросы</div>
-		<div class="big">{usage.length}</div>
-		<a href="/dashboard/analytics">Аналитика</a>
+		<div class="mut">Recorded requests</div>
+		<div class="big" data-testid="overview-requests">{loading ? 'Loading…' : usage.length}</div>
+		<p style="margin: 8px 0 0 0;"><a href="/dashboard/analytics">View analytics</a></p>
 	</div>
 </div>
 
 {#if balance && balance.available_piconero === '0' && nodes.length === 0}
 	<div class="card">
-		<strong>Следующий шаг:</strong> <a href="/dashboard/billing">пополните баланс</a> и
-		<a href="/dashboard/keys">создайте API-ключ</a>, или <a href="/dashboard/nodes">привяжите свою ноду</a>.
+		<strong>Next step:</strong> <a href="/dashboard/billing">fund your balance</a> and
+		<a href="/dashboard/keys">create an API key</a>, or <a href="/dashboard/nodes">link a node</a> to earn owner share.
+	</div>
+{/if}
+
+{#if usage.length > 0}
+	<div class="card">
+		<h2>Recent requests (UTC)</h2>
+		<div class="table-wrap">
+			<table>
+				<thead>
+					<tr>
+						<th>Time</th>
+						<th>Model</th>
+						<th>Status</th>
+						<th>Tokens (in / out)</th>
+						<th>Charged</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each usage.slice(0, 5) as row (row.request_id)}
+						<tr>
+							<td>{formatUTC(row.created_at)}</td>
+							<td><code>{row.model_id}</code></td>
+							<td>{row.status}</td>
+							<td class="num">{row.input_tokens} / {row.output_tokens}</td>
+							<td class="num">{formatXMR(row.charged_piconero)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
 	</div>
 {/if}

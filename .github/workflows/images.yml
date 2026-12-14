@@ -1,0 +1,33 @@
+name: OCI Images, SBOM & Cosign Sign
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  build-scan-sign:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash scripts/config-check.sh
+      - name: Build locked multi-stage OCI images
+        run: |
+          docker build -f infra/Dockerfile.server -t cordova-server:${{ github.sha }} .
+          docker build -f infra/Dockerfile.frontend -t cordova-frontend:${{ github.sha }} .
+      - name: Generate CycloneDX SBOMs via Syft
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0 cordova-server:${{ github.sha }} -o cyclonedx-json > sbom-server.cdx.json
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0 cordova-frontend:${{ github.sha }} -o cyclonedx-json > sbom-frontend.cdx.json
+      - name: Scan OCI layers with Trivy (HIGH/CRITICAL blocking)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0 image --severity HIGH,CRITICAL --exit-code 1 cordova-server:${{ github.sha }}
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0 image --severity HIGH,CRITICAL --exit-code 1 cordova-frontend:${{ github.sha }}
+      - name: Verify image signature readiness with Cosign
+        run: |
+          docker run --rm gcr.io/projectsigstore/cosign:v2.4.3 version
+          echo "NOTE: Registry push and keyless/KMS cosign sign execute once GHCR_REGISTRY & COSIGN_KEY are configured in protected environment."

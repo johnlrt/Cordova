@@ -1,22 +1,30 @@
-import { describe, expect, it, vi } from 'vitest';
-import { ApiError, api, setCsrfToken } from './api';
+import { describe, expect, it } from 'vitest';
+import { ApiError, setCsrfToken, getCsrfToken, toSafeUserMessage, validateSafeNextPath } from './api';
+import { C2_ERROR_CODES } from './types';
 
-describe('api client', () => {
-	it('sends X-CSRF-Token on mutations and maps C2 error codes', async () => {
-		setCsrfToken('csrf-123');
-		const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-			expect((init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-123');
-			return new Response(
-				JSON.stringify({
-					error: { code: 'insufficient_funds', message: 'raw', type: 'rate_limit_error', param: null },
-					request_id: 'req-1'
-				}),
-				{ status: 429, headers: { 'content-type': 'application/json' } }
-			);
-		});
-		vi.stubGlobal('fetch', fetchMock);
+describe('API error taxonomy and safe routing', () => {
+	it('covers every C2 error code with non-empty English user guidance', () => {
+		for (const code of C2_ERROR_CODES) {
+			const msg = toSafeUserMessage(500, code);
+			expect(msg.length).toBeGreaterThan(10);
+		}
+		expect(toSafeUserMessage(429, 'rate_limited', undefined, 12)).toContain('12 seconds');
+	});
 
-		await expect(api.devDeposit('100')).rejects.toThrow(ApiError);
-		vi.unstubAllGlobals();
+	it('rejects external and protocol-relative redirect paths', () => {
+		expect(validateSafeNextPath('/dashboard/nodes')).toBe('/dashboard/nodes');
+		expect(validateSafeNextPath('//evil.invalid/phish')).toBe('/dashboard');
+		expect(validateSafeNextPath('https://evil.invalid')).toBe('/dashboard');
+		expect(validateSafeNextPath('/\\evil.invalid')).toBe('/dashboard');
+		expect(validateSafeNextPath(null)).toBe('/dashboard');
+	});
+
+	it('tracks CSRF tokens and ApiError metadata', () => {
+		setCsrfToken('csrf-test-123');
+		expect(getCsrfToken()).toBe('csrf-test-123');
+		const err = new ApiError(429, 'rate_limited', 'Retry later', 'req-123', null, 5, null);
+		expect(err.status).toBe(429);
+		expect(err.requestId).toBe('req-123');
+		expect(err.retryAfterSeconds).toBe(5);
 	});
 });

@@ -1,0 +1,497 @@
+package system_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+)
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Clean(filepath.Join(wd, "..", ".."))
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func computeNodeProof(secret, nodeID, nonce string) string {
+	msg := "cordova-node-auth-v1\n" + nodeID + "\n" + nonce
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(msg))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+type capturedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *capturedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *capturedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+type startedProcess struct {
+	cmd *exec.Cmd
+	out *capturedBuffer
+}
+
+func startBinary(t *testing.T, binPath string, env []string, extraArgs ...string) *startedProcess {
+	t.Helper()
+	cmd := exec.Command(binPath, extraArgs...)
+	cmd.Env = append(os.Environ(), env...)
+	buf := &capturedBuffer{}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start %s: %v", binPath, err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	return &startedProcess{cmd: cmd, out: buf}
+}
+
+func waitHealthy(t *testing.T, baseURL string, proc *startedProcess) {
+	t.Helper()
+	cli := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := cli.Get(baseURL + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("server at %s did not become /readyz in time; logs:\n%s", baseURL, proc.out.String())
+}
+
+type apiUserClient struct {
+	baseURL string
+	http    *http.Client
+	csrf    string
+}
+
+func registerUserAndKey(t *testing.T, baseURL, username, depositPiconero string) (*apiUserClient, string) {
+	t.Helper()
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+
+	regBody, _ := json.Marshal(map[string]any{
+		"username":               username,
+		"password":               "CorrectHorseBatteryStaple1!",
+		"privacy_notice_version": "privacy-v1",
+	})
+	resp, err := cli.Post(baseURL+"/api/auth/register", "application/json", bytes.NewReader(regBody))
+	if err != nil || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("register %s failed: status=%v body=%s err=%v", username, resp.StatusCode, string(b), err)
+	}
+	var regOut struct {
+		Session struct {
+			CSRFToken string `json:"csrf_token"`
+		} `json:"session"`
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&regOut)
+	resp.Body.Close()
+	csrf := regOut.CSRFToken
+	if csrf == "" {
+		csrf = regOut.Session.CSRFToken
+	}
+
+	uc := &apiUserClient{baseURL: baseURL, http: cli, csrf: csrf}
+	if depositPiconero != "" {
+		uc.postJSON(t, "/api/dev/deposit", map[string]any{"amount_piconero": depositPiconero}, http.StatusCreated)
+	}
+	keyResp := uc.postJSON(t, "/api/keys", map[string]any{
+		"name":                     "sys-key-" + username,
+		"permissions":              []string{"chat:write", "models:read", "usage:read"},
+		"model_ids":                []string{"cordova-chat-small-v1"},
+		"daily_spend_cap_piconero": "1000000000000",
+	}, http.StatusCreated)
+	var kOut struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(keyResp, &kOut)
+	if kOut.Secret == "" {
+		t.Fatalf("empty API key secret: %s", string(keyResp))
+	}
+	return uc, kOut.Secret
+}
+
+func (u *apiUserClient) createKey(t *testing.T, name string) (id string, secret string) {
+	t.Helper()
+	raw := u.postJSON(t, "/api/keys", map[string]any{
+		"name":                     name,
+		"permissions":              []string{"chat:write", "models:read", "usage:read"},
+		"model_ids":                []string{"cordova-chat-small-v1"},
+		"daily_spend_cap_piconero": "1000000000000",
+	}, http.StatusCreated)
+	var out struct {
+		Key struct {
+			ID string `json:"id"`
+		} `json:"key"`
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out.Key.ID, out.Secret
+}
+
+func (u *apiUserClient) postJSON(t *testing.T, path string, body any, wantCode int) []byte {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest(http.MethodPost, u.baseURL+path, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	if u.csrf != "" {
+		req.Header.Set("X-CSRF-Token", u.csrf)
+	}
+	resp, err := u.http.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	rb, _ := io.ReadAll(resp.Body)
+	if wantCode != 0 && resp.StatusCode != wantCode {
+		t.Fatalf("POST %s status=%d (want %d): %s", path, resp.StatusCode, wantCode, string(rb))
+	}
+	return rb
+}
+
+func enrollAndConnectNode(t *testing.T, uc *apiUserClient, baseURL, name string, handler mockInferenceHandler) (string, string, *mockNodeConn) {
+	t.Helper()
+	startRaw := uc.postJSON(t, "/api/node/enrollments", map[string]any{
+		"device_name":  name,
+		"node_version": "0.2.0",
+		"hwid_hash":    strings.Repeat("a", 64),
+	}, http.StatusCreated)
+	var startOut struct {
+		UserCode   string `json:"user_code"`
+		DeviceCode string `json:"device_code"`
+	}
+	_ = json.Unmarshal(startRaw, &startOut)
+
+	uc.postJSON(t, "/api/nodes/link", map[string]any{
+		"user_code": startOut.UserCode,
+		"name":      name,
+	}, http.StatusCreated)
+
+	exchBody, _ := json.Marshal(map[string]any{"device_code": startOut.DeviceCode})
+	exchResp, err := http.Post(baseURL+"/api/node/enrollments/token", "application/json", bytes.NewReader(exchBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exchResp.Body.Close()
+	var exchOut struct {
+		NodeID     string `json:"node_id"`
+		NodeSecret string `json:"node_secret"`
+	}
+	_ = json.NewDecoder(exchResp.Body).Decode(&exchOut)
+	if exchOut.NodeID == "" || exchOut.NodeSecret == "" {
+		t.Fatalf("enroll exchange failed for %s", name)
+	}
+	conn := connectMockNode(t, baseURL, exchOut.NodeID, exchOut.NodeSecret, handler)
+	return exchOut.NodeID, exchOut.NodeSecret, conn
+}
+
+type mockInferenceHandler func(ctx context.Context, send func(typ string, reqID *string, payload any, errObj map[string]any), reqID *string, attemptID, leaseID string)
+
+type mockNodeConn struct {
+	nodeID    string
+	secret    string
+	baseURL   string
+	cancel    context.CancelFunc
+	closed    chan struct{}
+	accessTok atomic.Value
+}
+
+func (m *mockNodeConn) Stop() {
+	if m.cancel != nil {
+		m.cancel()
+		select {
+		case <-m.closed:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler mockInferenceHandler) *mockNodeConn {
+	t.Helper()
+	cli := &http.Client{Timeout: 5 * time.Second}
+	cBody, _ := json.Marshal(map[string]any{"node_id": nodeID})
+	cResp, err := cli.Post(baseURL+"/api/node/auth/challenge", "application/json", bytes.NewReader(cBody))
+	if err != nil {
+		t.Fatalf("node challenge: %v", err)
+	}
+	var chal struct {
+		Nonce string `json:"nonce"`
+	}
+	_ = json.NewDecoder(cResp.Body).Decode(&chal)
+	cResp.Body.Close()
+
+	tBody, _ := json.Marshal(map[string]any{
+		"node_id": nodeID,
+		"nonce":   chal.Nonce,
+		"proof":   computeNodeProof(nodeSecret, nodeID, chal.Nonce),
+	})
+	tResp, err := cli.Post(baseURL+"/api/node/auth/token", "application/json", bytes.NewReader(tBody))
+	if err != nil || tResp.StatusCode != 200 {
+		t.Fatalf("node token status=%v err=%v", tResp.StatusCode, err)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(tResp.Body).Decode(&tok)
+	tResp.Body.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/api/node/ws"
+	ctx, cancel := context.WithCancel(context.Background())
+	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok.AccessToken}},
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("node ws dial: %v", err)
+	}
+
+	hw := map[string]any{
+		"platform": "linux", "arch": "x86_64", "backend": "cpu",
+		"reported_total_vram_bytes": 0, "reported_free_vram_bytes": 0, "ram_bytes": 8 * 1024 * 1024 * 1024,
+	}
+	var seqMu sync.Mutex
+	var seq uint32
+	var sessionID string
+
+	sendFrame := func(typ string, reqID *string, payload any, errObj map[string]any) {
+		seqMu.Lock()
+		defer seqMu.Unlock()
+		seq++
+		pb, _ := json.Marshal(payload)
+		var sidPtr *string
+		if sessionID != "" {
+			s := sessionID
+			sidPtr = &s
+		}
+		env := map[string]any{
+			"v": 1, "type": typ, "message_id": uuid.NewString(), "request_id": reqID,
+			"session_id": sidPtr, "seq": seq, "sent_at": time.Now().UTC().Format(time.RFC3339),
+			"payload": json.RawMessage(pb),
+		}
+		if errObj != nil {
+			env["error"] = errObj
+		}
+		b, _ := json.Marshal(env)
+		wCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer wCancel()
+		_ = wsConn.Write(wCtx, websocket.MessageText, b)
+	}
+
+	sendFrame("hello", nil, map[string]any{
+		"node_id": nodeID, "node_version": "0.2.0", "protocol_versions": []int{1},
+		"hardware": hw, "hwid_hash": strings.Repeat("a", 64),
+	}, nil)
+
+	_, rawWelcome, err := wsConn.Read(ctx)
+	if err != nil {
+		cancel()
+		t.Fatalf("read welcome: %v", err)
+	}
+	var welcome struct {
+		Type      string  `json:"type"`
+		SessionID *string `json:"session_id"`
+	}
+	_ = json.Unmarshal(rawWelcome, &welcome)
+	if welcome.Type != "welcome" || welcome.SessionID == nil {
+		cancel()
+		t.Fatalf("expected welcome, got %s", string(rawWelcome))
+	}
+	sessionID = *welcome.SessionID
+
+	models := []map[string]any{{
+		"model_id": "cordova-chat-small-v1", "state": "loaded", "max_slots": 4, "active_slots": 0,
+	}}
+	sendFrame("heartbeat", nil, map[string]any{"active_leases": []string{}, "hardware": hw, "models": models}, nil)
+	_, _, err = wsConn.Read(ctx) // heartbeat.ack
+	if err != nil {
+		cancel()
+		t.Fatalf("read heartbeat.ack: %v", err)
+	}
+
+	mc := &mockNodeConn{
+		nodeID: nodeID, secret: nodeSecret, baseURL: baseURL,
+		cancel: cancel, closed: make(chan struct{}),
+	}
+	mc.accessTok.Store(tok.AccessToken)
+
+	go func() {
+		defer close(mc.closed)
+		defer func() { _ = wsConn.Close(websocket.StatusNormalClosure, "bye") }()
+		for {
+			_, raw, rErr := wsConn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var env struct {
+				Type      string          `json:"type"`
+				RequestID *string         `json:"request_id"`
+				Payload   json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(raw, &env) != nil {
+				continue
+			}
+			if env.Type == "inference.start" && handler != nil {
+				var p struct {
+					AttemptID string `json:"attempt_id"`
+					LeaseID   string `json:"lease_id"`
+				}
+				_ = json.Unmarshal(env.Payload, &p)
+				go handler(ctx, sendFrame, env.RequestID, p.AttemptID, p.LeaseID)
+			} else if env.Type == "model.query" {
+				var p struct {
+					CommandID string `json:"command_id"`
+					ModelID   string `json:"model_id"`
+				}
+				_ = json.Unmarshal(env.Payload, &p)
+				sendFrame("model.state", env.RequestID, map[string]any{
+					"command_id": p.CommandID, "model_id": p.ModelID, "state": "loaded", "max_slots": 4,
+				}, nil)
+			}
+		}
+	}()
+
+	t.Cleanup(func() { mc.Stop() })
+	return mc
+}
+
+func doChatCompletion(t *testing.T, baseURL, apiKey string, stream bool, prompt string) (int, string, time.Duration) {
+	t.Helper()
+	cli := &http.Client{Timeout: 30 * time.Second}
+	body, _ := json.Marshal(map[string]any{
+		"model":    "cordova-chat-small-v1",
+		"stream":   stream,
+		"messages": []map[string]string{{"role": "user", "content": prompt}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	resp, err := cli.Do(req)
+	if err != nil {
+		return 0, err.Error(), time.Since(start)
+	}
+	defer resp.Body.Close()
+
+	var firstChunkDur time.Duration
+	var sb strings.Builder
+	if stream && resp.StatusCode == http.StatusOK {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if firstChunkDur == 0 && strings.HasPrefix(line, "data:") {
+				firstChunkDur = time.Since(start)
+			}
+			sb.WriteString(line)
+			sb.WriteByte('\n')
+		}
+	} else {
+		rb, _ := io.ReadAll(resp.Body)
+		firstChunkDur = time.Since(start)
+		sb.Write(rb)
+	}
+	if firstChunkDur == 0 {
+		firstChunkDur = time.Since(start)
+	}
+	return resp.StatusCode, sb.String(), firstChunkDur
+}
+
+func writeSnapshotJSON(t *testing.T, path string, accounts map[string]any, nodes map[string]any) {
+	t.Helper()
+	state := map[string]any{
+		"accounts":                      accounts,
+		"username_index":                map[string]string{},
+		"sessions":                      map[string]any{},
+		"step_up_tokens":                map[string]any{},
+		"live_tickets":                  map[string]any{},
+		"used_totp_steps":               map[string]int64{},
+		"api_keys":                      map[string]any{},
+		"key_hash_index":                map[string]string{},
+		"enrollments":                   map[string]any{},
+		"user_code_index":               map[string]string{},
+		"device_code_index":             map[string]string{},
+		"nodes":                         nodes,
+		"node_challenges":               map[string]any{},
+		"used_jtis":                     map[string]string{},
+		"ledger":                        []any{},
+		"account_ledger":                []any{},
+		"tombstones":                    map[string]any{},
+		"usage":                         []any{},
+		"deposits":                      []any{},
+		"payouts":                       []any{},
+		"idempotency":                   map[string]any{},
+		"live_events":                   map[string]any{},
+		"resource_rev":                  map[string]int64{},
+		"active_requests":               map[string]any{},
+		"controls":                      map[string]string{},
+		"earning_lots":                  map[string]any{},
+		"holds":                         map[string]any{},
+		"platform_equity_piconero":      0,
+		"cash_hot_piconero":             0,
+		"cash_cold_piconero":            0,
+		"cash_in_transit_piconero":      0,
+		"network_fee_expense_piconero":  0,
+		"verification_expense_piconero": 0,
+		"chain_loss_expense_piconero":   0,
+		"live_seq":                      0,
+	}
+	b, _ := json.Marshal(state)
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func unusedCheck() { _ = fmt.Sprintf("") }

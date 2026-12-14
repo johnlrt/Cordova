@@ -3,25 +3,42 @@ package httpapi
 import (
 	"crypto/subtle"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
+	"github.com/johnlrt/deliciouscow/server/internal/limits"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
 )
 
+var usernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,64}$`)
+
 func buildSessionView(acc *store.Account, ses *store.Session) types.SessionView {
 	return types.SessionView{
-		AccountID:              acc.ID,
-		Username:               acc.Username,
-		CSRFToken:              ses.CSRFToken,
-		TOTPEnabled:            acc.TOTPEnabled,
-		PrivacyNoticeVersion:   acc.PrivacyNoticeVersion,
-		SessionExpiresAt:       types.FormatTS(ses.ExpiresAt),
-		RecoveryCodesRemaining: len(acc.RecoveryCodeHashes),
+		Account: types.Account{
+			ID:                   acc.ID,
+			Username:             acc.Username,
+			CreatedAt:            types.FormatTS(acc.CreatedAt),
+			TOTPEnabled:          acc.TOTPEnabled,
+			PrivacyNoticeVersion: acc.PrivacyNoticeVersion,
+		},
+		CSRFToken: ses.CSRFToken,
+		ExpiresAt: types.FormatTS(ses.ExpiresAt),
 	}
+}
+
+func (s *Server) decryptSecretOrLegacy(stored string) (string, error) {
+	if stored == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(stored, "gcm1:") {
+		return s.Auth.DecryptNodeSecret(stored)
+	}
+	return stored, nil
 }
 
 func (s *Server) createSessionLocked(tx *store.Tx, accountID string, now time.Time) (rawToken string, ses *store.Session, err error) {
@@ -54,20 +71,28 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		PrivacyNoticeVersion string `json:"privacy_notice_version"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckRegisterRate(r.Context(), srcHash); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many registration requests", nil)
+			return
+		}
+	}
 	req.Username = strings.TrimSpace(req.Username)
-	if len(req.Username) < 3 || len(req.Username) > 64 {
-		writeErr(w, r, "invalid_request", "username must be 3-64 characters", types.ErrPtr("username"))
+	if !usernameRe.MatchString(req.Username) {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "username must be 3-64 chars (letters, digits, ., _, -)", types.ErrPtr("username"))
 		return
 	}
 	if len(req.Password) < 12 || len(req.Password) > 128 {
-		writeErr(w, r, "invalid_request", "password must be 12-128 characters", types.ErrPtr("password"))
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "password must be 12-128 characters", types.ErrPtr("password"))
 		return
 	}
-	if req.PrivacyNoticeVersion == "" {
-		writeErr(w, r, "invalid_request", "privacy_notice_version is required", types.ErrPtr("privacy_notice_version"))
+	if req.PrivacyNoticeVersion != contracts.PrivacyNoticeVersion {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "privacy_notice_version must be "+contracts.PrivacyNoticeVersion, types.ErrPtr("privacy_notice_version"))
 		return
 	}
 	pwHash, err := auth.HashPassword(req.Password)
@@ -75,7 +100,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, "server_error", "internal error", nil)
 		return
 	}
-	plainCodes, codeHashes, err := auth.GenerateRecoveryCodes(8)
+	plainCodes, codeHashes, err := s.Auth.GenerateRecoveryCodes(8)
 	if err != nil {
 		writeErr(w, r, "server_error", "internal error", nil)
 		return
@@ -100,7 +125,6 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		tx.Accounts[accID] = acc
 		tx.UsernameIndex[strings.ToLower(req.Username)] = accID
 		var ses *store.Session
-		var err error
 		rawTok, ses, err = s.createSessionLocked(tx, accID, now)
 		if err != nil {
 			return err
@@ -109,18 +133,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err == store.ErrAlreadyExists {
-		writeErr(w, r, "conflict", "username already exists", types.ErrPtr("username"))
+		writeErr(w, r, contracts.ErrCodeConflict, "username already exists", types.ErrPtr("username"))
 		return
 	}
 	if err != nil {
-		writeErr(w, r, "server_error", "internal error", nil)
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "internal error", nil)
 		return
 	}
+	view.RecoveryCodes = plainCodes
 	s.setSessionCookie(w, r, rawTok)
-	writeJSON(w, http.StatusCreated, types.RegisterResponse{
-		SessionView:   view,
-		RecoveryCodes: plainCodes,
-	})
+	writeJSON(w, http.StatusCreated, view)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -130,25 +152,107 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		TOTPCode string `json:"totp_code"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
+	uname := strings.ToLower(strings.TrimSpace(req.Username))
+	if uname == "" || req.Password == "" {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
+		return
+	}
+	srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+	unameHash := s.Auth.HashWithPepper(uname)
+	if s.Limits != nil {
+		if err := s.Limits.CheckAuthFailureRate(r.Context(), srcHash, unameHash); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many authentication failures", nil)
+			return
+		}
+	}
+
+	var accID, pwHash, totpSecretEnc string
+	var totpEnabled bool
+	var found bool
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+		if id, ok := tx.UsernameIndex[uname]; ok {
+			if acc := tx.Accounts[id]; acc != nil {
+				found = true
+				accID = id
+				pwHash = acc.PasswordHash
+				totpEnabled = acc.TOTPEnabled
+				totpSecretEnc = acc.TOTPSecret
+			}
+		}
+		return nil
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
+
+	if !found {
+		auth.DummyVerifyPassword(req.Password)
+		if s.Limits != nil {
+			s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
+		}
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
+		return
+	}
+	if !auth.VerifyPassword(req.Password, pwHash) {
+		if s.Limits != nil {
+			s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
+		}
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
+		return
+	}
+
 	now := s.Store.Now()
+	var totpStep int64
+	if totpEnabled {
+		if strings.TrimSpace(req.TOTPCode) == "" {
+			writeErr(w, r, contracts.ErrCodeUnauthenticated, "totp code required", types.ErrPtr("totp_code"))
+			return
+		}
+		secret, err := s.decryptSecretOrLegacy(totpSecretEnc)
+		if err != nil {
+			if s.Limits != nil {
+				s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
+			}
+			writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
+			return
+		}
+		ok, step := auth.VerifyTOTP(secret, req.TOTPCode, now)
+		if !ok {
+			if s.Limits != nil {
+				s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
+			}
+			writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
+			return
+		}
+		totpStep = step
+	}
+
+	var rehashed string
+	if auth.NeedsRehash(pwHash) {
+		if h, err := auth.HashPassword(req.Password); err == nil {
+			rehashed = h
+		}
+	}
+
 	var rawTok string
 	var view types.SessionView
 	err := s.Store.WithLock(func(tx *store.Tx) error {
-		accID, ok := tx.UsernameIndex[strings.ToLower(strings.TrimSpace(req.Username))]
-		if !ok {
-			return store.ErrNotFound
-		}
 		acc := tx.Accounts[accID]
-		if !auth.VerifyPassword(req.Password, acc.PasswordHash) {
+		if acc == nil {
 			return store.ErrNotFound
 		}
-		if acc.TOTPEnabled {
-			if req.TOTPCode == "" || !auth.VerifyTOTP(acc.TOTPSecret, req.TOTPCode, now) {
-				return store.ErrNotFound
+		if totpEnabled {
+			if prevStep, seen := tx.UsedTOTPSteps[accID]; seen && totpStep <= prevStep {
+				return store.ErrConflict
 			}
+			tx.UsedTOTPSteps[accID] = totpStep
+		}
+		if rehashed != "" {
+			acc.PasswordHash = rehashed
 		}
 		var ses *store.Session
 		var err error
@@ -160,7 +264,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "invalid credentials", nil)
+		if s.Limits != nil {
+			s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
+		}
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 		return
 	}
 	s.setSessionCookie(w, r, rawTok)
@@ -174,11 +281,21 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		NewPassword  string `json:"new_password"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
+	srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+	unameNorm := strings.ToLower(strings.TrimSpace(req.Username))
+	unameHash := s.Auth.HashWithPepper(unameNorm)
+	if s.Limits != nil {
+		if err := s.Limits.CheckAuthFailureRate(r.Context(), srcHash, unameHash); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many authentication failures", nil)
+			return
+		}
+	}
 	if len(req.NewPassword) < 12 || len(req.NewPassword) > 128 {
-		writeErr(w, r, "invalid_request", "new_password must be 12-128 characters", types.ErrPtr("new_password"))
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "new_password must be 12-128 characters", types.ErrPtr("new_password"))
 		return
 	}
 	pwHash, err := auth.HashPassword(req.NewPassword)
@@ -186,19 +303,21 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, "server_error", "internal error", nil)
 		return
 	}
-	codeHash := auth.SHA256Hex(strings.TrimSpace(req.RecoveryCode))
+	pepperedHash := s.Auth.HashRecoveryCode(req.RecoveryCode)
+	legacySHA := auth.SHA256Hex(strings.TrimSpace(req.RecoveryCode))
 	now := s.Store.Now()
-	var rawTok string
+	var accID, rawTok string
 	var view types.SessionView
 	err = s.Store.WithLock(func(tx *store.Tx) error {
-		accID, ok := tx.UsernameIndex[strings.ToLower(strings.TrimSpace(req.Username))]
+		id, ok := tx.UsernameIndex[unameNorm]
 		if !ok {
 			return store.ErrNotFound
 		}
-		acc := tx.Accounts[accID]
+		acc := tx.Accounts[id]
 		matchedIdx := -1
 		for i, h := range acc.RecoveryCodeHashes {
-			if subtle.ConstantTimeCompare([]byte(h), []byte(codeHash)) == 1 {
+			if subtle.ConstantTimeCompare([]byte(h), []byte(pepperedHash)) == 1 ||
+				subtle.ConstantTimeCompare([]byte(h), []byte(legacySHA)) == 1 {
 				matchedIdx = i
 				break
 			}
@@ -206,6 +325,7 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		if matchedIdx < 0 {
 			return store.ErrNotFound
 		}
+		accID = id
 		// Consume recovery code, revoke all existing sessions, reset TOTP, lock payouts 24h
 		acc.RecoveryCodeHashes = append(acc.RecoveryCodeHashes[:matchedIdx], acc.RecoveryCodeHashes[matchedIdx+1:]...)
 		acc.PasswordHash = pwHash
@@ -227,9 +347,13 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "invalid username or recovery code", nil)
+		if s.Limits != nil {
+			s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
+		}
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid username or recovery code", nil)
 		return
 	}
+	s.Hub.RevokeAccountSessions(accID)
 	s.setSessionCookie(w, r, rawTok)
 	writeJSON(w, http.StatusOK, view)
 }
@@ -237,15 +361,25 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "session expired or missing", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "session expired or missing", nil)
 		return
 	}
 	var view types.SessionView
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
-		acc := tx.Accounts[ses.AccountID]
-		view = buildSessionView(acc, ses)
+	var found bool
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+		if acc := tx.Accounts[ses.AccountID]; acc != nil {
+			found = true
+			view = buildSessionView(acc, ses)
+		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
+	if !found {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "account missing", nil)
+		return
+	}
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -258,8 +392,40 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		delete(tx.Sessions, ses.TokenHash)
 		return nil
 	})
+	s.Hub.RevokeSession(ses.ID)
 	s.clearSessionCookie(w, r)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleLiveTicket(w http.ResponseWriter, r *http.Request) {
+	ses, ok := s.requireSessionCSRF(w, r)
+	if !ok {
+		return
+	}
+	rawTicket, err := auth.RandomHex(32)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
+	now := s.Store.Now()
+	exp := now.Add(30 * time.Second)
+	th := auth.SHA256Hex(rawTicket)
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
+		tx.LiveTickets[th] = &store.LiveTicket{
+			TokenHash: th,
+			SessionID: ses.ID,
+			AccountID: ses.AccountID,
+			ExpiresAt: exp,
+		}
+		return nil
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, types.LiveTicket{
+		Ticket:    rawTicket,
+		ExpiresAt: types.FormatTS(exp),
+	})
 }
 
 func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
@@ -272,36 +438,81 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		TOTPCode string `json:"totp_code"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
+		return
+	}
+	var pwHash, curSecretEnc, username string
+	var curEnabled bool
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+		acc := tx.Accounts[ses.AccountID]
+		if acc == nil {
+			return store.ErrNotFound
+		}
+		pwHash = acc.PasswordHash
+		curEnabled = acc.TOTPEnabled
+		curSecretEnc = acc.TOTPSecret
+		username = acc.Username
+		return nil
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
+		return
+	}
+	if !auth.VerifyPassword(req.Password, pwHash) {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 		return
 	}
 	now := s.Store.Now()
-	secret, _ := auth.RandomBase32(20)
+	var step int64
+	if curEnabled {
+		curPlain, err := s.decryptSecretOrLegacy(curSecretEnc)
+		if err != nil {
+			writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
+			return
+		}
+		var ok bool
+		ok, step = auth.VerifyTOTP(curPlain, req.TOTPCode, now)
+		if !ok {
+			writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid totp code", nil)
+			return
+		}
+	}
+
+	secret, err := auth.RandomBase32(20)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
+	encSecret, err := s.Auth.EncryptNodeSecret(secret)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
 	setupID := uuid.NewString()
 	expiresAt := now.Add(10 * time.Minute)
-	var uri string
-	err := s.Store.WithLock(func(tx *store.Tx) error {
+	uri := auth.BuildOTPAuthURI(username, secret)
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
 		acc := tx.Accounts[ses.AccountID]
-		if !auth.VerifyPassword(req.Password, acc.PasswordHash) {
+		if acc == nil {
 			return store.ErrNotFound
 		}
-		if acc.TOTPEnabled && !auth.VerifyTOTP(acc.TOTPSecret, req.TOTPCode, now) {
-			return store.ErrNotFound
+		if curEnabled {
+			if prev, seen := tx.UsedTOTPSteps[ses.AccountID]; seen && step <= prev {
+				return store.ErrConflict
+			}
+			tx.UsedTOTPSteps[ses.AccountID] = step
 		}
 		acc.PendingTOTPSetupID = setupID
-		acc.PendingTOTPSecret = secret
+		acc.PendingTOTPSecret = encSecret
 		acc.PendingTOTPExpiresAt = &expiresAt
-		uri = auth.BuildOTPAuthURI(acc.Username, secret)
 		return nil
-	})
-	if err != nil {
-		writeErr(w, r, "unauthenticated", "invalid credentials", nil)
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"setup_id":   setupID,
+		"setup_id":    setupID,
 		"otpauth_uri": uri,
-		"expires_at": types.FormatTS(expiresAt),
+		"expires_at":  types.FormatTS(expiresAt),
 	})
 }
 
@@ -315,18 +526,27 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		Code    string `json:"code"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
 	now := s.Store.Now()
 	err := s.Store.WithLock(func(tx *store.Tx) error {
 		acc := tx.Accounts[ses.AccountID]
-		if acc.PendingTOTPSetupID == "" || acc.PendingTOTPSetupID != req.SetupID || acc.PendingTOTPExpiresAt == nil || now.After(*acc.PendingTOTPExpiresAt) {
+		if acc == nil || acc.PendingTOTPSetupID == "" || acc.PendingTOTPSetupID != req.SetupID || acc.PendingTOTPExpiresAt == nil || now.After(*acc.PendingTOTPExpiresAt) {
 			return store.ErrNotFound
 		}
-		if !auth.VerifyTOTP(acc.PendingTOTPSecret, req.Code, now) {
+		pendingPlain, err := s.decryptSecretOrLegacy(acc.PendingTOTPSecret)
+		if err != nil {
 			return store.ErrConflict
 		}
+		ok, step := auth.VerifyTOTP(pendingPlain, req.Code, now)
+		if !ok {
+			return store.ErrConflict
+		}
+		if prev, seen := tx.UsedTOTPSteps[ses.AccountID]; seen && step <= prev {
+			return store.ErrConflict
+		}
+		tx.UsedTOTPSteps[ses.AccountID] = step
 		acc.TOTPEnabled = true
 		acc.TOTPSecret = acc.PendingTOTPSecret
 		acc.PendingTOTPSetupID = ""
@@ -335,7 +555,7 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, r, "invalid_request", "invalid or expired totp setup/code", nil)
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid or expired totp setup/code", nil)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -351,20 +571,54 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		TOTPCode string `json:"totp_code"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
+		return
+	}
+	var pwHash, totpSecretEnc string
+	var totpEnabled bool
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+		acc := tx.Accounts[ses.AccountID]
+		if acc == nil {
+			return store.ErrNotFound
+		}
+		pwHash = acc.PasswordHash
+		totpEnabled = acc.TOTPEnabled
+		totpSecretEnc = acc.TOTPSecret
+		return nil
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "step-up verification failed", nil)
+		return
+	}
+	if !totpEnabled {
+		writeErr(w, r, contracts.ErrCodeVerificationRequired, "TOTP must be enabled for step-up verification", nil)
+		return
+	}
+	if !auth.VerifyPassword(req.Password, pwHash) {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "step-up verification failed", nil)
+		return
+	}
+	secretPlain, err := s.decryptSecretOrLegacy(totpSecretEnc)
+	if err != nil {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "step-up verification failed", nil)
 		return
 	}
 	now := s.Store.Now()
-	raw, _ := auth.RandomHex(24)
+	validTOTP, step := auth.VerifyTOTP(secretPlain, req.TOTPCode, now)
+	if !validTOTP {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid or expired totp code", nil)
+		return
+	}
+	raw, err := auth.RandomHex(24)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
 	exp := now.Add(5 * time.Minute)
-	err := s.Store.WithLock(func(tx *store.Tx) error {
-		acc := tx.Accounts[ses.AccountID]
-		if !auth.VerifyPassword(req.Password, acc.PasswordHash) {
-			return store.ErrNotFound
+	err = s.Store.WithLock(func(tx *store.Tx) error {
+		if prev, seen := tx.UsedTOTPSteps[ses.AccountID]; seen && step <= prev {
+			return store.ErrConflict
 		}
-		if acc.TOTPEnabled && !auth.VerifyTOTP(acc.TOTPSecret, req.TOTPCode, now) {
-			return store.ErrNotFound
-		}
+		tx.UsedTOTPSteps[ses.AccountID] = step
 		th := auth.SHA256Hex(raw)
 		tx.StepUpTokens[th] = &store.StepUpToken{
 			TokenHash: th,
@@ -375,7 +629,7 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "step-up verification failed", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "step-up verification failed", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -384,32 +638,50 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func keyRecordCapDTO(capPtr *types.Money) contracts.Money {
+	if capPtr == nil {
+		return types.ContractMoney(types.Money(contracts.MaxPiconero))
+	}
+	return types.ContractMoney(*capPtr)
+}
+
 func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	var out []types.APIKey
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for _, k := range tx.APIKeys {
 			if k.AccountID != ses.AccountID || k.RevokedAt != nil {
 				continue
+			}
+			perms := k.Permissions
+			if perms == nil {
+				perms = []string{}
+			}
+			mids := k.ModelIDs
+			if mids == nil {
+				mids = []string{}
 			}
 			out = append(out, types.APIKey{
 				ID:                    k.ID,
 				Name:                  k.Name,
 				Prefix:                k.Prefix,
-				Permissions:           k.Permissions,
-				ModelIDs:              k.ModelIDs,
-				DailySpendCapPiconero: k.DailySpendCapPiconero,
+				Permissions:           perms,
+				ModelIDs:              mids,
+				DailySpendCapPiconero: keyRecordCapDTO(k.DailySpendCapPiconero),
 				CreatedAt:             types.FormatTS(k.CreatedAt),
 				LastUsedAt:            types.FormatTSPtr(k.LastUsedAt),
 				RevokedAt:             types.FormatTSPtr(k.RevokedAt),
 			})
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if out == nil {
 		out = []types.APIKey{}
 	}
@@ -422,24 +694,74 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name                  string       `json:"name"`
-		Permissions           []string     `json:"permissions"`
-		ModelIDs              []string     `json:"model_ids"`
-		DailySpendCapPiconero *types.Money `json:"daily_spend_cap_piconero"`
+		Name                  string           `json:"name"`
+		Permissions           []string         `json:"permissions"`
+		ModelIDs              []string         `json:"model_ids"`
+		DailySpendCapPiconero *contracts.Money `json:"daily_spend_cap_piconero"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		writeErr(w, r, "invalid_request", "name is required", types.ErrPtr("name"))
+	if req.Name == "" || len(req.Name) > 64 {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "name must be 1-64 characters", types.ErrPtr("name"))
 		return
 	}
 	if len(req.Permissions) == 0 {
-		req.Permissions = []string{"chat:write", "usage:read"}
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "permissions must be non-empty", types.ErrPtr("permissions"))
+		return
 	}
-	randPart, _ := auth.RandomHex(24)
+	permSeen := make(map[string]struct{}, len(req.Permissions))
+	cleanPerms := make([]string, 0, len(req.Permissions))
+	for _, p := range req.Permissions {
+		switch p {
+		case "chat:write", "models:read", "usage:read":
+		default:
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "unsupported permission: "+p, types.ErrPtr("permissions"))
+			return
+		}
+		if _, dup := permSeen[p]; dup {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "duplicate permission: "+p, types.ErrPtr("permissions"))
+			return
+		}
+		permSeen[p] = struct{}{}
+		cleanPerms = append(cleanPerms, p)
+	}
+	if len(req.ModelIDs) == 0 {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "model_ids must be non-empty", types.ErrPtr("model_ids"))
+		return
+	}
+	modelSeen := make(map[string]struct{}, len(req.ModelIDs))
+	cleanModels := make([]string, 0, len(req.ModelIDs))
+	for _, mid := range req.ModelIDs {
+		if _, ok := s.findCatalogModel(mid); !ok {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "unknown model_id: "+mid, types.ErrPtr("model_ids"))
+			return
+		}
+		if _, dup := modelSeen[mid]; dup {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "duplicate model_id: "+mid, types.ErrPtr("model_ids"))
+			return
+		}
+		modelSeen[mid] = struct{}{}
+		cleanModels = append(cleanModels, mid)
+	}
+	if req.DailySpendCapPiconero == nil {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "daily_spend_cap_piconero is required", types.ErrPtr("daily_spend_cap_piconero"))
+		return
+	}
+	capVal, err := req.DailySpendCapPiconero.Int64()
+	if err != nil {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid daily_spend_cap_piconero", types.ErrPtr("daily_spend_cap_piconero"))
+		return
+	}
+	capMoney := types.Money(capVal)
+
+	randPart, err := auth.RandomHex(32)
+	if err != nil {
+		writeErr(w, r, "server_error", "internal error", nil)
+		return
+	}
 	secret := "cvk_" + randPart
 	verifier := s.Auth.HashWithPepper(secret)
 	now := s.Store.Now()
@@ -450,16 +772,28 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Name:                  req.Name,
 		Prefix:                secret[:12],
 		VerifierHash:          verifier,
-		Permissions:           req.Permissions,
-		ModelIDs:              req.ModelIDs,
-		DailySpendCapPiconero: req.DailySpendCapPiconero,
+		Permissions:           cleanPerms,
+		ModelIDs:              cleanModels,
+		DailySpendCapPiconero: &capMoney,
 		CreatedAt:             now,
 	}
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
+	err = s.Store.WithLock(func(tx *store.Tx) error {
+		acc := tx.Accounts[ses.AccountID]
+		if acc == nil || acc.PrivacyNoticeVersion != contracts.PrivacyNoticeVersion {
+			return store.ErrConflict
+		}
 		tx.APIKeys[id] = rec
 		tx.KeyHashIndex[verifier] = id
 		return nil
 	})
+	if err == store.ErrConflict {
+		writeErr(w, r, contracts.ErrCodeForbidden, "privacy notice must be acknowledged", nil)
+		return
+	}
+	if err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"key": types.APIKey{
 			ID:                    rec.ID,
@@ -467,8 +801,10 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 			Prefix:                rec.Prefix,
 			Permissions:           rec.Permissions,
 			ModelIDs:              rec.ModelIDs,
-			DailySpendCapPiconero: rec.DailySpendCapPiconero,
+			DailySpendCapPiconero: keyRecordCapDTO(rec.DailySpendCapPiconero),
 			CreatedAt:             types.FormatTS(rec.CreatedAt),
+			LastUsedAt:            nil,
+			RevokedAt:             nil,
 		},
 		"secret": secret,
 	})
@@ -481,11 +817,27 @@ func (s *Server) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	now := s.Store.Now()
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
-		if k, exists := tx.APIKeys[id]; exists && k.AccountID == ses.AccountID && k.RevokedAt == nil {
-			k.RevokedAt = &now
+	var found, newlyRevoked bool
+	if err := s.Store.WithLock(func(tx *store.Tx) error {
+		if k, exists := tx.APIKeys[id]; exists && k.AccountID == ses.AccountID {
+			found = true
+			if k.RevokedAt == nil {
+				k.RevokedAt = &now
+				delete(tx.KeyHashIndex, k.VerifierHash)
+				newlyRevoked = true
+			}
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
+	if !found {
+		writeErr(w, r, contracts.ErrCodeNotFound, "api key not found", nil)
+		return
+	}
+	if newlyRevoked {
+		s.cancelKeyRequests(id)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

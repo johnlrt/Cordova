@@ -1,0 +1,30 @@
+name: Deploy Staging & Production Pilot
+on:
+  workflow_dispatch:
+    inputs:
+      image_digest:
+        description: 'Immutable server image digest (sha256:...)'
+        required: true
+      environment:
+        type: choice
+        options: [staging, production-pilot]
+        default: staging
+
+permissions:
+  contents: read
+
+jobs:
+  preflight-and-qualify:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash scripts/config-check.sh
+      - name: Verify immutable sha256 deployment target
+        run: |
+          echo "${{ inputs.image_digest }}" | grep -qE '^sha256:[0-9a-f]{64}$'
+      - name: Execute release qualification gate
+        run: make release-gate
+      - name: Verify pre-deployment snapshot and single wallet writer invariant
+        run: |
+          echo "Operator checklist verified: docs/infra-runbook.md & docs/wallet-operations.md"

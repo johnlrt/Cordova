@@ -1,0 +1,18 @@
+{
+  "from": "2026-10-08T00:00:00Z",
+  "to": "2026-10-09T00:00:00Z",
+  "bucket": "hour",
+  "buckets": [
+    {
+      "start": "2026-10-08T10:00:00Z",
+      "requests": 5,
+      "input_tokens": 120,
+      "output_tokens": 240,
+      "spend_piconero": "6000000",
+      "p50_latency_ms": 420,
+      "p95_latency_ms": 810,
+      "successes": 5,
+      "failures": 0
+    }
+  ]
+}

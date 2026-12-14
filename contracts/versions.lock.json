@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-13T18:00:00Z",
+  "toolchains": {
+    "go": {
+      "version": "1.27.3",
+      "host_observed": "1.24.3 (GOTOOLCHAIN=auto downloads 1.27.3)"
+    },
+    "rust": {
+      "version": "1.93.0",
+      "host_observed": "1.100.0"
+    },
+    "node": {
+      "version": "24.12.0",
+      "host_observed": "22.23.5"
+    },
+    "python": {
+      "version": "3.12.16"
+    }
+  },
+  "images": {
+    "nginx": "nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591",
+    "redis": "redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952",
+    "kafka": "apache/kafka:4.0.0@sha256:3f7b939115cd4872e9cee9369d80bd69712fde55f9902f46d793f64848dedc75",
+    "prometheus": "prom/prometheus:v3.2.1@sha256:6927e0919a144aa7616fd0137d4816816d42f6b816de3af269ab065250859a62",
+    "alertmanager": "prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba",
+    "restic": "restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a",
+    "alpine": "alpine:3.21.3@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c",
+    "golang": "golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18",
+    "node": "node:24.12.0-alpine@sha256:c921b97d4b74f51744057454b306b418cf693865e73b8100559189605f6955b8",
+    "rust": "rust:1.93.0-alpine@sha256:69d7b9d9aeaf108a1419d9a7fcf7860dcc043e9dbd1ab7ce88e44228774d99e9",
+    "curl": "curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6",
+    "openssl": "alpine/openssl:3.3.2@sha256:5008e829163320a6e8166883c03e68189e925ade68cde36584dc2a41cfa5248",
+    "monero_wallet_rpc": "ghcr.io/sethforprivacy/simple-monero-wallet-rpc:v0.18.3.4@sha256:b139e87dafffbba91ff60a9dd56fe03279a37d6af5352a668cfe37d718304b97",
+    "monerod": "ghcr.io/sethforprivacy/simple-monerod:v0.18.3.4@sha256:d0e5c768e38870ccd22a9a07b3ebe4b2d0f12988388bab499cfa45d08273d4b1"
+  },
+  "inference_runtime": {
+    "engine": "llama.cpp",
+    "commit": "5dbb191752a217f1269217fbaa3cb71b811da5d8"
+  },
+  "models": [
+    {
+      "id": "cordova-chat-small-v1",
+      "upstream_source": "Qwen/Qwen2.5-1.5B-Instruct (Q4_K_M operator-converted GGUF)",
+      "license_spdx": "Apache-2.0",
+      "context_tokens": 8192,
+      "max_output_tokens": 2048,
+      "input_rate_piconero_per_million": "10000000000",
+      "output_rate_piconero_per_million": "20000000000",
+      "owner_share_bps": 8000,
+      "artifact_sha256": null,
+      "tokenizer_sha256": null,
+      "template_sha256": null,
+      "verification_status": "pending_operator_artifact"
+    }
+  ]
+}

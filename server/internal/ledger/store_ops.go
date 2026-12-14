@@ -59,10 +59,14 @@ func mapLuaError(msg string) error {
 		return ErrOverflow
 	case "invalid_amount":
 		return ErrInvalidAmount
+	case "already_terminal":
+		return ErrAlreadyTerminal
+	case "billing_circuit_closed":
+		return ErrBillingCircuitClosed
 	case "insufficient_reserved":
 		return fmt.Errorf("insufficient reserved balance: %w", ErrInsufficientFunds)
 	case "wrong_key_type", "corrupt_balance":
-		return fmt.Errorf("redis ledger invariant violation: %s", msg)
+		return fmt.Errorf("%w: %s", ErrCorruptLedger, msg)
 	default:
 		return errors.New(msg)
 	}
@@ -79,6 +83,12 @@ func getRedisHead(ctx context.Context, rs *store.RedisStore, headKey string) (st
 	return head, nil
 }
 
+func latchBillingClosed(rs *store.RedisStore, reason string) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = rs.SetControl(bgCtx, "billing", "closed:"+reason)
+}
+
 func runWithHeadRetry(ctx context.Context, rs *store.RedisStore, headKey string, attemptFn func(prevHead string) (res any, err error)) (bool, error) {
 	head, err := getRedisHead(ctx, rs, headKey)
 	if err != nil {
@@ -88,7 +98,10 @@ func runWithHeadRetry(ctx context.Context, rs *store.RedisStore, headKey string,
 		res, execErr := attemptFn(head)
 		if execErr != nil {
 			// Note: if WAITAOF failed after Lua committed, res may still be non-nil,
-			// and execErr is ErrStorageDurability. Never treat as rollback.
+			// and execErr is ErrStorageDurability. Trip billing circuit fail-closed.
+			if errors.Is(execErr, store.ErrStorageDurability) {
+				latchBillingClosed(rs, "waitaof_failure")
+			}
 			return false, execErr
 		}
 		code, msg, extra, parseErr := parseScriptResult(res)
@@ -110,6 +123,9 @@ func runWithHeadRetry(ctx context.Context, rs *store.RedisStore, headKey string,
 				}
 			}
 			continue
+		case -3:
+			latchBillingClosed(rs, "corrupt_ledger")
+			return false, mapLuaError(msg)
 		default:
 			return false, mapLuaError(msg)
 		}
@@ -221,7 +237,7 @@ func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID,
 	}
 	postingsJSON, _ := json.Marshal(postings)
 	nowStr := now.UTC().Format(time.RFC3339Nano)
-	keys := []string{opPref + opID, balPref + accountID, keySpendKey, ledgerKey, headKey, outboxKey}
+	keys := []string{opPref + opID, balPref + accountID, keySpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "control:billing"}
 
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
 		entry, err := newEntry(opID, "reserve", &reqID, &attemptID, nil, reqID, prevHead, now, postings)
@@ -275,7 +291,7 @@ func ExecRefund(ctx context.Context, st store.Store, opID, accountID, apiKeyID, 
 	}
 	postingsJSON, _ := json.Marshal(postings)
 	nowStr := now.UTC().Format(time.RFC3339Nano)
-	keys := []string{opPref + opID, balPref + accountID, keySpendKey, ledgerKey, headKey, outboxKey}
+	keys := []string{opPref + opID, balPref + accountID, keySpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "req-terminal:" + reqID + ":" + attemptID}
 
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
 		entry, err := newEntry(opID, "refund", &reqID, &attemptID, nil, reqID, prevHead, now, postings)
@@ -378,6 +394,7 @@ func ExecSettle(ctx context.Context, st store.Store, opID, userAccountID, ownerA
 		accLedgerPref + userAccountID,
 		accLedgerPref + ownerAccountID,
 		outboxKey,
+		rs.KeyPrefix() + "req-terminal:" + reqID + ":" + attemptID,
 	}
 
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
@@ -519,11 +536,11 @@ func GetBalance(ctx context.Context, st store.Store, accountID string) (types.Ba
 				return store.ErrNotFound
 			}
 			bal = types.Balance{
-				AvailablePiconero:         acc.AvailablePiconero,
-				ReservedPiconero:          acc.ReservedPiconero,
-				EarningsPendingPiconero:   acc.EarningsPendingPiconero,
-				EarningsAvailablePiconero: acc.EarningsAvailablePiconero,
-				PayoutReservedPiconero:    acc.PayoutReservedPiconero,
+				AvailablePiconero:         types.ContractMoney(acc.AvailablePiconero),
+				ReservedPiconero:          types.ContractMoney(acc.ReservedPiconero),
+				EarningsPendingPiconero:   types.ContractMoney(acc.EarningsPendingPiconero),
+				EarningsAvailablePiconero: types.ContractMoney(acc.EarningsAvailablePiconero),
+				PayoutReservedPiconero:    types.ContractMoney(acc.PayoutReservedPiconero),
 				Currency:                  "XMR",
 				UpdatedAt:                 types.FormatTS(acc.BalanceUpdatedAt),
 			}
@@ -564,11 +581,11 @@ func GetBalance(ctx context.Context, st store.Store, accountID string) (types.Ba
 		upd = types.FormatTS(t)
 	}
 	return types.Balance{
-		AvailablePiconero:         avail,
-		ReservedPiconero:          res,
-		EarningsPendingPiconero:   pend,
-		EarningsAvailablePiconero: earnAvail,
-		PayoutReservedPiconero:    payRes,
+		AvailablePiconero:         types.ContractMoney(avail),
+		ReservedPiconero:          types.ContractMoney(res),
+		EarningsPendingPiconero:   types.ContractMoney(pend),
+		EarningsAvailablePiconero: types.ContractMoney(earnAvail),
+		PayoutReservedPiconero:    types.ContractMoney(payRes),
 		Currency:                  "XMR",
 		UpdatedAt:                 upd,
 	}, nil
@@ -650,28 +667,238 @@ func ExecReconcile(ctx context.Context, st store.Store) (liabilitiesPlusEquity t
 	}
 
 	platFields, err := rs.Client().HGetAll(ctx, platKey).Result()
-	if err != nil {
+	if err != nil && !errors.Is(err, redis.Nil) {
 		return 0, 0, false, err
 	}
 	equity, err := parseMoneyField(platFields, "equity")
 	if err != nil {
 		return 0, 0, false, err
 	}
-	cashHot, err := parseMoneyField(platFields, "cash_hot")
-	if err != nil {
-		return 0, 0, false, err
-	}
-	feeExp, err := parseMoneyField(platFields, "network_fee_expense")
-	if err != nil {
-		return 0, 0, false, err
+	var assetsAndExp types.Money
+	for _, f := range []string{"cash_hot", "cash_cold", "cash_in_transit", "network_fee_expense", "verification_expense", "chain_loss_expense"} {
+		v, ferr := parseMoneyField(platFields, f)
+		if ferr != nil {
+			return 0, 0, false, ferr
+		}
+		assetsAndExp, err = addMoney(assetsAndExp, v)
+		if err != nil {
+			return 0, 0, false, err
+		}
 	}
 	total, err = addMoney(total, equity)
 	if err != nil {
 		return 0, 0, false, err
 	}
-	cashAndFees, err := addMoney(cashHot, feeExp)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	return total, cashAndFees, total == cashAndFees, nil
+	return total, assetsAndExp, total == assetsAndExp, nil
 }
+
+type PlatformBalances struct {
+	Equity              types.Money
+	CashHot             types.Money
+	CashCold            types.Money
+	CashInTransit       types.Money
+	NetworkFeeExpense   types.Money
+	VerificationExpense types.Money
+	ChainLossExpense    types.Money
+}
+
+func GetPlatformBalances(ctx context.Context, st store.Store) (PlatformBalances, error) {
+	if rs, ok := st.(*store.RedisStore); ok && rs != nil {
+		_, _, platKey, _, _, _, _, _ := redisKeys(rs)
+		f, err := rs.Client().HGetAll(ctx, platKey).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return PlatformBalances{}, err
+		}
+		var out PlatformBalances
+		out.Equity, _ = parseMoneyField(f, "equity")
+		out.CashHot, _ = parseMoneyField(f, "cash_hot")
+		out.CashCold, _ = parseMoneyField(f, "cash_cold")
+		out.CashInTransit, _ = parseMoneyField(f, "cash_in_transit")
+		out.NetworkFeeExpense, _ = parseMoneyField(f, "network_fee_expense")
+		out.VerificationExpense, _ = parseMoneyField(f, "verification_expense")
+		out.ChainLossExpense, _ = parseMoneyField(f, "chain_loss_expense")
+		return out, nil
+	}
+	var out PlatformBalances
+	err := st.WithReadLock(func(tx *store.Tx) error {
+		out = PlatformBalances{
+			Equity:              tx.PlatformEquity,
+			CashHot:             tx.CashHot,
+			CashCold:            tx.CashCold,
+			CashInTransit:       tx.CashInTransit,
+			NetworkFeeExpense:   tx.NetworkFeeExpense,
+			VerificationExpense: tx.VerificationExpense,
+			ChainLossExpense:    tx.ChainLossExpense,
+		}
+		return nil
+	})
+	return out, err
+}
+
+func ExecPayShadow(ctx context.Context, st store.Store, opID, ownerAccountID, refID string, amount types.Money, now time.Time) (bool, error) {
+	rs, ok := st.(*store.RedisStore)
+	if !ok {
+		var applied bool
+		err := st.WithLock(func(tx *store.Tx) error {
+			var e error
+			applied, e = PayShadow(tx, opID, ownerAccountID, refID, amount, now)
+			return e
+		})
+		return applied, err
+	}
+	if amount <= 0 || amount > MaxMoney {
+		return false, ErrInvalidAmount
+	}
+	var exists bool
+	if err := st.WithReadLock(func(tx *store.Tx) error {
+		_, exists = tx.Accounts[ownerAccountID]
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, store.ErrNotFound
+	}
+	opPref, balPref, platKey, _, ledgerKey, headKey, _, outboxKey := redisKeys(rs)
+	postings := []store.Posting{
+		{Bucket: "verification_expense", DeltaPiconero: fmtSigned(amount)},
+		{Bucket: "owner.pending", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(-amount)},
+	}
+	postingsJSON, _ := json.Marshal(postings)
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	keys := []string{opPref + opID, balPref + ownerAccountID, platKey, ledgerKey, headKey, outboxKey}
+	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
+		entry, err := newEntry(opID, "shadow_pay", nil, nil, nil, refID, prevHead, now, postings)
+		if err != nil {
+			return nil, err
+		}
+		return rs.EvalFinancialScript(ctx, LuaPayShadowScript, true, keys,
+			amount.String(), opID, refID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON))
+	})
+}
+
+func ExecHoldEarnings(ctx context.Context, st store.Store, opID, ownerAccountID, refID string, amount types.Money, now time.Time) (bool, error) {
+	rs, ok := st.(*store.RedisStore)
+	if !ok {
+		var applied bool
+		err := st.WithLock(func(tx *store.Tx) error {
+			var e error
+			applied, e = HoldEarnings(tx, opID, ownerAccountID, refID, amount, now)
+			return e
+		})
+		return applied, err
+	}
+	if amount <= 0 || amount > MaxMoney {
+		return false, ErrInvalidAmount
+	}
+	opPref, balPref, _, _, ledgerKey, headKey, _, outboxKey := redisKeys(rs)
+	postings := []store.Posting{
+		{Bucket: "owner.available", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(amount)},
+		{Bucket: "owner.pending", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(-amount)},
+	}
+	postingsJSON, _ := json.Marshal(postings)
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	keys := []string{opPref + opID, balPref + ownerAccountID, ledgerKey, headKey, outboxKey}
+	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
+		entry, err := newEntry(opID, "earnings_hold", nil, nil, nil, refID, prevHead, now, postings)
+		if err != nil {
+			return nil, err
+		}
+		return rs.EvalFinancialScript(ctx, LuaHoldEarningsScript, true, keys,
+			amount.String(), opID, refID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON))
+	})
+}
+
+func ExecCancelPayoutReserve(ctx context.Context, st store.Store, opID, ownerAccountID, payoutID string, amount types.Money, now time.Time) (bool, error) {
+	rs, ok := st.(*store.RedisStore)
+	if !ok {
+		var applied bool
+		err := st.WithLock(func(tx *store.Tx) error {
+			var e error
+			applied, e = CancelPayoutReserve(tx, opID, ownerAccountID, payoutID, amount, now)
+			return e
+		})
+		return applied, err
+	}
+	if amount <= 0 || amount > MaxMoney {
+		return false, ErrInvalidAmount
+	}
+	opPref, balPref, _, _, ledgerKey, headKey, _, outboxKey := redisKeys(rs)
+	postings := []store.Posting{
+		{Bucket: "owner.payout_reserved", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(amount)},
+		{Bucket: "owner.available", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(-amount)},
+	}
+	postingsJSON, _ := json.Marshal(postings)
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	keys := []string{opPref + opID, balPref + ownerAccountID, ledgerKey, headKey, outboxKey}
+	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
+		entry, err := newEntry(opID, "payout_cancel", nil, nil, nil, payoutID, prevHead, now, postings)
+		if err != nil {
+			return nil, err
+		}
+		return rs.EvalFinancialScript(ctx, LuaCancelPayoutReserveScript, true, keys,
+			amount.String(), opID, payoutID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON))
+	})
+}
+
+func ExecReorgReversal(ctx context.Context, st store.Store, opID, accountID, refID string, depositD types.Money, now time.Time) (applied bool, deficit types.Money, err error) {
+	rs, ok := st.(*store.RedisStore)
+	if !ok {
+		err = st.WithLock(func(tx *store.Tx) error {
+			var e error
+			applied, deficit, e = ReorgReversal(tx, opID, accountID, refID, depositD, now)
+			return e
+		})
+		return applied, deficit, err
+	}
+	if depositD <= 0 || depositD > MaxMoney {
+		return false, 0, ErrInvalidAmount
+	}
+	bal, err := GetBalance(ctx, rs, accountID)
+	if err != nil {
+		return false, 0, err
+	}
+	curAvail, err := types.ParseMoney(string(bal.AvailablePiconero))
+	if err != nil {
+		return false, 0, err
+	}
+	debitA := depositD
+	if curAvail < depositD {
+		debitA = curAvail
+	}
+	deficit = depositD - debitA
+
+	opPref, balPref, platKey, _, ledgerKey, headKey, _, outboxKey := redisKeys(rs)
+	postings := []store.Posting{
+		{Bucket: "cash.hot", DeltaPiconero: fmtSigned(-depositD)},
+		{Bucket: "user.available", AccountID: &accountID, DeltaPiconero: fmtSigned(debitA)},
+		{Bucket: "chain_loss_expense", DeltaPiconero: fmtSigned(deficit)},
+	}
+	postingsJSON, _ := json.Marshal(postings)
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	keys := []string{opPref + opID, balPref + accountID, platKey, ledgerKey, headKey, outboxKey}
+
+	applied, err = runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
+		entry, eErr := newEntry(opID, "reorg_reversal", nil, nil, nil, refID, prevHead, now, postings)
+		if eErr != nil {
+			return nil, eErr
+		}
+		return rs.EvalFinancialScript(ctx, LuaReorgReversalScript, true, keys,
+			depositD.String(), debitA.String(), deficit.String(), opID, refID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON))
+	})
+	if err != nil {
+		return false, 0, err
+	}
+	if applied && deficit > 0 {
+		_ = st.WithLock(func(tx *store.Tx) error {
+			if acc, ok := tx.Accounts[accountID]; ok {
+				acc.Frozen = true
+				r := "chain_reorg_deficit"
+				acc.FrozenReason = &r
+			}
+			return nil
+		})
+	}
+	return applied, deficit, nil
+}
+

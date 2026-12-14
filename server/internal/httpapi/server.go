@@ -1,17 +1,25 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
+	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
+	"github.com/johnlrt/deliciouscow/server/internal/limits"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
+	"github.com/johnlrt/deliciouscow/server/internal/router"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
@@ -19,48 +27,114 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
 
+var errBodyTooLarge = errors.New("request body exceeds 1 MiB")
+
 type Server struct {
-	Store     store.Store
-	Auth      *auth.Config
-	Tok       tokenizer.Tokenizer
-	Wallet    wallet.Wallet
-	Hub       *ws.Hub
-	Catalog   []types.Model
-	DevMode   bool
-	StaticDir string
-	Metrics   *observability.Metrics
-	mux       *http.ServeMux
+	Store        store.Store
+	Auth         *auth.Config
+	Tok          tokenizer.Tokenizer
+	Wallet       wallet.Wallet
+	Network      string
+	PublicOrigin string
+	Hub          *ws.Hub
+	Router       *router.Router
+	Limits       *limits.Limiter
+	Catalog      []types.Model
+	DevMode      bool
+	StaticDir    string
+	Metrics      *observability.Metrics
+	Ready        atomic.Bool
+	cancelMu     sync.Mutex
+	keyCancels   map[string]map[string]context.CancelFunc
+	mux          *http.ServeMux
 }
 
 func NewServer(st store.Store, authCfg *auth.Config, tok tokenizer.Tokenizer, wal wallet.Wallet, hub *ws.Hub, catalog []types.Model, devMode bool, staticDir string) *Server {
-	s := &Server{
-		Store:     st,
-		Auth:      authCfg,
-		Tok:       tok,
-		Wallet:    wal,
-		Hub:       hub,
-		Catalog:   catalog,
-		DevMode:   devMode,
-		StaticDir: staticDir,
-		Metrics:   &observability.Metrics{},
-		mux:       http.NewServeMux(),
+	netName := "stagenet"
+	if wal != nil && wal.Network() != "" {
+		netName = wal.Network()
+	} else if envNet := strings.TrimSpace(os.Getenv("MONERO_NETWORK")); envNet != "" {
+		netName = envNet
 	}
+	var rtr *router.Router
+	if hub != nil {
+		rtr = router.New(st, hub)
+	}
+	s := &Server{
+		Store:        st,
+		Auth:         authCfg,
+		Tok:          tok,
+		Wallet:       wal,
+		Network:      netName,
+		PublicOrigin: strings.TrimRight(os.Getenv("PUBLIC_ORIGIN"), "/"),
+		Hub:          hub,
+		Router:       rtr,
+		Limits:       limits.New(st),
+		Catalog:      catalog,
+		DevMode:      devMode,
+		StaticDir:    staticDir,
+		Metrics:      &observability.Metrics{},
+		keyCancels:   make(map[string]map[string]context.CancelFunc),
+		mux:          http.NewServeMux(),
+	}
+	s.Ready.Store(true)
 	s.routes()
 	return s
 }
 
+func (s *Server) SetReady(v bool) {
+	s.Ready.Store(v)
+}
+
+func (s *Server) registerRequestCancel(keyID, reqID string, cancel context.CancelFunc) {
+	s.cancelMu.Lock()
+	defer s.cancelMu.Unlock()
+	if s.keyCancels[keyID] == nil {
+		s.keyCancels[keyID] = make(map[string]context.CancelFunc)
+	}
+	s.keyCancels[keyID][reqID] = cancel
+}
+
+func (s *Server) unregisterRequestCancel(keyID, reqID string) {
+	s.cancelMu.Lock()
+	defer s.cancelMu.Unlock()
+	if m := s.keyCancels[keyID]; m != nil {
+		delete(m, reqID)
+		if len(m) == 0 {
+			delete(s.keyCancels, keyID)
+		}
+	}
+}
+
+func (s *Server) cancelKeyRequests(keyID string) {
+	s.cancelMu.Lock()
+	var cancels []context.CancelFunc
+	if m := s.keyCancels[keyID]; m != nil {
+		for _, fn := range m {
+			cancels = append(cancels, fn)
+		}
+	}
+	s.cancelMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	reqID := r.Header.Get("X-Request-ID")
-	if reqID == "" {
+	reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+	if _, err := contracts.ParseID(reqID); err != nil {
 		reqID = uuid.NewString()
 	}
 	w.Header().Set("X-Request-ID", reqID)
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("GET /health", s.handleHealth)
-	s.mux.HandleFunc("GET /ready", s.handleHealth)
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /readyz", s.handleReady)
 
 	// Auth
 	s.mux.HandleFunc("POST /api/auth/register", s.handleRegister)
@@ -71,6 +145,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/auth/totp/setup", s.handleTOTPSetup)
 	s.mux.HandleFunc("POST /api/auth/totp/confirm", s.handleTOTPConfirm)
 	s.mux.HandleFunc("POST /api/auth/step-up", s.handleStepUp)
+	s.mux.HandleFunc("POST /api/live-ticket", s.handleLiveTicket)
 
 	// API Keys
 	s.mux.HandleFunc("GET /api/keys", s.handleListKeys)
@@ -89,9 +164,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/node/auth/token", s.handleNodeAuthToken)
 	s.mux.HandleFunc("GET /api/node/ws", s.Hub.ServeNodeWS)
 
-	// Live Dashboard WS
+	// Live Dashboard WS (C4 ticketed handshake)
 	s.mux.HandleFunc("GET /api/live", func(w http.ResponseWriter, r *http.Request) {
-		s.Hub.ServeLiveWS(w, r, s.resolveSession)
+		s.Hub.ServeLiveWS(w, r)
 	})
 
 	// Billing
@@ -108,6 +183,7 @@ func (s *Server) routes() {
 
 	// Usage & Analytics
 	s.mux.HandleFunc("GET /api/usage", s.handleUsage)
+	s.mux.HandleFunc("GET /api/requests/{id}", s.handleGetRequest)
 	s.mux.HandleFunc("GET /api/analytics", s.handleAnalytics)
 
 	// OpenAI API
@@ -121,12 +197,24 @@ func (s *Server) routes() {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	writeJSON(w, http.StatusOK, contracts.Health{Status: "ok"})
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if !s.Ready.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, contracts.ReadyResponse{Status: "not_ready", Ready: false})
+		return
+	}
+	if err := s.Store.WithReadLock(func(_ *store.Tx) error { return nil }); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, contracts.ReadyResponse{Status: "not_ready", Ready: false})
+		return
+	}
+	writeJSON(w, http.StatusOK, contracts.ReadyResponse{Status: "ready", Ready: true})
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") {
-		writeErr(w, r, "not_found", "unknown endpoint", nil)
+		writeErr(w, r, contracts.ErrCodeNotFound, "unknown endpoint", nil)
 		return
 	}
 	clean := filepath.Clean(r.URL.Path)
@@ -186,8 +274,11 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) readSessionCookie(r *http.Request) string {
-	for _, name := range []string{"__Host-cordova_session", "cordova_session"} {
-		if c, err := r.Cookie(name); err == nil && c.Value != "" {
+	if c, err := r.Cookie("__Host-cordova_session"); err == nil && c.Value != "" {
+		return c.Value
+	}
+	if s.Auth.InsecureCookies {
+		if c, err := r.Cookie("cordova_session"); err == nil && c.Value != "" {
 			return c.Value
 		}
 	}
@@ -226,28 +317,73 @@ func (s *Server) resolveSession(r *http.Request) (*store.Session, error) {
 }
 
 func (s *Server) requireSessionCSRF(w http.ResponseWriter, r *http.Request) (*store.Session, bool) {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Host == "" {
+			writeErr(w, r, contracts.ErrCodeCSRFFailed, "invalid Origin header", nil)
+			return nil, false
+		}
+		expectedHost := r.Host
+		if s.PublicOrigin != "" {
+			if pubURL, err := url.Parse(s.PublicOrigin); err == nil && pubURL.Host != "" {
+				expectedHost = pubURL.Host
+			}
+		}
+		if !strings.EqualFold(parsed.Host, expectedHost) {
+			writeErr(w, r, contracts.ErrCodeCSRFFailed, "cross-origin request blocked", nil)
+			return nil, false
+		}
+	}
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return nil, false
 	}
 	csrf := r.Header.Get("X-CSRF-Token")
 	if csrf == "" || subtle.ConstantTimeCompare([]byte(csrf), []byte(ses.CSRFToken)) != 1 {
-		writeErr(w, r, "csrf_failed", "invalid csrf token", nil)
+		writeErr(w, r, contracts.ErrCodeCSRFFailed, "invalid csrf token", nil)
 		return nil, false
 	}
 	return ses, true
 }
 
+func readLimitBody(r *http.Request, maxBytes int) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxBytes {
+		return nil, errBodyTooLarge
+	}
+	return b, nil
+}
+
 func decodeJSON(r *http.Request, dst any) error {
-	b, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	b, err := readLimitBody(r, contracts.MaxBodyBytes)
 	if err != nil {
 		return err
 	}
-	if len(b) == 0 {
-		return nil
+	return contracts.DecodeStrictJSON(b, contracts.MaxBodyBytes, dst)
+}
+
+func writeDecodeErr(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errBodyTooLarge) {
+		reqID := w.Header().Get("X-Request-ID")
+		if reqID == "" {
+			reqID = uuid.NewString()
+		}
+		writeJSON(w, http.StatusRequestEntityTooLarge, types.APIError{
+			Error: types.APIErrorBody{
+				Message: "request body exceeds 1 MiB limit",
+				Type:    contracts.ErrTypeInvalidRequest,
+				Param:   nil,
+				Code:    contracts.ErrCodeInvalidRequest,
+			},
+			RequestID: reqID,
+		})
+		return
 	}
-	return json.Unmarshal(b, dst)
+	writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid json", nil)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

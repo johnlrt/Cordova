@@ -1,0 +1,34 @@
+[package]
+name = "cordova-node"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cordova-node"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+cordova-contracts.workspace = true
+cordova-node-credentials = { path = "../credentials" }
+cordova-node-hardware = { path = "../hardware" }
+cordova-node-inference = { path = "../inference" }
+cordova-node-model-manager = { path = "../model-manager" }
+cordova-node-protocol = { path = "../protocol" }
+cordova-node-proxy = { path = "../proxy" }
+cordova-node-ws-client = { path = "../ws-client" }
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true

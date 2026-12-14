@@ -1,0 +1,26 @@
+[package]
+name = "cordova-node-ws-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+cordova-contracts.workspace = true
+cordova-node-credentials = { path = "../credentials" }
+cordova-node-hardware = { path = "../hardware" }
+cordova-node-inference = { path = "../inference" }
+cordova-node-model-manager = { path = "../model-manager" }
+cordova-node-protocol = { path = "../protocol" }
+cordova-node-proxy = { path = "../proxy" }
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true

@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "auto_create_topics_enable": false,
+  "dev_defaults": {
+    "replication_factor": 1,
+    "min_insync_replicas": 1
+  },
+  "prod_defaults": {
+    "replication_factor": 3,
+    "min_insync_replicas": 2
+  },
+  "topics": [
+    {
+      "name": "cordova.node.events.v1",
+      "partitions": 12,
+      "cleanup_policy": "delete",
+      "retention_ms": 604800000,
+      "compression_type": "zstd"
+    },
+    {
+      "name": "cordova.node.rank.v1",
+      "partitions": 12,
+      "cleanup_policy": "compact",
+      "retention_ms": 604800000,
+      "compression_type": "zstd"
+    },
+    {
+      "name": "cordova.account.usage.v1",
+      "partitions": 12,
+      "cleanup_policy": "delete",
+      "retention_ms": 604800000,
+      "compression_type": "zstd"
+    },
+    {
+      "name": "cordova.events.dlq.v1",
+      "partitions": 6,
+      "cleanup_policy": "delete",
+      "retention_ms": 2592000000,
+      "compression_type": "zstd"
+    }
+  ]
+}

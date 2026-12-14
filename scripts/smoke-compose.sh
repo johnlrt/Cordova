@@ -82,8 +82,8 @@ echo "$HTML" | grep -q "Cordova"
 COOKIE="$TMP_DIR/cookies.txt"
 UNAME="smoke_$(date +%s)"
 REG="$($CURL_BIN -skf -c "$COOKIE" -X POST "$BASE_URL/api/auth/register" \
-  -H "Content-Type: application/json" \
-  -d "{\"username\":\"$UNAME\",\"password\":\"correcthorsebatterystaple\",\"privacy_notice_version\":\"v1\"}")"
+  -H "Content-Type: application/json" -H "Origin: https://localhost:8443" \
+  -d "{\"username\":\"$UNAME\",\"password\":\"CorrectHorseBatteryStaple1!\",\"privacy_notice_version\":\"privacy-v1\"}")"
 
 CSRF="$(printf '%s' "$REG" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')"
 if [ -z "$CSRF" ]; then
@@ -91,13 +91,13 @@ if [ -z "$CSRF" ]; then
   exit 1
 fi
 
-$CURL_BIN -skf -b "$COOKIE" -H "X-CSRF-Token: $CSRF" -X POST "$BASE_URL/api/dev/deposit" \
+$CURL_BIN -skf -b "$COOKIE" -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $CSRF" -X POST "$BASE_URL/api/dev/deposit" \
   -H "Content-Type: application/json" \
   -d '{"amount_piconero":"10000000000"}' >/dev/null
 
-KEY_JSON="$($CURL_BIN -skf -b "$COOKIE" -H "X-CSRF-Token: $CSRF" -X POST "$BASE_URL/api/keys" \
+KEY_JSON="$($CURL_BIN -skf -b "$COOKIE" -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $CSRF" -X POST "$BASE_URL/api/keys" \
   -H "Content-Type: application/json" \
-  -d '{"name":"compose-smoke-key"}')"
+  -d '{"name":"compose-smoke-key","permissions":["chat:write","models:read","usage:read"],"model_ids":["cordova-chat-small-v1"],"daily_spend_cap_piconero":"10000000000"}')"
 API_KEY="$(printf '%s' "$KEY_JSON" | sed -n 's/.*"secret":"\([^"]*\)".*/\1/p')"
 if [ -z "$API_KEY" ]; then
   echo "FAIL: failed to extract API key secret" >&2
@@ -127,7 +127,7 @@ if [ -z "$USER_CODE" ]; then
   exit 1
 fi
 
-$CURL_BIN -skf -b "$COOKIE" -H "X-CSRF-Token: $CSRF" -X POST "$BASE_URL/api/nodes/link" \
+$CURL_BIN -skf -b "$COOKIE" -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $CSRF" -X POST "$BASE_URL/api/nodes/link" \
   -H "Content-Type: application/json" \
   -d "{\"user_code\":\"$USER_CODE\",\"name\":\"compose-mock-node\"}" >/dev/null
 
@@ -137,7 +137,7 @@ wait "$LOGIN_PID"
 
 MODEL_READY=0
 for _ in $(seq 1 40); do
-  if $CURL_BIN -skf "$BASE_URL/v1/models" | grep -q '"availability":"available"'; then
+  if $CURL_BIN -skf -H "Authorization: Bearer $API_KEY" "$BASE_URL/v1/models" | grep -q '"availability":"ready"'; then
     MODEL_READY=1
     break
   fi
@@ -151,13 +151,13 @@ fi
 RESP="$($CURL_BIN -skf -X POST "$BASE_URL/v1/chat/completions" \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"cordova-tiny-chat","messages":[{"role":"user","content":"hello compose"}]}')"
+  -d '{"model":"cordova-chat-small-v1","messages":[{"role":"user","content":"hello compose"}]}')"
 echo "$RESP" | grep -q "Hello from Cordova Rust node"
 
 SSE="$($CURL_BIN -skfN -X POST "$BASE_URL/v1/chat/completions" \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"cordova-tiny-chat","stream":true,"messages":[{"role":"user","content":"hello compose stream"}]}')"
+  -d '{"model":"cordova-chat-small-v1","stream":true,"messages":[{"role":"user","content":"hello compose stream"}]}')"
 
 echo "$SSE" | grep -q "Cordova"
 echo "$SSE" | grep -q "data: \[DONE\]"

@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "type": "inference.delta",
+  "message_id": "c9eb01e9-899f-4edb-87fd-66e585ec9f79",
+  "request_id": "706134d8-0590-437c-ab24-bb9c396c815b",
+  "session_id": "4e345523-1a8c-4f4b-9d48-0593cf3e7eca",
+  "seq": 2,
+  "sent_at": "2026-10-09T10:00:00Z",
+  "payload": {
+    "attempt_id": "7a841e6b-3a1e-4d58-9c61-0e34b72d9f33",
+    "lease_id": "3e29a7c0-7f24-4b66-8a21-6c5d4e3f2a44",
+    "chunk_index": 0,
+    "text": "Hello"
+  },
+  "error": null
+}

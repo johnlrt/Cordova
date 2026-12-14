@@ -65,15 +65,25 @@
       "properties": {
         "model_id": { "$ref": "#/$defs/ModelSlug" },
         "catalog_version": { "$ref": "#/$defs/Id" },
-        "messages": { "type": "array", "minItems": 1, "maxItems": 128, "items": { "$ref": "#/$defs/Message" } }
+        "messages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": { "$ref": "#/$defs/Message" },
+          "contains": {
+            "type": "object",
+            "required": ["role"],
+            "properties": { "role": { "const": "user" } }
+          }
+        }
       }
     },
     "PrepareResponse": {
       "type": "object", "additionalProperties": false,
       "required": ["input_token_ids", "input_tokens", "context_tokens", "tokenizer_sha256", "template_sha256"],
       "properties": {
-        "input_token_ids": { "type": "array", "minItems": 1, "maxItems": 8192, "items": { "type": "integer", "minimum": 0, "maximum": 2147483647 } },
-        "input_tokens": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "input_token_ids": { "type": "array", "minItems": 1, "maxItems": 32768, "items": { "type": "integer", "minimum": 0, "maximum": 2147483647 } },
+        "input_tokens": { "type": "integer", "minimum": 1, "maximum": 32768 },
         "context_tokens": { "type": "integer", "minimum": 1, "maximum": 32768 },
         "tokenizer_sha256": { "$ref": "#/$defs/Hash" },
         "template_sha256": { "$ref": "#/$defs/Hash" }
@@ -106,7 +116,7 @@
           "required": ["message", "type", "param", "code"],
           "properties": {
             "message": { "type": "string", "minLength": 1 },
-            "type": { "enum": ["invalid_request_error", "authentication_error", "server_error"] },
+            "type": { "enum": ["invalid_request_error", "authentication_error", "rate_limit_error", "server_error"] },
             "param": { "type": ["string", "null"] },
             "code": { "$ref": "#/$defs/ErrorCode" }
           }

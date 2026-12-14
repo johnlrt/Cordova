@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "type": "error",
+  "message_id": "c9eb01e9-899f-4edb-87fd-66e585ec9f79",
+  "request_id": null,
+  "session_id": null,
+  "seq": 1,
+  "sent_at": "2026-10-09T10:00:00Z",
+  "payload": {
+    "operation_type": "hello",
+    "attempt_id": null,
+    "lease_id": null,
+    "command_id": null
+  },
+  "error": {
+    "code": "unauthenticated",
+    "message": "Invalid node hello.",
+    "retryable": false
+  }
+}

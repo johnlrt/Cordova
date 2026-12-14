@@ -323,5 +323,210 @@
     "file": "rest/node-access-token.json",
     "schema": "openapi.yaml#/components/schemas/NodeAccessToken",
     "valid": true
+  },
+  {
+    "file": "rest/money-95-valid.json",
+    "schema": "openapi.yaml#/components/schemas/Money",
+    "valid": true
+  },
+  {
+    "file": "rest/money-max-valid.json",
+    "schema": "openapi.yaml#/components/schemas/Money",
+    "valid": true
+  },
+  {
+    "file": "rest/money-overflow-invalid.json",
+    "schema": "openapi.yaml#/components/schemas/Money",
+    "valid": false
+  },
+  {
+    "file": "rest/signed-money-neg-zero-invalid.json",
+    "schema": "openapi.yaml#/components/schemas/SignedMoney",
+    "valid": false
+  },
+  {
+    "file": "rest/signed-money-negative-valid.json",
+    "schema": "openapi.yaml#/components/schemas/SignedMoney",
+    "valid": true
+  },
+  {
+    "file": "rest/deposit-address-valid.json",
+    "schema": "openapi.yaml#/components/schemas/DepositAddress",
+    "valid": true
+  },
+  {
+    "file": "rest/deposit-valid.json",
+    "schema": "openapi.yaml#/components/schemas/Deposit",
+    "valid": true
+  },
+  {
+    "file": "rest/ledger-view-valid.json",
+    "schema": "openapi.yaml#/components/schemas/LedgerView",
+    "valid": true
+  },
+  {
+    "file": "rest/payout-settings-valid.json",
+    "schema": "openapi.yaml#/components/schemas/PayoutSettings",
+    "valid": true
+  },
+  {
+    "file": "rest/payout-valid.json",
+    "schema": "openapi.yaml#/components/schemas/Payout",
+    "valid": true
+  },
+  {
+    "file": "rest/analytics-valid.json",
+    "schema": "openapi.yaml#/components/schemas/Analytics",
+    "valid": true
+  },
+  {
+    "file": "rest/totp-setup-response-valid.json",
+    "schema": "openapi.yaml#/components/schemas/TOTPSetupResponse",
+    "valid": true
+  },
+  {
+    "file": "rest/step-up-request-valid.json",
+    "schema": "openapi.yaml#/components/schemas/StepUpRequest",
+    "valid": true
+  },
+  {
+    "file": "ws/node-welcome.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-heartbeat.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-heartbeat-ack.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-catalog-get.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-catalog-snapshot.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-query.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-state.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-load.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-download.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-accepted.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-progress.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-ready.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-model-reject.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-inference-accepted.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-inference-delta.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-inference-complete.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-inference-cancel.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-inference-cancelled.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-benchmark-start.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-benchmark-delta.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-benchmark-result.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-drain.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-drain-ack.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-goodbye.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/node-pre-session-error.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/live-ready.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/live-ping.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
+  },
+  {
+    "file": "ws/live-pong.json",
+    "schema": "ws/v1.schema.json#",
+    "valid": true
   }
 ]

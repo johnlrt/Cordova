@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "=================================================================="
+echo "Cordova Full Release Qualification Gate (M0-M6)"
+echo "=================================================================="
+
+declare -a GATE_RESULTS=()
+
+run_gate() {
+  local name="$1"
+  shift
+  echo
+  echo ">>> Running gate: $name ($*)"
+  if "$@"; then
+    GATE_RESULTS+=("PASS | $name")
+  else
+    GATE_RESULTS+=("FAIL | $name")
+    return 1
+  fi
+}
+
+run_gate "config-check" make config-check
+run_gate "contracts-check" make contracts-check
+run_gate "network-check" make network-check
+run_gate "unit-tests-and-lints" make test
+run_gate "test-tokenizer-parity" make test-tokenizer-parity
+run_gate "test-node-transport" make test-node-transport
+run_gate "test-model-runner" make test-model-runner
+run_gate "test-node-privacy" make test-node-privacy
+run_gate "test-node-routing" make test-node-routing
+run_gate "test-ledger-recovery" make test-ledger-recovery
+run_gate "test-rank-fraud" make test-rank-fraud
+run_gate "test-payment-faults" make test-payment-faults
+run_gate "test-payments-stagenet" make test-payments-stagenet
+run_gate "restore-drill" make restore-drill
+run_gate "test-edge" make test-edge
+run_gate "test-product" make test-product
+run_gate "test-privacy" make test-privacy
+run_gate "load-pilot" make load-pilot
+run_gate "test-adversarial" make test-adversarial
+
+echo
+echo "=================================================================="
+echo "External / Host Capability Honest Inventory"
+echo "=================================================================="
+for tool in restic shellcheck hadolint actionlint gosec govulncheck trivy cosign syft cargo-audit; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    echo "TOOL PRESENT: $tool"
+  else
+    echo "UNAVAILABLE (CI-only / not installed on VM): $tool"
+  fi
+done
+if [ -z "${MONERO_STAGENET_RPC:-}" ]; then
+  echo "UNAVAILABLE: live synced Monero stagenet daemon (offline RPC contract verified)"
+fi
+if [ -z "${CORDOVA_LIVE_GGUF:-}" ]; then
+  echo "UNAVAILABLE: live Qwen2.5-1.5B GGUF weights / llama-server / GPU hardware (hermetic fake runner verified)"
+fi
+if [ "${LOAD_DURATION:-15s}" != "3600s" ]; then
+  echo "UNAVAILABLE: full 1-hour sustained pilot soak (executed shortened soak LOAD_DURATION=${LOAD_DURATION:-15s})"
+fi
+echo "UNAVAILABLE: native Firefox/WebKit browsers, Windows x86_64 & macOS hosts (executed Chromium Linux + CI matrix)"
+
+echo
+echo "=================================================================="
+echo "Release Gate Summary"
+echo "=================================================================="
+for r in "${GATE_RESULTS[@]}"; do
+  echo "  $r"
+done
+echo "==> ALL RUNNABLE GATES PASSED"

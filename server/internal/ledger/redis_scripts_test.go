@@ -10,13 +10,17 @@ import (
 
 func TestLuaScriptsNoTonumberOnMoney(t *testing.T) {
 	scripts := map[string]*redis.Script{
-		"LuaDepositScript":         LuaDepositScript,
-		"LuaReserveScript":         LuaReserveScript,
-		"LuaRefundScript":          LuaRefundScript,
-		"LuaSettleScript":          LuaSettleScript,
-		"LuaMatureScript":          LuaMatureScript,
-		"LuaReservePayoutScript":   LuaReservePayoutScript,
-		"LuaBroadcastPayoutScript": LuaBroadcastPayoutScript,
+		"LuaDepositScript":             LuaDepositScript,
+		"LuaReserveScript":             LuaReserveScript,
+		"LuaRefundScript":              LuaRefundScript,
+		"LuaSettleScript":              LuaSettleScript,
+		"LuaMatureScript":              LuaMatureScript,
+		"LuaReservePayoutScript":       LuaReservePayoutScript,
+		"LuaBroadcastPayoutScript":     LuaBroadcastPayoutScript,
+		"LuaPayShadowScript":           LuaPayShadowScript,
+		"LuaHoldEarningsScript":        LuaHoldEarningsScript,
+		"LuaCancelPayoutReserveScript": LuaCancelPayoutReserveScript,
+		"LuaReorgReversalScript":       LuaReorgReversalScript,
 	}
 	for name, s := range scripts {
 		if s == nil {
