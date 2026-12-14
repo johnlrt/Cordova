@@ -19,9 +19,12 @@ import (
 const MaxMoney types.Money = 9_000_000_000_000_000_000
 
 var (
-	ErrInsufficientFunds = errors.New("insufficient_funds")
-	ErrSpendCapExceeded  = errors.New("spend_cap_exceeded")
-	ErrOverflow          = errors.New("arithmetic overflow")
+	ErrInsufficientFunds    = errors.New("insufficient_funds")
+	ErrSpendCapExceeded     = errors.New("spend_cap_exceeded")
+	ErrOverflow             = errors.New("arithmetic overflow")
+	ErrAlreadyTerminal      = errors.New("already_terminal")
+	ErrBillingCircuitClosed = errors.New("billing_circuit_closed")
+	ErrCorruptLedger        = errors.New("corrupt_ledger")
 	ErrInvalidAmount     = errors.New("invalid amount")
 )
 
@@ -158,9 +161,6 @@ func appendEntry(tx *store.Tx, opID, kind string, reqID, attemptID, priceVer *st
 }
 
 func fmtSigned(v types.Money) string {
-	if v > 0 {
-		return "+" + strconv.FormatInt(int64(v), 10)
-	}
 	return strconv.FormatInt(int64(v), 10)
 }
 
@@ -212,6 +212,9 @@ func Deposit(tx *store.Tx, opID, accountID, refID string, amount types.Money, no
 func Reserve(tx *store.Tx, opID, accountID, apiKeyID, reqID, attemptID string, amount types.Money, now time.Time) (bool, error) {
 	if t, ok := tx.Tombstones[opID]; ok {
 		return false, mapTombstoneErr(t)
+	}
+	if store.IsControlClosed(tx.Controls["billing"]) {
+		return false, ErrBillingCircuitClosed
 	}
 	if amount < 0 || amount > MaxMoney {
 		return false, ErrInvalidAmount
@@ -274,6 +277,12 @@ func RefundWithKey(tx *store.Tx, opID, accountID, apiKeyID, spendDay, reqID, att
 	if t, ok := tx.Tombstones[opID]; ok {
 		return false, mapTombstoneErr(t)
 	}
+	reqTermKey := reqID + ":" + attemptID
+	if reqID != "" {
+		if curTerm, exists := tx.ReqTerminals[reqTermKey]; exists && curTerm != opID {
+			return false, ErrAlreadyTerminal
+		}
+	}
 	if amount < 0 || amount > MaxMoney {
 		return false, ErrInvalidAmount
 	}
@@ -319,6 +328,12 @@ func RefundWithKey(tx *store.Tx, opID, accountID, apiKeyID, spendDay, reqID, att
 		}
 	}
 	tx.Tombstones[opID] = &store.OperationTombstone{OperationID: opID, Kind: "refund", Success: true, Amount: amount, CreatedAt: now}
+	if reqID != "" {
+		if tx.ReqTerminals == nil {
+			tx.ReqTerminals = make(map[string]string)
+		}
+		tx.ReqTerminals[reqTermKey] = opID
+	}
 	store.EmitEventLocked(tx, accountID, "billing", accountID)
 	return true, nil
 }
@@ -330,6 +345,12 @@ func Settle(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, reqID, 
 func SettleForDay(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID string, reserved, actualCost, ownerCredit types.Money, now time.Time) (bool, error) {
 	if t, ok := tx.Tombstones[opID]; ok {
 		return false, mapTombstoneErr(t)
+	}
+	reqTermKey := reqID + ":" + attemptID
+	if reqID != "" {
+		if curTerm, exists := tx.ReqTerminals[reqTermKey]; exists && curTerm != opID {
+			return false, ErrAlreadyTerminal
+		}
 	}
 	if reserved < 0 || reserved > MaxMoney || actualCost < 0 || actualCost > reserved || ownerCredit < 0 || ownerCredit > actualCost {
 		return false, ErrInvalidAmount
@@ -428,6 +449,12 @@ func SettleForDay(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, s
 		})
 	}
 	tx.Tombstones[opID] = &store.OperationTombstone{OperationID: opID, Kind: "settle", Success: true, Amount: actualCost, CreatedAt: now}
+	if reqID != "" {
+		if tx.ReqTerminals == nil {
+			tx.ReqTerminals = make(map[string]string)
+		}
+		tx.ReqTerminals[reqTermKey] = opID
+	}
 	store.EmitEventLocked(tx, userAccountID, "billing", userAccountID)
 	if ownerAccountID != userAccountID {
 		store.EmitEventLocked(tx, ownerAccountID, "billing", ownerAccountID)
@@ -546,8 +573,166 @@ func BroadcastPayout(tx *store.Tx, opID, ownerAccountID, payoutID string, amount
 	return true, nil
 }
 
-// Reconcile checks C8 invariant: cash_hot + network_fee_expense == sum(all user/owner liabilities) + platform_equity.
-func Reconcile(tx *store.Tx) (liabilitiesPlusEquity types.Money, cashHotPlusFees types.Money, balanced bool) {
+// PayShadow records A19 shadow verification compensation: verification_expense +V, owner.pending -V.
+func PayShadow(tx *store.Tx, opID, ownerAccountID, refID string, amount types.Money, now time.Time) (bool, error) {
+	if t, ok := tx.Tombstones[opID]; ok {
+		return false, mapTombstoneErr(t)
+	}
+	acc, ok := tx.Accounts[ownerAccountID]
+	if !ok {
+		return false, store.ErrNotFound
+	}
+	if amount <= 0 || amount > MaxMoney {
+		return false, ErrInvalidAmount
+	}
+	newPending, err := addMoney(acc.EarningsPendingPiconero, amount)
+	if err != nil {
+		return false, err
+	}
+	newVerExp, err := addMoney(tx.VerificationExpense, amount)
+	if err != nil {
+		return false, err
+	}
+	postings := []store.Posting{
+		{Bucket: "verification_expense", DeltaPiconero: fmtSigned(amount)},
+		{Bucket: "owner.pending", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(-amount)},
+	}
+	if err := appendEntry(tx, opID, "shadow_pay", nil, nil, nil, refID, now, postings); err != nil {
+		return false, err
+	}
+	acc.EarningsPendingPiconero = newPending
+	acc.BalanceUpdatedAt = now
+	tx.VerificationExpense = newVerExp
+	tx.Tombstones[opID] = &store.OperationTombstone{OperationID: opID, Kind: "shadow_pay", Success: true, Amount: amount, CreatedAt: now}
+	store.EmitEventLocked(tx, ownerAccountID, "billing", refID)
+	return true, nil
+}
+
+// HoldEarnings moves matured owner.available back into owner.pending under an anti-fraud hold (C5).
+func HoldEarnings(tx *store.Tx, opID, ownerAccountID, refID string, amount types.Money, now time.Time) (bool, error) {
+	if t, ok := tx.Tombstones[opID]; ok {
+		return false, mapTombstoneErr(t)
+	}
+	acc, ok := tx.Accounts[ownerAccountID]
+	if !ok {
+		return false, store.ErrNotFound
+	}
+	if amount <= 0 || amount > MaxMoney {
+		return false, ErrInvalidAmount
+	}
+	newAvail, err := subMoney(acc.EarningsAvailablePiconero, amount)
+	if err != nil {
+		return false, err
+	}
+	newPending, err := addMoney(acc.EarningsPendingPiconero, amount)
+	if err != nil {
+		return false, err
+	}
+	postings := []store.Posting{
+		{Bucket: "owner.available", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(amount)},
+		{Bucket: "owner.pending", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(-amount)},
+	}
+	if err := appendEntry(tx, opID, "earnings_hold", nil, nil, nil, refID, now, postings); err != nil {
+		return false, err
+	}
+	acc.EarningsAvailablePiconero = newAvail
+	acc.EarningsPendingPiconero = newPending
+	acc.BalanceUpdatedAt = now
+	tx.Tombstones[opID] = &store.OperationTombstone{OperationID: opID, Kind: "earnings_hold", Success: true, Amount: amount, CreatedAt: now}
+	store.EmitEventLocked(tx, ownerAccountID, "billing", refID)
+	return true, nil
+}
+
+// CancelPayoutReserve returns unrelayed queued payout funds from payout_reserved -> earnings_available.
+func CancelPayoutReserve(tx *store.Tx, opID, ownerAccountID, payoutID string, amount types.Money, now time.Time) (bool, error) {
+	if t, ok := tx.Tombstones[opID]; ok {
+		return false, mapTombstoneErr(t)
+	}
+	acc, ok := tx.Accounts[ownerAccountID]
+	if !ok {
+		return false, store.ErrNotFound
+	}
+	if amount <= 0 || amount > MaxMoney {
+		return false, ErrInvalidAmount
+	}
+	newRes, err := subMoney(acc.PayoutReservedPiconero, amount)
+	if err != nil {
+		return false, err
+	}
+	newAvail, err := addMoney(acc.EarningsAvailablePiconero, amount)
+	if err != nil {
+		return false, err
+	}
+	postings := []store.Posting{
+		{Bucket: "owner.payout_reserved", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(amount)},
+		{Bucket: "owner.available", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(-amount)},
+	}
+	if err := appendEntry(tx, opID, "payout_cancel", nil, nil, nil, payoutID, now, postings); err != nil {
+		return false, err
+	}
+	acc.PayoutReservedPiconero = newRes
+	acc.EarningsAvailablePiconero = newAvail
+	acc.BalanceUpdatedAt = now
+	tx.Tombstones[opID] = &store.OperationTombstone{OperationID: opID, Kind: "payout_cancel", Success: true, Amount: amount, CreatedAt: now}
+	store.EmitEventLocked(tx, ownerAccountID, "billing", payoutID)
+	return true, nil
+}
+
+// ReorgReversal reverses depositD after a chain reorg or amount drop without ever forcing user.available < 0.
+func ReorgReversal(tx *store.Tx, opID, accountID, refID string, depositD types.Money, now time.Time) (applied bool, deficit types.Money, err error) {
+	if t, ok := tx.Tombstones[opID]; ok {
+		return false, 0, mapTombstoneErr(t)
+	}
+	acc, ok := tx.Accounts[accountID]
+	if !ok {
+		return false, 0, store.ErrNotFound
+	}
+	if depositD <= 0 || depositD > MaxMoney {
+		return false, 0, ErrInvalidAmount
+	}
+	availDebit := depositD
+	if acc.AvailablePiconero < depositD {
+		availDebit = acc.AvailablePiconero
+	}
+	deficit = depositD - availDebit
+
+	newAvail, err := subMoney(acc.AvailablePiconero, availDebit)
+	if err != nil {
+		return false, 0, err
+	}
+	newCash, err := subMoney(tx.CashHot, depositD)
+	if err != nil {
+		return false, 0, err
+	}
+	newLoss, err := addMoney(tx.ChainLossExpense, deficit)
+	if err != nil {
+		return false, 0, err
+	}
+	postings := []store.Posting{
+		{Bucket: "cash.hot", DeltaPiconero: fmtSigned(-depositD)},
+		{Bucket: "user.available", AccountID: &accountID, DeltaPiconero: fmtSigned(availDebit)},
+		{Bucket: "chain_loss_expense", DeltaPiconero: fmtSigned(deficit)},
+	}
+	if err := appendEntry(tx, opID, "reorg_reversal", nil, nil, nil, refID, now, postings); err != nil {
+		return false, 0, err
+	}
+	acc.AvailablePiconero = newAvail
+	acc.BalanceUpdatedAt = now
+	if deficit > 0 {
+		acc.Frozen = true
+		r := "chain_reorg_deficit"
+		acc.FrozenReason = &r
+	}
+	tx.CashHot = newCash
+	tx.ChainLossExpense = newLoss
+	tx.Tombstones[opID] = &store.OperationTombstone{OperationID: opID, Kind: "reorg_reversal", Success: true, Amount: depositD, CreatedAt: now}
+	store.EmitEventLocked(tx, accountID, "billing", refID)
+	return true, deficit, nil
+}
+
+// Reconcile checks C5/C8 invariant:
+// cash_hot + cash_cold + cash_in_transit + network_fee_expense + verification_expense + chain_loss_expense == sum(all user/owner liabilities) + platform_equity.
+func Reconcile(tx *store.Tx) (liabilitiesPlusEquity types.Money, assetsPlusExpenses types.Money, balanced bool) {
 	var total types.Money
 	for _, acc := range tx.Accounts {
 		total, _ = addMoney(total, acc.AvailablePiconero)
@@ -557,8 +742,13 @@ func Reconcile(tx *store.Tx) (liabilitiesPlusEquity types.Money, cashHotPlusFees
 		total, _ = addMoney(total, acc.PayoutReservedPiconero)
 	}
 	total, _ = addMoney(total, tx.PlatformEquity)
-	cashAndFees, _ := addMoney(tx.CashHot, tx.NetworkFeeExpense)
-	return total, cashAndFees, total == cashAndFees
+	ae := tx.CashHot
+	ae, _ = addMoney(ae, tx.CashCold)
+	ae, _ = addMoney(ae, tx.CashInTransit)
+	ae, _ = addMoney(ae, tx.NetworkFeeExpense)
+	ae, _ = addMoney(ae, tx.VerificationExpense)
+	ae, _ = addMoney(ae, tx.ChainLossExpense)
+	return total, ae, total == ae
 }
 
 func mapTombstoneErr(t *store.OperationTombstone) error {

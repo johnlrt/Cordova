@@ -1,18 +1,20 @@
 package events
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
-	"io"
-	"net"
+	"os"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/sasl/scram"
 )
 
 const (
@@ -21,6 +23,90 @@ const (
 	TopicAccountUsage = "cordova.account.usage.v1"
 	TopicEventsDLQ    = "cordova.events.dlq.v1"
 )
+
+var (
+	ErrInvalidEnvelope  = errors.New("invalid C7 event envelope")
+	ErrPrivacyViolation = errors.New("privacy violation: forbidden content field in event")
+)
+
+var forbiddenEventKeys = map[string]bool{
+	"prompt":         true,
+	"prompts":        true,
+	"messages":       true,
+	"content":        true,
+	"output":         true,
+	"output_text":    true,
+	"response_text":  true,
+	"token_ids":      true,
+	"input_token_ids": true,
+	"delta":          true,
+	"authorization":  true,
+	"password":       true,
+	"recovery_codes": true,
+	"private_key":    true,
+	"spend_key":      true,
+	"tx_metadata":    true,
+	"secret":         true,
+}
+
+// EventEnvelope implements the C7 Kafka JSON envelope:
+// {v:1,event_id,event_type,occurred_at,observed_at,node_id,request_id,attempt_id,sequence,payload}
+type EventEnvelope struct {
+	V          int            `json:"v"`
+	EventID    string         `json:"event_id"`
+	EventType  string         `json:"event_type"`
+	OccurredAt string         `json:"occurred_at"`
+	ObservedAt string         `json:"observed_at"`
+	NodeID     *string        `json:"node_id"`
+	RequestID  *string        `json:"request_id"`
+	AttemptID  *string        `json:"attempt_id"`
+	Sequence   int64          `json:"sequence"`
+	Payload    map[string]any `json:"payload"`
+}
+
+// ValidateJSONPrivacy parses raw JSON and recursively verifies no forbidden content/secret keys exist.
+func ValidateJSONPrivacy(raw []byte) error {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return fmt.Errorf("%w: invalid json: %v", ErrInvalidEnvelope, err)
+	}
+	return walkPrivacyValue(v)
+}
+
+func walkPrivacyValue(v any) error {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if forbiddenEventKeys[strings.ToLower(strings.TrimSpace(k))] {
+				return fmt.Errorf("%w: key %q is forbidden", ErrPrivacyViolation, k)
+			}
+			if err := walkPrivacyValue(val); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if err := walkPrivacyValue(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateEnvelope enforces the C7 schema and ensures zero prompt/output/secret fields appear.
+func ValidateEnvelope(env *EventEnvelope) error {
+	if env == nil || env.V != 1 || strings.TrimSpace(env.EventID) == "" || strings.TrimSpace(env.EventType) == "" {
+		return fmt.Errorf("%w: missing v=1, event_id, or event_type", ErrInvalidEnvelope)
+	}
+	if strings.TrimSpace(env.OccurredAt) == "" || strings.TrimSpace(env.ObservedAt) == "" {
+		return fmt.Errorf("%w: missing occurred_at or observed_at", ErrInvalidEnvelope)
+	}
+	if env.Sequence < 0 || env.Payload == nil {
+		return fmt.Errorf("%w: invalid sequence or nil payload", ErrInvalidEnvelope)
+	}
+	return walkPrivacyValue(env.Payload)
+}
 
 type Bus interface {
 	Publish(ctx context.Context, topic, key string, payload any) error
@@ -32,122 +118,263 @@ type NoopBus struct{}
 func (NoopBus) Publish(_ context.Context, _, _ string, _ any) error { return nil }
 func (NoopBus) Close()                                              {}
 
-// KafkaBus implements a lightweight Kafka TCP Produce v2 (uncompressed MessageSet) client
-// for C7 event topics without external compression module dependencies.
-type KafkaBus struct {
-	brokers []string
-	mu      sync.Mutex
-	conn    net.Conn
-	corrID  atomic.Int32
+type RecordedEvent struct {
+	Topic string
+	Key   string
+	Value []byte
 }
 
-func NewKafkaBus(brokers []string) (*KafkaBus, error) {
-	if len(brokers) == 0 {
-		return nil, errors.New("no kafka brokers configured")
-	}
-	conn, err := net.DialTimeout("tcp", brokers[0], 3*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("kafka dial %s: %w", brokers[0], err)
-	}
-	return &KafkaBus{brokers: brokers, conn: conn}, nil
+// MemoryBus is a thread-safe in-memory Kafka bus for deterministic unit tests.
+type MemoryBus struct {
+	mu     sync.Mutex
+	Events []RecordedEvent
 }
 
-func (k *KafkaBus) Publish(ctx context.Context, topic, key string, payload any) error {
-	val, err := json.Marshal(payload)
+func NewMemoryBus() *MemoryBus {
+	return &MemoryBus{}
+}
+
+func (m *MemoryBus) Publish(_ context.Context, topic, key string, payload any) error {
+	b, err := marshalValidatedPayload(payload)
 	if err != nil {
 		return err
 	}
-	frame := k.encodeProduceV2(topic, 0, []byte(key), val)
-
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.conn == nil {
-		conn, err := net.DialTimeout("tcp", k.brokers[0], 3*time.Second)
-		if err != nil {
-			return err
-		}
-		k.conn = conn
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = k.conn.SetDeadline(dl)
-	} else {
-		_ = k.conn.SetDeadline(time.Now().Add(5 * time.Second))
-	}
-	if _, err := k.conn.Write(frame); err != nil {
-		_ = k.conn.Close()
-		k.conn = nil
-		return err
-	}
-	var lenBuf [4]byte
-	if _, err := io.ReadFull(k.conn, lenBuf[:]); err != nil {
-		_ = k.conn.Close()
-		k.conn = nil
-		return err
-	}
-	respLen := binary.BigEndian.Uint32(lenBuf[:])
-	if respLen > 1<<20 {
-		return fmt.Errorf("unexpected kafka response size %d", respLen)
-	}
-	resp := make([]byte, respLen)
-	if _, err := io.ReadFull(k.conn, resp); err != nil {
-		_ = k.conn.Close()
-		k.conn = nil
-		return err
-	}
+	m.mu.Lock()
+	m.Events = append(m.Events, RecordedEvent{Topic: topic, Key: key, Value: b})
+	m.mu.Unlock()
 	return nil
 }
 
-func (k *KafkaBus) encodeProduceV2(topic string, partition int32, key, val []byte) []byte {
-	// Inner Message v1: magic=1, attrs=0, timestamp, key, value
-	var msgBody bytes.Buffer
-	msgBody.WriteByte(1) // magic v1
-	msgBody.WriteByte(0) // attributes: uncompressed
-	_ = binary.Write(&msgBody, binary.BigEndian, time.Now().UnixMilli())
-	_ = binary.Write(&msgBody, binary.BigEndian, int32(len(key)))
-	msgBody.Write(key)
-	_ = binary.Write(&msgBody, binary.BigEndian, int32(len(val)))
-	msgBody.Write(val)
-
-	crc := crc32.ChecksumIEEE(msgBody.Bytes())
-	var msg bytes.Buffer
-	_ = binary.Write(&msg, binary.BigEndian, crc)
-	msg.Write(msgBody.Bytes())
-
-	// MessageSet item: offset(8) + size(4) + msg
-	var msgSet bytes.Buffer
-	_ = binary.Write(&msgSet, binary.BigEndian, int64(0))
-	_ = binary.Write(&msgSet, binary.BigEndian, int32(msg.Len()))
-	msgSet.Write(msg.Bytes())
-
-	// Produce Request v2: apiKey=0, apiVersion=2, corrID, clientID, acks=-1, timeout=3000
-	var body bytes.Buffer
-	_ = binary.Write(&body, binary.BigEndian, int16(0)) // Produce
-	_ = binary.Write(&body, binary.BigEndian, int16(2)) // v2
-	_ = binary.Write(&body, binary.BigEndian, k.corrID.Add(1))
-	clientID := "cordova-server"
-	_ = binary.Write(&body, binary.BigEndian, int16(len(clientID)))
-	body.WriteString(clientID)
-	_ = binary.Write(&body, binary.BigEndian, int16(-1))   // acks=all
-	_ = binary.Write(&body, binary.BigEndian, int32(3000)) // timeout_ms
-	_ = binary.Write(&body, binary.BigEndian, int32(1))    // topics count
-	_ = binary.Write(&body, binary.BigEndian, int16(len(topic)))
-	body.WriteString(topic)
-	_ = binary.Write(&body, binary.BigEndian, int32(1)) // partitions count
-	_ = binary.Write(&body, binary.BigEndian, partition)
-	_ = binary.Write(&body, binary.BigEndian, int32(msgSet.Len()))
-	body.Write(msgSet.Bytes())
-
-	var frame bytes.Buffer
-	_ = binary.Write(&frame, binary.BigEndian, int32(body.Len()))
-	frame.Write(body.Bytes())
-	return frame.Bytes()
+func (m *MemoryBus) Snapshot() []RecordedEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]RecordedEvent, len(m.Events))
+	copy(out, m.Events)
+	return out
 }
 
-func (k *KafkaBus) Close() {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.conn != nil {
-		_ = k.conn.Close()
-		k.conn = nil
+func (m *MemoryBus) Close() {}
+
+func marshalValidatedPayload(payload any) ([]byte, error) {
+	var b []byte
+	switch p := payload.(type) {
+	case []byte:
+		b = p
+	case json.RawMessage:
+		b = p
+	case EventEnvelope:
+		if err := ValidateEnvelope(&p); err != nil {
+			return nil, err
+		}
+		var err error
+		b, err = json.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+	case *EventEnvelope:
+		if err := ValidateEnvelope(p); err != nil {
+			return nil, err
+		}
+		var err error
+		b, err = json.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		var err error
+		b, err = json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
 	}
+	if err := ValidateJSONPrivacy(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+type FranzConfig struct {
+	Brokers      []string
+	SASLUser     string
+	SASLPassword string
+	TLSCAFile    string
+}
+
+func franzOptsFromConfig(cfg FranzConfig) ([]kgo.Opt, error) {
+	opts := []kgo.Opt{
+		kgo.SeedBrokers(cfg.Brokers...),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.RecordRetries(5),
+		kgo.ProduceRequestTimeout(10 * time.Second),
+	}
+	if user := strings.TrimSpace(cfg.SASLUser); user != "" {
+		pass := cfg.SASLPassword
+		opts = append(opts, kgo.SASL(scram.Auth{User: user, Pass: pass}.AsSha256Mechanism()))
+	}
+	if caFile := strings.TrimSpace(cfg.TLSCAFile); caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read KAFKA_TLS_CA: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("parse KAFKA_TLS_CA failed")
+		}
+		opts = append(opts, kgo.DialTLSConfig(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}))
+	}
+	return opts, nil
+}
+
+// FranzBus implements C7 idempotent, acks=all Kafka production via github.com/twmb/franz-go.
+type FranzBus struct {
+	client *kgo.Client
+}
+
+func NewKafkaBus(brokers []string) (*FranzBus, error) {
+	return NewFranzBus(FranzConfig{
+		Brokers:      brokers,
+		SASLUser:     os.Getenv("KAFKA_SASL_USER"),
+		SASLPassword: os.Getenv("KAFKA_SASL_PASSWORD"),
+		TLSCAFile:    os.Getenv("KAFKA_TLS_CA"),
+	})
+}
+
+func NewFranzBus(cfg FranzConfig) (*FranzBus, error) {
+	if len(cfg.Brokers) == 0 {
+		return nil, errors.New("no kafka brokers configured")
+	}
+	opts, err := franzOptsFromConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("franz-go client init: %w", err)
+	}
+	return &FranzBus{client: cl}, nil
+}
+
+func (f *FranzBus) Ping(ctx context.Context) error {
+	return f.client.Ping(ctx)
+}
+
+func (f *FranzBus) Publish(ctx context.Context, topic, key string, payload any) error {
+	b, err := marshalValidatedPayload(payload)
+	if err != nil {
+		return err
+	}
+	rec := &kgo.Record{
+		Topic: topic,
+		Key:   []byte(key),
+		Value: b,
+	}
+	res := f.client.ProduceSync(ctx, rec)
+	return res.FirstErr()
+}
+
+func (f *FranzBus) Close() {
+	if f != nil && f.client != nil {
+		f.client.Close()
+	}
+}
+
+// Consumer wraps franz-go with manual offset commits so consumers persist Redis offsets before committing.
+type Consumer struct {
+	client *kgo.Client
+}
+
+func NewConsumer(cfg FranzConfig, group, topic string) (*Consumer, error) {
+	if len(cfg.Brokers) == 0 {
+		return nil, errors.New("no kafka brokers configured")
+	}
+	opts, err := franzOptsFromConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts,
+		kgo.ConsumerGroup(group),
+		kgo.ConsumeTopics(topic),
+		kgo.DisableAutoCommit(),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+	)
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &Consumer{client: cl}, nil
+}
+
+func (c *Consumer) Poll(ctx context.Context) ([]*kgo.Record, error) {
+	fetches := c.client.PollFetches(ctx)
+	if errs := fetches.Errors(); len(errs) > 0 {
+		return nil, fmt.Errorf("kafka poll error on %s[%d]: %w", errs[0].Topic, errs[0].Partition, errs[0].Err)
+	}
+	var out []*kgo.Record
+	fetches.EachRecord(func(r *kgo.Record) {
+		out = append(out, r)
+	})
+	return out, nil
+}
+
+func (c *Consumer) Commit(ctx context.Context, recs ...*kgo.Record) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	return c.client.CommitRecords(ctx, recs...)
+}
+
+func (c *Consumer) Close() {
+	if c != nil && c.client != nil {
+		c.client.Close()
+	}
+}
+
+// EnsureTopics creates C7 topics if absent when auto-topic creation is disabled.
+func EnsureTopics(ctx context.Context, brokers []string, partitions int32, replicationFactor int16) error {
+	bus, err := NewFranzBus(FranzConfig{
+		Brokers:      brokers,
+		SASLUser:     os.Getenv("KAFKA_SASL_USER"),
+		SASLPassword: os.Getenv("KAFKA_SASL_PASSWORD"),
+		TLSCAFile:    os.Getenv("KAFKA_TLS_CA"),
+	})
+	if err != nil {
+		return err
+	}
+	defer bus.Close()
+	adm := kadm.NewClient(bus.client)
+	defer adm.Close()
+
+	type topicSpec struct {
+		name  string
+		parts int32
+		cfg   map[string]*string
+	}
+	compact := "compact,delete"
+	sevenDays := "604800000"
+	thirtyDays := "2592000000"
+	specs := []topicSpec{
+		{name: TopicNodeEvents, parts: partitions, cfg: map[string]*string{"retention.ms": &sevenDays}},
+		{name: TopicNodeRank, parts: 1, cfg: map[string]*string{"cleanup.policy": &compact, "retention.ms": &sevenDays}},
+		{name: TopicAccountUsage, parts: partitions, cfg: map[string]*string{"retention.ms": &thirtyDays}},
+		{name: TopicEventsDLQ, parts: 1, cfg: map[string]*string{"retention.ms": &sevenDays}},
+	}
+	existing, err := adm.ListTopics(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range specs {
+		if existing.Has(s.name) {
+			continue
+		}
+		resp, err := adm.CreateTopics(ctx, s.parts, replicationFactor, s.cfg, s.name)
+		if err != nil {
+			return err
+		}
+		for _, r := range resp {
+			if r.Err != nil && !strings.Contains(strings.ToLower(r.Err.Error()), "already exists") {
+				return fmt.Errorf("create topic %s: %w", r.Topic, r.Err)
+			}
+		}
+	}
+	return nil
 }

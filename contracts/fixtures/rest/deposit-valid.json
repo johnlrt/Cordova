@@ -1,0 +1,9 @@
+{
+  "id": "c9eb01e9-899f-4edb-87fd-66e585ec9f79",
+  "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "amount_piconero": "1000000000000",
+  "confirmations": 10,
+  "status": "credited",
+  "observed_at": "2026-10-09T10:00:00Z",
+  "credited_at": "2026-10-09T10:20:00Z"
+}

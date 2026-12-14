@@ -21,6 +21,8 @@ func newEmptyTx() *Tx {
 		UsernameIndex:  make(map[string]string),
 		Sessions:       make(map[string]*Session),
 		StepUpTokens:   make(map[string]*StepUpToken),
+		LiveTickets:    make(map[string]*LiveTicket),
+		UsedTOTPSteps:  make(map[string]int64),
 		APIKeys:        make(map[string]*APIKeyRecord),
 		KeyHashIndex:   make(map[string]string),
 		Enrollments:    make(map[string]*Enrollment),
@@ -30,9 +32,18 @@ func newEmptyTx() *Tx {
 		NodeChallenges: make(map[string]*NodeChallenge),
 		UsedJTIs:       make(map[string]time.Time),
 		Tombstones:     make(map[string]*OperationTombstone),
+		EarningLots:    make(map[string]*EarningLot),
+		Holds:          make(map[string]*HoldRecord),
+		ActiveRequests: make(map[string]*ActiveRequest),
+		ReqTerminals:   make(map[string]string),
 		Idempotency:    make(map[string]*IdempotencyRecord),
-		LiveEvents:     make(map[string][]LiveEvent),
-		ResourceRev:    make(map[string]int64),
+		Controls: map[string]string{
+			"billing":   "open",
+			"payouts":   "open",
+			"inference": "open",
+		},
+		LiveEvents:  make(map[string][]LiveEvent),
+		ResourceRev: make(map[string]int64),
 	}
 }
 
@@ -65,6 +76,8 @@ func (s *MemoryStore) ensureMaps(t *Tx) {
 	if t.UsernameIndex == nil { t.UsernameIndex = make(map[string]string) }
 	if t.Sessions == nil { t.Sessions = make(map[string]*Session) }
 	if t.StepUpTokens == nil { t.StepUpTokens = make(map[string]*StepUpToken) }
+	if t.LiveTickets == nil { t.LiveTickets = make(map[string]*LiveTicket) }
+	if t.UsedTOTPSteps == nil { t.UsedTOTPSteps = make(map[string]int64) }
 	if t.APIKeys == nil { t.APIKeys = make(map[string]*APIKeyRecord) }
 	if t.KeyHashIndex == nil { t.KeyHashIndex = make(map[string]string) }
 	if t.Enrollments == nil { t.Enrollments = make(map[string]*Enrollment) }
@@ -74,7 +87,17 @@ func (s *MemoryStore) ensureMaps(t *Tx) {
 	if t.NodeChallenges == nil { t.NodeChallenges = make(map[string]*NodeChallenge) }
 	if t.UsedJTIs == nil { t.UsedJTIs = make(map[string]time.Time) }
 	if t.Tombstones == nil { t.Tombstones = make(map[string]*OperationTombstone) }
+	if t.EarningLots == nil { t.EarningLots = make(map[string]*EarningLot) }
+	if t.Holds == nil { t.Holds = make(map[string]*HoldRecord) }
+	if t.ActiveRequests == nil { t.ActiveRequests = make(map[string]*ActiveRequest) }
+	if t.ReqTerminals == nil { t.ReqTerminals = make(map[string]string) }
 	if t.Idempotency == nil { t.Idempotency = make(map[string]*IdempotencyRecord) }
+	if t.Controls == nil { t.Controls = make(map[string]string) }
+	for _, dom := range []string{"billing", "payouts", "inference"} {
+		if t.Controls[dom] == "" {
+			t.Controls[dom] = "open"
+		}
+	}
 	if t.LiveEvents == nil { t.LiveEvents = make(map[string][]LiveEvent) }
 	if t.ResourceRev == nil { t.ResourceRev = make(map[string]int64) }
 }

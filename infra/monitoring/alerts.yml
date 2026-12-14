@@ -8,6 +8,15 @@ groups:
           severity: critical
         annotations:
           summary: "Cordova gateway metrics endpoint unreachable"
+
+      - alert: CordovaHigh5xxRate
+        expr: rate(cordova_requests_5xx_total[5m]) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cordova gateway 5xx rate elevated"
+
       - alert: CordovaHighRequestFailureRate
         expr: rate(cordova_requests_failed_total[5m]) / clamp_min(rate(cordova_requests_total[5m]), 1) > 0.05
         for: 5m
@@ -15,3 +24,67 @@ groups:
           severity: warning
         annotations:
           summary: "Cordova request failure rate exceeded 5%"
+
+      - alert: CordovaReconciliationMismatch
+        expr: cordova_reconciliation_diff_piconero != 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Wallet vs ledger reconciliation discrepancy detected (>= 1 piconero)"
+
+      - alert: CordovaUnknownPayout
+        expr: cordova_payouts_unknown > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ambiguous or unknown Monero payout batch requires operator investigation"
+
+      - alert: CordovaUncertainFinancialWrite
+        expr: increase(cordova_uncertain_writes_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "WAITAOF or Redis financial write uncertainty observed"
+
+      - alert: CordovaBackupLagWarning
+        expr: cordova_backup_age_seconds > 1200
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latest verified off-host backup snapshot exceeds 20 minutes"
+
+      - alert: CordovaBackupLagCritical
+        expr: cordova_backup_age_seconds > 3600
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Latest verified off-host backup snapshot exceeds 60 minutes (payouts should pause)"
+
+      - alert: CordovaOutboxLagHigh
+        expr: cordova_outbox_lag > 500
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis outbox to Kafka publisher lag exceeds threshold"
+
+      - alert: CordovaTokenizerQueueSaturated
+        expr: cordova_tokenizer_queue_depth > 80
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Trusted tokenizer queue depth approaching 100 ceiling"
+
+      - alert: CordovaCircuitClosed
+        expr: cordova_circuit_closed > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "One or more Cordova safety circuits closed"

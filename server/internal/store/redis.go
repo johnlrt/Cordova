@@ -1,33 +1,37 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
+	"github.com/johnlrt/deliciouscow/server/internal/types"
 	"github.com/redis/go-redis/v9"
 )
 
 var ErrStorageDurability = errors.New("storage_unavailable: waitaof durability gate failed")
 
-// RedisStore implements Store backed by Redis 7.2+ with optimistic WATCH/MULTI/EXEC
-// for metadata snapshots and dedicated-connection Lua + WAITAOF for financial mutations (C5/C7).
+const (
+	LegacyStateKey   = "cordova:v1:state"
+	defaultKeyPrefix = "cv:v1:"
+	SchemaVersion    = 1
+	maxWatchRetries  = 64
+)
+
+// RedisStore implements Store backed by Redis 7.2+ using granular C7 keys (cv:v1:*),
+// optimistic WATCH(<prefix>meta)/MULTI/EXEC + WAITAOF for non-financial state mutations,
+// and dedicated-connection Lua + WAITAOF for financial mutations (C5/C7).
 type RedisStore struct {
 	client    *redis.Client
-	key       string
 	keyPrefix string
 	localAOF  int
 	replAOF   int
 	clock     func() time.Time
 }
-
-const (
-	defaultStateKey  = "cordova:v1:state"
-	defaultKeyPrefix = "cv:v1:"
-	maxWatchRetries  = 32
-)
 
 func NewRedisStore(addr, password string, db int, requireReplica bool, clock func() time.Time) (*RedisStore, error) {
 	rdb := redis.NewClient(&redis.Options{
@@ -57,13 +61,8 @@ func NewRedisStoreFromClient(rdb *redis.Client, keyPrefix string, requireReplica
 	if requireReplica {
 		repl = 1
 	}
-	stateKey := defaultStateKey
-	if keyPrefix != defaultKeyPrefix {
-		stateKey = keyPrefix + "state"
-	}
 	return &RedisStore{
 		client:    rdb,
-		key:       stateKey,
 		keyPrefix: keyPrefix,
 		localAOF:  1,
 		replAOF:   repl,
@@ -81,20 +80,658 @@ func (r *RedisStore) Close() error {
 	return r.client.Close()
 }
 
-func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, error) {
-	raw, err := cmdable.Get(ctx, r.key).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return newEmptyTx(), nil
+func (r *RedisStore) k(suffix string) string {
+	return r.keyPrefix + suffix
+}
+
+func (r *RedisStore) GetControl(ctx context.Context, domain string) (string, error) {
+	v, err := r.client.Get(ctx, r.k("control:"+domain)).Result()
+	if errors.Is(err, redis.Nil) || v == "" {
+		return "open", nil
 	}
 	if err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
+func (r *RedisStore) SetControl(ctx context.Context, domain, value string) error {
+	if err := r.client.Set(ctx, r.k("control:"+domain), value, 0).Err(); err != nil {
+		return err
+	}
+	if !IsControlClosed(value) {
+		conn := r.client.Conn()
+		defer conn.Close()
+		return r.waitAOFOnConn(ctx, conn)
+	}
+	return nil
+}
+
+func parseRedisMoney(s string) types.Money {
+	if s == "" {
+		return 0
+	}
+	m, err := types.ParseMoney(s)
+	if err != nil {
+		return 0
+	}
+	return m
+}
+
+func overlayBalanceFields(acc *Account, fields map[string]string) {
+	if len(fields) == 0 {
+		return
+	}
+	if v, ok := fields["available"]; ok {
+		acc.AvailablePiconero = parseRedisMoney(v)
+	}
+	if v, ok := fields["reserved"]; ok {
+		acc.ReservedPiconero = parseRedisMoney(v)
+	}
+	if v, ok := fields["earnings_pending"]; ok {
+		acc.EarningsPendingPiconero = parseRedisMoney(v)
+	}
+	if v, ok := fields["earnings_available"]; ok {
+		acc.EarningsAvailablePiconero = parseRedisMoney(v)
+	}
+	if v, ok := fields["payout_reserved"]; ok {
+		acc.PayoutReservedPiconero = parseRedisMoney(v)
+	}
+	if v, ok := fields["updated_at"]; ok && v != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			acc.BalanceUpdatedAt = ts
+		}
+	}
+}
+
+func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, error) {
+	t := newEmptyTx()
+
+	var (
+		metaCmd        *redis.MapStringStringCmd
+		ctlBillCmd     *redis.StringCmd
+		ctlPayoutCmd   *redis.StringCmd
+		ctlInfCmd      *redis.StringCmd
+		accIdxCmd      *redis.StringSliceCmd
+		userIdxCmd     *redis.MapStringStringCmd
+		sessIdxCmd     *redis.StringSliceCmd
+		stepupIdxCmd   *redis.StringSliceCmd
+		ticketIdxCmd   *redis.StringSliceCmd
+		totpCmd        *redis.MapStringStringCmd
+		keyIdxCmd      *redis.StringSliceCmd
+		keyHashCmd     *redis.MapStringStringCmd
+		enrIdxCmd      *redis.StringSliceCmd
+		ucodeCmd       *redis.MapStringStringCmd
+		dcodeCmd       *redis.MapStringStringCmd
+		nodeIdxCmd     *redis.StringSliceCmd
+		nonceIdxCmd    *redis.StringSliceCmd
+		jtiCmd         *redis.MapStringStringCmd
+		reqIdxCmd      *redis.StringSliceCmd
+		reqActiveCmd   *redis.MapStringStringCmd
+		idemIdxCmd     *redis.StringSliceCmd
+		depIdxCmd      *redis.StringSliceCmd
+		payIdxCmd      *redis.StringSliceCmd
+		lotIdxCmd      *redis.StringSliceCmd
+		liveIdxCmd     *redis.StringSliceCmd
+		resRevCmd      *redis.MapStringStringCmd
+		platCmd        *redis.MapStringStringCmd
+		ledgerCmd      *redis.XMessageSliceCmd
+	)
+
+	_, err := cmdable.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		metaCmd = pipe.HGetAll(ctx, r.k("meta"))
+		ctlBillCmd = pipe.Get(ctx, r.k("control:billing"))
+		ctlPayoutCmd = pipe.Get(ctx, r.k("control:payouts"))
+		ctlInfCmd = pipe.Get(ctx, r.k("control:inference"))
+
+		accIdxCmd = pipe.SMembers(ctx, r.k("accounts:idx"))
+		userIdxCmd = pipe.HGetAll(ctx, r.k("account-by-user"))
+		sessIdxCmd = pipe.SMembers(ctx, r.k("sessions:idx"))
+		stepupIdxCmd = pipe.SMembers(ctx, r.k("stepups:idx"))
+		ticketIdxCmd = pipe.SMembers(ctx, r.k("live-tickets:idx"))
+		totpCmd = pipe.HGetAll(ctx, r.k("totp-steps"))
+		keyIdxCmd = pipe.SMembers(ctx, r.k("keys:idx"))
+		keyHashCmd = pipe.HGetAll(ctx, r.k("key-by-hash"))
+		enrIdxCmd = pipe.SMembers(ctx, r.k("enrollments:idx"))
+		ucodeCmd = pipe.HGetAll(ctx, r.k("user-codes"))
+		dcodeCmd = pipe.HGetAll(ctx, r.k("device-codes"))
+		nodeIdxCmd = pipe.SMembers(ctx, r.k("nodes:idx"))
+		nonceIdxCmd = pipe.SMembers(ctx, r.k("nonces:idx"))
+		jtiCmd = pipe.HGetAll(ctx, r.k("jtis"))
+		reqIdxCmd = pipe.LRange(ctx, r.k("requests:idx"), 0, -1)
+		reqActiveCmd = pipe.HGetAll(ctx, r.k("requests:active"))
+		idemIdxCmd = pipe.SMembers(ctx, r.k("idems:idx"))
+		depIdxCmd = pipe.LRange(ctx, r.k("deposits:idx"), 0, -1)
+		payIdxCmd = pipe.LRange(ctx, r.k("payouts:idx"), 0, -1)
+		lotIdxCmd = pipe.SMembers(ctx, r.k("earning-lots:idx"))
+		liveIdxCmd = pipe.SMembers(ctx, r.k("live-cache:accounts"))
+		resRevCmd = pipe.HGetAll(ctx, r.k("resource-rev"))
+		platCmd = pipe.HGetAll(ctx, r.k("platform-balance"))
+		ledgerCmd = pipe.XRange(ctx, r.k("ledger"), "-", "+")
+		return nil
+	})
+	if err != nil && !errors.Is(err, redis.Nil) {
 		return nil, err
 	}
-	var t Tx
-	if err := json.Unmarshal(raw, &t); err != nil {
-		return nil, err
+
+	if v := metaCmd.Val()["live_seq"]; v != "" {
+		if seq, perr := strconv.ParseInt(v, 10, 64); perr == nil {
+			t.LiveSeq = seq
+		}
 	}
-	(&MemoryStore{}).ensureMaps(&t)
-	return &t, nil
+	if v, cerr := ctlBillCmd.Result(); cerr == nil && v != "" {
+		t.Controls["billing"] = v
+	}
+	if v, cerr := ctlPayoutCmd.Result(); cerr == nil && v != "" {
+		t.Controls["payouts"] = v
+	}
+	if v, cerr := ctlInfCmd.Result(); cerr == nil && v != "" {
+		t.Controls["inference"] = v
+	}
+
+	t.UsernameIndex = userIdxCmd.Val()
+	t.KeyHashIndex = keyHashCmd.Val()
+	t.UserCodeIndex = ucodeCmd.Val()
+	t.DeviceCodeIdx = dcodeCmd.Val()
+	for k, v := range totpCmd.Val() {
+		if sv, perr := strconv.ParseInt(v, 10, 64); perr == nil {
+			t.UsedTOTPSteps[k] = sv
+		}
+	}
+	for k, v := range jtiCmd.Val() {
+		if ts, perr := time.Parse(time.RFC3339Nano, v); perr == nil {
+			t.UsedJTIs[k] = ts
+		}
+	}
+	for k, v := range reqActiveCmd.Val() {
+		var ar ActiveRequest
+		if json.Unmarshal([]byte(v), &ar) == nil {
+			t.ActiveRequests[k] = &ar
+		}
+	}
+	for k, v := range resRevCmd.Val() {
+		if rv, perr := strconv.ParseInt(v, 10, 64); perr == nil {
+			t.ResourceRev[k] = rv
+		}
+	}
+
+	platFields := platCmd.Val()
+	if len(platFields) > 0 {
+		t.PlatformEquity = parseRedisMoney(platFields["equity"])
+		t.CashHot = parseRedisMoney(platFields["cash_hot"])
+		t.CashCold = parseRedisMoney(platFields["cash_cold"])
+		t.CashInTransit = parseRedisMoney(platFields["cash_in_transit"])
+		t.NetworkFeeExpense = parseRedisMoney(platFields["network_fee_expense"])
+		t.VerificationExpense = parseRedisMoney(platFields["verification_expense"])
+		t.ChainLossExpense = parseRedisMoney(platFields["chain_loss_expense"])
+	}
+	for _, msg := range ledgerCmd.Val() {
+		var entry LedgerEntry
+		if s, ok := msg.Values["ledger_id"].(string); ok {
+			entry.LedgerID = s
+		}
+		if s, ok := msg.Values["op_id"].(string); ok {
+			entry.OperationID = s
+		}
+		if s, ok := msg.Values["kind"].(string); ok {
+			entry.Kind = s
+		}
+		if s, ok := msg.Values["req_id"].(string); ok && s != "" {
+			cp := s
+			entry.RequestID = &cp
+		}
+		if s, ok := msg.Values["attempt_id"].(string); ok && s != "" {
+			cp := s
+			entry.AttemptID = &cp
+		}
+		if s, ok := msg.Values["ref_id"].(string); ok {
+			entry.ReferenceID = s
+		}
+		if s, ok := msg.Values["prev_hash"].(string); ok {
+			entry.PreviousHash = s
+		}
+		if s, ok := msg.Values["entry_hash"].(string); ok {
+			entry.EntryHash = s
+		}
+		if s, ok := msg.Values["postings"].(string); ok && s != "" {
+			_ = json.Unmarshal([]byte(s), &entry.Postings)
+		}
+		if s, ok := msg.Values["ts"].(string); ok && s != "" {
+			if ts, perr := time.Parse(time.RFC3339Nano, s); perr == nil {
+				entry.CreatedAt = ts
+			}
+		}
+		t.Ledger = append(t.Ledger, entry)
+	}
+
+	// Build second pipelined batch for entity JSON values + live account balance hashes
+	accIDs := accIdxCmd.Val()
+	sessIDs := sessIdxCmd.Val()
+	stepupIDs := stepupIdxCmd.Val()
+	ticketIDs := ticketIdxCmd.Val()
+	keyIDs := keyIdxCmd.Val()
+	enrIDs := enrIdxCmd.Val()
+	nodeIDs := nodeIdxCmd.Val()
+	nonceIDs := nonceIdxCmd.Val()
+	reqIDs := reqIdxCmd.Val()
+	idemIDs := idemIdxCmd.Val()
+	depIDs := depIdxCmd.Val()
+	payIDs := payIdxCmd.Val()
+	lotIDs := lotIdxCmd.Val()
+	liveIDs := liveIdxCmd.Val()
+
+	type entityLoad struct {
+		keys   []string
+		target func(idx int, raw string)
+	}
+	var allKeys []string
+	var mgetHandlers []func(raw string)
+
+	appendKeys := func(ids []string, prefix string, fn func(id, raw string)) {
+		for _, id := range ids {
+			idCopy := id
+			allKeys = append(allKeys, r.k(prefix+idCopy))
+			mgetHandlers = append(mgetHandlers, func(raw string) {
+				fn(idCopy, raw)
+			})
+		}
+	}
+
+	appendKeys(accIDs, "account:", func(id, raw string) {
+		var a Account
+		if json.Unmarshal([]byte(raw), &a) == nil {
+			t.Accounts[id] = &a
+		}
+	})
+	appendKeys(sessIDs, "session:", func(id, raw string) {
+		var s Session
+		if json.Unmarshal([]byte(raw), &s) == nil {
+			t.Sessions[id] = &s
+		}
+	})
+	appendKeys(stepupIDs, "stepup:", func(id, raw string) {
+		var st StepUpToken
+		if json.Unmarshal([]byte(raw), &st) == nil {
+			t.StepUpTokens[id] = &st
+		}
+	})
+	appendKeys(ticketIDs, "live-ticket:", func(id, raw string) {
+		var lt LiveTicket
+		if json.Unmarshal([]byte(raw), &lt) == nil {
+			t.LiveTickets[id] = &lt
+		}
+	})
+	appendKeys(keyIDs, "key:", func(id, raw string) {
+		var ak APIKeyRecord
+		if json.Unmarshal([]byte(raw), &ak) == nil {
+			t.APIKeys[id] = &ak
+		}
+	})
+	appendKeys(enrIDs, "enrollment:", func(id, raw string) {
+		var en Enrollment
+		if json.Unmarshal([]byte(raw), &en) == nil {
+			t.Enrollments[id] = &en
+		}
+	})
+	appendKeys(nodeIDs, "node:", func(id, raw string) {
+		var nr NodeRecord
+		if json.Unmarshal([]byte(raw), &nr) == nil {
+			t.Nodes[id] = &nr
+		}
+	})
+	appendKeys(nonceIDs, "nonce:", func(id, raw string) {
+		var nc NodeChallenge
+		if json.Unmarshal([]byte(raw), &nc) == nil {
+			t.NodeChallenges[id] = &nc
+		}
+	})
+	appendKeys(reqIDs, "request:", func(_, raw string) {
+		var ur UsageRecord
+		if json.Unmarshal([]byte(raw), &ur) == nil {
+			t.Usage = append(t.Usage, ur)
+		}
+	})
+	appendKeys(idemIDs, "idem:", func(id, raw string) {
+		var ir IdempotencyRecord
+		if json.Unmarshal([]byte(raw), &ir) == nil {
+			t.Idempotency[id] = &ir
+		}
+	})
+	appendKeys(depIDs, "deposit:", func(_, raw string) {
+		var dr DepositRecord
+		if json.Unmarshal([]byte(raw), &dr) == nil {
+			t.Deposits = append(t.Deposits, dr)
+		}
+	})
+	appendKeys(payIDs, "payout:", func(_, raw string) {
+		var pr PayoutRecord
+		if json.Unmarshal([]byte(raw), &pr) == nil {
+			t.Payouts = append(t.Payouts, pr)
+		}
+	})
+	appendKeys(lotIDs, "earning-lot:", func(id, raw string) {
+		var el EarningLot
+		if json.Unmarshal([]byte(raw), &el) == nil {
+			t.EarningLots[id] = &el
+		}
+	})
+	appendKeys(liveIDs, "live-cache:", func(id, raw string) {
+		var evs []LiveEvent
+		if json.Unmarshal([]byte(raw), &evs) == nil {
+			t.LiveEvents[id] = evs
+		}
+	})
+	_ = entityLoad{}
+
+	if len(allKeys) > 0 || len(accIDs) > 0 {
+		var mgetCmd *redis.SliceCmd
+		balCmds := make(map[string]*redis.MapStringStringCmd, len(accIDs))
+		_, perr := cmdable.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+			if len(allKeys) > 0 {
+				mgetCmd = pipe.MGet(ctx, allKeys...)
+			}
+			for _, id := range accIDs {
+				balCmds[id] = pipe.HGetAll(ctx, r.k("balance:"+id))
+			}
+			return nil
+		})
+		if perr != nil && !errors.Is(perr, redis.Nil) {
+			return nil, perr
+		}
+		if mgetCmd != nil {
+			vals := mgetCmd.Val()
+			for i, v := range vals {
+				if v == nil {
+					continue
+				}
+				if s, ok := v.(string); ok && s != "" {
+					mgetHandlers[i](s)
+				}
+			}
+		}
+		for _, id := range accIDs {
+			if acc := t.Accounts[id]; acc != nil {
+				overlayBalanceFields(acc, balCmds[id].Val())
+			}
+		}
+	}
+
+	(&MemoryStore{}).ensureMaps(t)
+	return t, nil
+}
+
+type txSerializedSnapshot struct {
+	accounts       map[string][]byte
+	sessions       map[string][]byte
+	stepUps        map[string][]byte
+	liveTickets    map[string][]byte
+	apiKeys        map[string][]byte
+	enrollments    map[string][]byte
+	nodes          map[string][]byte
+	nodeChallenges map[string][]byte
+	idems          map[string][]byte
+	earningLots    map[string][]byte
+	liveEvents     map[string][]byte
+	activeRequests map[string][]byte
+
+	usageOrder   []string
+	usageItems   map[string][]byte
+	depositOrder []string
+	depositItems map[string][]byte
+	payoutOrder  []string
+	payoutItems  map[string][]byte
+
+	userIndex  map[string]string
+	keyHashIdx map[string]string
+	ucodeIdx   map[string]string
+	dcodeIdx   map[string]string
+	totpSteps  map[string]int64
+	usedJTIs   map[string]string
+	resourceRv map[string]int64
+	controls   map[string]string
+	liveSeq    int64
+}
+
+func serializeMap[V any](m map[string]V) map[string][]byte {
+	out := make(map[string][]byte, len(m))
+	for k, v := range m {
+		b, _ := json.Marshal(v)
+		out[k] = b
+	}
+	return out
+}
+
+func cloneStrMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func captureSnapshot(t *Tx) *txSerializedSnapshot {
+	snap := &txSerializedSnapshot{
+		accounts:       serializeMap(t.Accounts),
+		sessions:       serializeMap(t.Sessions),
+		stepUps:        serializeMap(t.StepUpTokens),
+		liveTickets:    serializeMap(t.LiveTickets),
+		apiKeys:        serializeMap(t.APIKeys),
+		enrollments:    serializeMap(t.Enrollments),
+		nodes:          serializeMap(t.Nodes),
+		nodeChallenges: serializeMap(t.NodeChallenges),
+		idems:          serializeMap(t.Idempotency),
+		earningLots:    serializeMap(t.EarningLots),
+		liveEvents:     serializeMap(t.LiveEvents),
+		activeRequests: serializeMap(t.ActiveRequests),
+
+		usageItems:   make(map[string][]byte, len(t.Usage)),
+		depositItems: make(map[string][]byte, len(t.Deposits)),
+		payoutItems:  make(map[string][]byte, len(t.Payouts)),
+
+		userIndex:  cloneStrMap(t.UsernameIndex),
+		keyHashIdx: cloneStrMap(t.KeyHashIndex),
+		ucodeIdx:   cloneStrMap(t.UserCodeIndex),
+		dcodeIdx:   cloneStrMap(t.DeviceCodeIdx),
+		totpSteps:  make(map[string]int64, len(t.UsedTOTPSteps)),
+		usedJTIs:   make(map[string]string, len(t.UsedJTIs)),
+		resourceRv: make(map[string]int64, len(t.ResourceRev)),
+		controls:   cloneStrMap(t.Controls),
+		liveSeq:    t.LiveSeq,
+	}
+	for _, u := range t.Usage {
+		snap.usageOrder = append(snap.usageOrder, u.RequestID)
+		b, _ := json.Marshal(u)
+		snap.usageItems[u.RequestID] = b
+	}
+	for _, d := range t.Deposits {
+		snap.depositOrder = append(snap.depositOrder, d.ID)
+		b, _ := json.Marshal(d)
+		snap.depositItems[d.ID] = b
+	}
+	for _, p := range t.Payouts {
+		snap.payoutOrder = append(snap.payoutOrder, p.ID)
+		b, _ := json.Marshal(p)
+		snap.payoutItems[p.ID] = b
+	}
+	for k, v := range t.UsedTOTPSteps {
+		snap.totpSteps[k] = v
+	}
+	for k, v := range t.UsedJTIs {
+		snap.usedJTIs[k] = v.UTC().Format(time.RFC3339Nano)
+	}
+	for k, v := range t.ResourceRev {
+		snap.resourceRv[k] = v
+	}
+	return snap
+}
+
+func diffEntityCollection(ctx context.Context, pipe redis.Pipeliner, idxKey, itemPrefix string, before, after map[string][]byte) {
+	for id, rawAfter := range after {
+		rawBefore, existed := before[id]
+		if !existed {
+			pipe.SAdd(ctx, idxKey, id)
+			pipe.Set(ctx, itemPrefix+id, rawAfter, 0)
+		} else if !bytes.Equal(rawBefore, rawAfter) {
+			pipe.Set(ctx, itemPrefix+id, rawAfter, 0)
+		}
+	}
+	for id := range before {
+		if _, exists := after[id]; !exists {
+			pipe.SRem(ctx, idxKey, id)
+			pipe.Del(ctx, itemPrefix+id)
+		}
+	}
+}
+
+func diffStringHash(ctx context.Context, pipe redis.Pipeliner, hashKey string, before, after map[string]string) {
+	var setArgs []any
+	var delKeys []string
+	for k, vAfter := range after {
+		if vBefore, ok := before[k]; !ok || vBefore != vAfter {
+			setArgs = append(setArgs, k, vAfter)
+		}
+	}
+	for k := range before {
+		if _, ok := after[k]; !ok {
+			delKeys = append(delKeys, k)
+		}
+	}
+	if len(setArgs) > 0 {
+		pipe.HSet(ctx, hashKey, setArgs...)
+	}
+	if len(delKeys) > 0 {
+		pipe.HDel(ctx, hashKey, delKeys...)
+	}
+}
+
+func diffOrderedList(ctx context.Context, pipe redis.Pipeliner, listKey, itemPrefix string, beforeOrder, afterOrder []string, beforeItems, afterItems map[string][]byte) {
+	prefixMatches := len(afterOrder) >= len(beforeOrder)
+	if prefixMatches {
+		for i := range beforeOrder {
+			if beforeOrder[i] != afterOrder[i] {
+				prefixMatches = false
+				break
+			}
+		}
+	}
+	if prefixMatches {
+		if len(afterOrder) > len(beforeOrder) {
+			tail := make([]any, 0, len(afterOrder)-len(beforeOrder))
+			for _, id := range afterOrder[len(beforeOrder):] {
+				tail = append(tail, id)
+			}
+			pipe.RPush(ctx, listKey, tail...)
+		}
+	} else {
+		pipe.Del(ctx, listKey)
+		if len(afterOrder) > 0 {
+			vals := make([]any, 0, len(afterOrder))
+			for _, id := range afterOrder {
+				vals = append(vals, id)
+			}
+			pipe.RPush(ctx, listKey, vals...)
+		}
+	}
+	for id, rawAfter := range afterItems {
+		if rawBefore, ok := beforeItems[id]; !ok || !bytes.Equal(rawBefore, rawAfter) {
+			pipe.Set(ctx, itemPrefix+id, rawAfter, 0)
+		}
+	}
+	for id := range beforeItems {
+		if _, ok := afterItems[id]; !ok {
+			pipe.Del(ctx, itemPrefix+id)
+		}
+	}
+}
+
+func (r *RedisStore) diffPersistTx(ctx context.Context, pipe redis.Pipeliner, before *txSerializedSnapshot, afterState *Tx, after *txSerializedSnapshot) {
+	// Seed balance hash lazily only for brand-new accounts if tests pre-seeded non-zero fields without ExecDeposit
+	for id := range after.accounts {
+		if _, existed := before.accounts[id]; !existed {
+			acc := afterState.Accounts[id]
+			if acc != nil && (acc.AvailablePiconero > 0 || acc.ReservedPiconero > 0 || acc.EarningsPendingPiconero > 0 || acc.EarningsAvailablePiconero > 0 || acc.PayoutReservedPiconero > 0) {
+				bKey := r.k("balance:" + id)
+				pipe.HSetNX(ctx, bKey, "available", acc.AvailablePiconero.String())
+				pipe.HSetNX(ctx, bKey, "reserved", acc.ReservedPiconero.String())
+				pipe.HSetNX(ctx, bKey, "earnings_pending", acc.EarningsPendingPiconero.String())
+				pipe.HSetNX(ctx, bKey, "earnings_available", acc.EarningsAvailablePiconero.String())
+				pipe.HSetNX(ctx, bKey, "payout_reserved", acc.PayoutReservedPiconero.String())
+			}
+		}
+	}
+
+	diffEntityCollection(ctx, pipe, r.k("accounts:idx"), r.k("account:"), before.accounts, after.accounts)
+	diffEntityCollection(ctx, pipe, r.k("sessions:idx"), r.k("session:"), before.sessions, after.sessions)
+	diffEntityCollection(ctx, pipe, r.k("stepups:idx"), r.k("stepup:"), before.stepUps, after.stepUps)
+	diffEntityCollection(ctx, pipe, r.k("live-tickets:idx"), r.k("live-ticket:"), before.liveTickets, after.liveTickets)
+	diffEntityCollection(ctx, pipe, r.k("keys:idx"), r.k("key:"), before.apiKeys, after.apiKeys)
+	diffEntityCollection(ctx, pipe, r.k("enrollments:idx"), r.k("enrollment:"), before.enrollments, after.enrollments)
+	diffEntityCollection(ctx, pipe, r.k("nodes:idx"), r.k("node:"), before.nodes, after.nodes)
+	diffEntityCollection(ctx, pipe, r.k("nonces:idx"), r.k("nonce:"), before.nodeChallenges, after.nodeChallenges)
+	diffEntityCollection(ctx, pipe, r.k("idems:idx"), r.k("idem:"), before.idems, after.idems)
+	diffEntityCollection(ctx, pipe, r.k("earning-lots:idx"), r.k("earning-lot:"), before.earningLots, after.earningLots)
+	diffEntityCollection(ctx, pipe, r.k("live-cache:accounts"), r.k("live-cache:"), before.liveEvents, after.liveEvents)
+
+	// ActiveRequests stored in a single hash for direct non-WATCH updates in TrackActiveRequest
+	var arSet []any
+	var arDel []string
+	for k, rawAfter := range after.activeRequests {
+		if rawBefore, ok := before.activeRequests[k]; !ok || !bytes.Equal(rawBefore, rawAfter) {
+			arSet = append(arSet, k, string(rawAfter))
+		}
+	}
+	for k := range before.activeRequests {
+		if _, ok := after.activeRequests[k]; !ok {
+			arDel = append(arDel, k)
+		}
+	}
+	if len(arSet) > 0 {
+		pipe.HSet(ctx, r.k("requests:active"), arSet...)
+	}
+	if len(arDel) > 0 {
+		pipe.HDel(ctx, r.k("requests:active"), arDel...)
+	}
+
+	diffOrderedList(ctx, pipe, r.k("requests:idx"), r.k("request:"), before.usageOrder, after.usageOrder, before.usageItems, after.usageItems)
+	diffOrderedList(ctx, pipe, r.k("deposits:idx"), r.k("deposit:"), before.depositOrder, after.depositOrder, before.depositItems, after.depositItems)
+	diffOrderedList(ctx, pipe, r.k("payouts:idx"), r.k("payout:"), before.payoutOrder, after.payoutOrder, before.payoutItems, after.payoutItems)
+
+	diffStringHash(ctx, pipe, r.k("account-by-user"), before.userIndex, after.userIndex)
+	diffStringHash(ctx, pipe, r.k("key-by-hash"), before.keyHashIdx, after.keyHashIdx)
+	diffStringHash(ctx, pipe, r.k("user-codes"), before.ucodeIdx, after.ucodeIdx)
+	diffStringHash(ctx, pipe, r.k("device-codes"), before.dcodeIdx, after.dcodeIdx)
+	diffStringHash(ctx, pipe, r.k("jtis"), before.usedJTIs, after.usedJTIs)
+
+	beforeTotp := make(map[string]string, len(before.totpSteps))
+	for k, v := range before.totpSteps {
+		beforeTotp[k] = strconv.FormatInt(v, 10)
+	}
+	afterTotp := make(map[string]string, len(after.totpSteps))
+	for k, v := range after.totpSteps {
+		afterTotp[k] = strconv.FormatInt(v, 10)
+	}
+	diffStringHash(ctx, pipe, r.k("totp-steps"), beforeTotp, afterTotp)
+
+	beforeRev := make(map[string]string, len(before.resourceRv))
+	for k, v := range before.resourceRv {
+		beforeRev[k] = strconv.FormatInt(v, 10)
+	}
+	afterRev := make(map[string]string, len(after.resourceRv))
+	for k, v := range after.resourceRv {
+		afterRev[k] = strconv.FormatInt(v, 10)
+	}
+	diffStringHash(ctx, pipe, r.k("resource-rev"), beforeRev, afterRev)
+
+	for dom, val := range after.controls {
+		if before.controls[dom] != val && val != "" {
+			pipe.Set(ctx, r.k("control:"+dom), val, 0)
+		}
+	}
+
+	if after.liveSeq != before.liveSeq {
+		pipe.HSet(ctx, r.k("meta"), "live_seq", strconv.FormatInt(after.liveSeq, 10))
+	}
+	pipe.HIncrBy(ctx, r.k("meta"), "seq", 1)
 }
 
 func (r *RedisStore) WithReadLock(fn func(tx *Tx) error) error {
@@ -107,12 +744,13 @@ func (r *RedisStore) WithReadLock(fn func(tx *Tx) error) error {
 	return fn(tx)
 }
 
-// WithLock performs an optimistic WATCH/MULTI/EXEC update of the non-financial state key
-// on a dedicated Redis connection followed by WAITAOF on that same connection.
+// WithLock performs an optimistic WATCH(<prefix>meta)/MULTI/EXEC diffed granular update
+// followed by WAITAOF on that exact same Redis connection.
 // Financial mutations MUST NOT rely on WithLock; they use EvalFinancialScript.
 func (r *RedisStore) WithLock(fn func(tx *Tx) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	metaKey := r.k("meta")
 
 	for attempt := 0; attempt < maxWatchRetries; attempt++ {
 		var aofRes []int64
@@ -122,15 +760,15 @@ func (r *RedisStore) WithLock(fn func(tx *Tx) error) error {
 			if err != nil {
 				return err
 			}
+			beforeSnap := captureSnapshot(state)
 			if err := fn(state); err != nil {
 				return err
 			}
-			b, err := json.Marshal(state)
-			if err != nil {
-				return err
-			}
+			(&MemoryStore{}).ensureMaps(state)
+			afterSnap := captureSnapshot(state)
+
 			_, err = wtx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-				pipe.Set(ctx, r.key, b, 0)
+				r.diffPersistTx(ctx, pipe, beforeSnap, state, afterSnap)
 				return nil
 			})
 			if err != nil {
@@ -138,7 +776,7 @@ func (r *RedisStore) WithLock(fn func(tx *Tx) error) error {
 			}
 			aofRes, aofErr = wtx.WaitAOF(ctx, r.localAOF, r.replAOF, 3000*time.Millisecond).Result()
 			return nil
-		}, r.key)
+		}, metaKey)
 
 		if err == nil {
 			if aofErr != nil {
@@ -150,8 +788,7 @@ func (r *RedisStore) WithLock(fn func(tx *Tx) error) error {
 			return nil
 		}
 		if errors.Is(err, redis.TxFailedErr) {
-			// Concurrent modification by another process/goroutine; retry with fresh state.
-			time.Sleep(time.Duration(attempt+1) * time.Millisecond)
+			time.Sleep(time.Duration(attempt%8+1) * time.Millisecond)
 			continue
 		}
 		return err

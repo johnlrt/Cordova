@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import { api } from '$lib/api';
 	import { formatUTC, formatXMR } from '$lib/format';
+	import { connectLive } from '$lib/live';
+	import { sessionStore } from '$lib/state/session.svelte';
 	import type { Balance, Payout, PayoutSettings } from '$lib/types';
 
 	let balance = $state<Balance | null>(null);
@@ -10,102 +12,153 @@
 	let address = $state('');
 	let password = $state('');
 	let totpCode = $state('');
+	let saving = $state(false);
 	let err = $state('');
 	let msg = $state('');
 
-	async function load() {
+	async function load(signal?: AbortSignal) {
+		const gen = sessionStore.generation;
 		try {
 			const [b, s, p] = await Promise.all([
-				api.getBalance(),
-				api.getPayoutSettings(),
-				api.listPayouts()
+				api.getBalance(signal),
+				api.getPayoutSettings(signal),
+				api.listPayouts(signal)
 			]);
+			if (signal?.aborted || gen !== sessionStore.generation) return;
 			balance = b;
 			settings = s;
 			address = s.address || '';
 			payouts = p.data;
-		} catch (x: any) {
-			err = x?.message || 'Ошибка загрузки выплат';
+			err = '';
+		} catch (x: unknown) {
+			if (!signal?.aborted && gen === sessionStore.generation) {
+				err = x instanceof Error ? x.message : 'Failed to load payouts.';
+			}
 		}
 	}
 
-	onMount(load);
+	onMount(() => {
+		const ctrl = new AbortController();
+		void load(ctrl.signal);
+		const stopLive = connectLive((topic) => {
+			if (topic === 'billing') void load();
+		});
+		return () => {
+			ctrl.abort();
+			stopLive();
+		};
+	});
 
 	async function saveAddress(e: Event) {
 		e.preventDefault();
+		if (saving) return;
 		err = '';
 		msg = '';
+		saving = true;
 		try {
-			const step = await api.stepUp(password, totpCode);
-			settings = await api.updatePayoutSettings(address, step.step_up_token);
+			const step = await api.stepUp(password, totpCode.trim());
+			settings = await api.updatePayoutSettings(address.trim(), step.step_up_token);
 			password = '';
 			totpCode = '';
-			msg = 'Адрес выплат сохранён. Действует 24-часовая задержка безопасности.';
-		} catch (x: any) {
-			err = x?.message || 'Ошибка сохранения адреса';
+			msg = 'Payout destination updated. A 24-hour security cooldown now applies.';
+			await load();
+		} catch (x: unknown) {
+			err = x instanceof Error ? x.message : 'Failed to save payout address.';
+		} finally {
+			saving = false;
 		}
+	}
+
+	function payoutStatusLabel(status: Payout['status']): string {
+		return status === 'unknown' ? 'Under reconciliation' : status;
 	}
 </script>
 
-<h1>Выплаты владельца нод</h1>
-{#if err}<div class="card err-box" role="alert">{err}</div>{/if}
-{#if msg}<div class="card ok" role="status">{msg}</div>{/if}
+<h1>Owner Payouts</h1>
+{#if err}
+	<div class="card err-box" role="alert">{err}</div>
+{/if}
+{#if msg}
+	<div class="card ok-box" role="status">{msg}</div>
+{/if}
 
 <div class="grid">
 	<div class="card">
-		<div class="mut">Доступно к выплате</div>
+		<div class="mut">Available for payout</div>
 		<div class="big">{formatXMR(balance?.earnings_available_piconero)}</div>
 	</div>
 	<div class="card">
-		<div class="mut">Ожидает созревания</div>
+		<div class="mut">Pending maturity (24h+)</div>
 		<div class="big">{formatXMR(balance?.earnings_pending_piconero)}</div>
 	</div>
 	<div class="card">
-		<div class="mut">В обработке</div>
+		<div class="mut">Reserved in active payout</div>
 		<div class="big">{formatXMR(balance?.payout_reserved_piconero)}</div>
 	</div>
 </div>
 
 <div class="card">
-	<h2>Настройки адреса выплат ({settings?.network || 'stagenet'})</h2>
+	<div class="row" style="justify-content: space-between; align-items: center;">
+		<h2 style="margin: 0;">Payout Destination</h2>
+		<span class="badge warn">{settings?.network ?? 'stagenet'}</span>
+	</div>
 	<p class="mut">
-		Минимальный порог автоматической выплаты: {formatXMR(settings?.minimum_piconero)}.
-		{#if settings?.eligible_after}
-			Выплаты разблокируются после: {formatUTC(settings.eligible_after)}.
-		{/if}
+		Automatic payout batches run every 6 hours UTC once mature earnings reach at least
+		<strong class="num">{formatXMR(settings?.minimum_piconero)}</strong>.
+		Changing the payout destination enforces a 24-hour security cooldown and requires active TOTP 2FA.
 	</p>
+	{#if settings?.eligible_after}
+		<p class="badge warn">Payout cooldown until: {formatUTC(settings.eligible_after)}</p>
+	{/if}
 	<form class="col" onsubmit={saveAddress}>
 		<label>
-			Monero-адрес ({settings?.network})
-			<input bind:value={address} required placeholder="95 или 106 символов" />
+			Monero payout address ({settings?.network ?? 'stagenet'})
+			<input bind:value={address} required placeholder="95 or 106 Base58 characters" />
 		</label>
 		<label>
-			Пароль (step-up подтверждение)
-			<input bind:value={password} type="password" required />
+			Account password (step-up confirmation)
+			<input bind:value={password} type="password" required autocomplete="current-password" />
 		</label>
 		<label>
-			Код TOTP (если включён)
-			<input bind:value={totpCode} inputmode="numeric" />
+			Authenticator TOTP code
+			<input bind:value={totpCode} required inputmode="numeric" placeholder="6 digits" />
 		</label>
-		<button>Сохранить адрес</button>
+		<button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save payout address'}</button>
 	</form>
 </div>
 
 <div class="card">
-	<h2>История выплат</h2>
-	<table>
-		<thead><tr><th>ID</th><th>Сумма</th><th>Статус</th><th>Обновлено</th></tr></thead>
-		<tbody>
-			{#each payouts as p}
+	<h2>Payout History</h2>
+	<div class="table-wrap">
+		<table>
+			<thead>
 				<tr>
-					<td><code>{p.id.slice(0, 12)}</code></td>
-					<td>{formatXMR(p.amount_piconero)}</td>
-					<td>{p.status}</td>
-					<td>{formatUTC(p.updated_at)}</td>
+					<th>Payout ID</th>
+					<th>Amount</th>
+					<th>Status</th>
+					<th>TxIDs</th>
+					<th>Hold Reason</th>
+					<th>Updated (UTC)</th>
 				</tr>
-			{:else}
-				<tr><td colspan="4" class="mut">Выплат пока нет</td></tr>
-			{/each}
-		</tbody>
-	</table>
+			</thead>
+			<tbody>
+				{#each payouts as p (p.id)}
+					<tr>
+						<td><code class="mono">{p.id.slice(0, 12)}…</code></td>
+						<td class="num">{formatXMR(p.amount_piconero)}</td>
+						<td>
+							<span class="badge {p.status === 'unknown' ? 'warn' : p.status === 'confirmed' ? 'ok' : ''}">
+								{payoutStatusLabel(p.status)}
+							</span>
+						</td>
+						<td class="mono">{p.txids.length > 0 ? p.txids.map((t) => `${t.slice(0, 12)}…`).join(', ') : 'None'}</td>
+						<td>{p.hold_reason ?? 'None'}</td>
+						<td>{formatUTC(p.updated_at)}</td>
+					</tr>
+				{:else}
+					<tr><td colspan="6" class="mut">No payouts recorded yet.</td></tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
 </div>

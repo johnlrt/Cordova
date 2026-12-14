@@ -1,71 +1,75 @@
 <script lang="ts">
 	import '../app.css';
 	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
-	import { api } from '$lib/api';
-	import type { SessionView } from '$lib/types';
+	import { page } from '$app/state';
+	import { sessionStore } from '$lib/state/session.svelte';
 
 	let { children } = $props();
-	let session = $state<SessionView | null>(null);
-	let loaded = $state(false);
-
-	const navLinks = [
-		['/dashboard', 'Обзор'],
-		['/dashboard/playground', 'Playground'],
-		['/dashboard/nodes', 'Ноды'],
-		['/dashboard/keys', 'Ключи'],
-		['/dashboard/billing', 'Баланс'],
-		['/dashboard/billing/payouts', 'Выплаты'],
-		['/dashboard/analytics', 'Аналитика'],
-		['/dashboard/settings/security', 'Безопасность'],
-		['/docs', 'Документация']
-	];
-
-	async function refreshSession() {
-		try {
-			session = await api.getSession();
-		} catch {
-			session = null;
-		} finally {
-			loaded = true;
-		}
-	}
+	let theme = $state<'auto' | 'dark' | 'light'>('auto');
 
 	onMount(() => {
-		refreshSession();
+		const saved = localStorage.getItem('cordova-theme');
+		if (saved === 'dark' || saved === 'light') {
+			theme = saved;
+			document.documentElement.setAttribute('data-theme', saved);
+		}
+		void sessionStore.refresh();
 	});
 
 	$effect(() => {
-		const path = $page.url.pathname;
-		if (loaded && path.startsWith('/dashboard') && !session) {
-			goto(`/login?next=${encodeURIComponent(path)}`);
+		const path = page.url.pathname;
+		if (sessionStore.loaded && path.startsWith('/dashboard') && !sessionStore.session) {
+			void goto(`/login?next=${encodeURIComponent(path)}`);
 		}
 	});
 
+	function cycleTheme() {
+		theme = theme === 'auto' ? 'light' : theme === 'light' ? 'dark' : 'auto';
+		if (theme === 'auto') {
+			localStorage.removeItem('cordova-theme');
+			document.documentElement.removeAttribute('data-theme');
+		} else {
+			localStorage.setItem('cordova-theme', theme);
+			document.documentElement.setAttribute('data-theme', theme);
+		}
+	}
+
 	async function doLogout() {
-		await api.logout().catch(() => {});
-		session = null;
-		goto('/');
+		await sessionStore.logout();
+		await goto('/');
 	}
 </script>
 
-<header>
-	<a href="/" class="logo">◈ Cordova</a>
-	<nav aria-label="Основная навигация">
-		{#if session}
-			{#each navLinks as [href, label]}
-				<a {href} class={$page.url.pathname === href ? 'on' : ''}>{label}</a>
-			{/each}
-			<button class="sec" onclick={doLogout}>Выйти ({session.username})</button>
-		{:else}
-			<a href="/docs" class={$page.url.pathname.startsWith('/docs') ? 'on' : ''}>Документация</a>
-			<a href="/login" class={$page.url.pathname === '/login' ? 'on' : ''}>Вход</a>
-			<a href="/register" class={$page.url.pathname === '/register' ? 'on' : ''}>Регистрация</a>
+<header class="topbar">
+	<div class="topbar-left">
+		<a href="/" class="logo">◈ Cordova</a>
+		<nav class="public-nav" aria-label="Primary navigation">
+			{#if sessionStore.session}
+				<a href="/dashboard" class={page.url.pathname.startsWith('/dashboard') ? 'on' : ''}>Dashboard</a>
+				<a href="/docs" class={page.url.pathname.startsWith('/docs') ? 'on' : ''}>Documentation</a>
+			{:else}
+				<a href="/docs" class={page.url.pathname.startsWith('/docs') ? 'on' : ''}>Documentation</a>
+				<a href="/login" class={page.url.pathname === '/login' ? 'on' : ''}>Sign in</a>
+				<a href="/register" class={page.url.pathname === '/register' ? 'on' : ''}>Create account</a>
+			{/if}
+		</nav>
+	</div>
+	<div class="topbar-right">
+		<button type="button" class="sec" onclick={cycleTheme} title="Switch color theme">
+			Theme: {theme}
+		</button>
+		{#if sessionStore.session}
+			<span class="mut" data-testid="session-username">{sessionStore.session.account.username}</span>
+			<button type="button" class="sec" onclick={doLogout}>Sign out</button>
 		{/if}
-	</nav>
+	</div>
 </header>
 
-<main>
+{#if page.url.pathname.startsWith('/dashboard')}
 	{@render children()}
-</main>
+{:else}
+	<main id="main-content" tabindex="-1" class="public-main">
+		{@render children()}
+	</main>
+{/if}

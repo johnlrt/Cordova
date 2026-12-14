@@ -1,20 +1,20 @@
-<h1>Cordova — сеть инференса сообщества</h1>
+<script lang="ts">
+	import PrivacyNotice from '$lib/components/common/PrivacyNotice.svelte';
+</script>
+
+<h1>Cordova — Community Inference Network</h1>
 <p>
-	OpenAI-совместимый API поверх распределённых нод сообщества с учётом в piconero (XMR).
-	Подключайте свои ноды, управляйте API-ключами и отслеживайте расходы и заработок.
+	An OpenAI-compatible chat completions gateway backed by community-hosted hardware and metered in whole piconero (XMR).
+	Consume inference via API keys or earn owner share by contributing online nodes.
 </p>
 
-<div class="card warn" role="alert">
-	<strong>Предупреждение о приватности:</strong> ноды сообщества получают тексты ваших запросов в
-	открытом виде (plaintext) и теоретически могут их сохранять или подделывать ответы. Не
-	отправляйте конфиденциальные данные, пароли или персональную информацию. Подробнее в
-	<a href="/docs/privacy">документации по приватности</a>.
-</div>
+<PrivacyNotice />
 
 <div class="card">
-	<p>
-		<a href="/register">Создать аккаунт</a> ·
-		<a href="/login">Войти в кабинет</a> ·
-		<a href="/docs">Документация</a>
-	</p>
+	<h2>Get Started</h2>
+	<div class="row">
+		<a class="btn" href="/register">Create account</a>
+		<a class="btn sec" href="/login">Sign in</a>
+		<a class="btn sec" href="/docs">Read documentation</a>
+	</div>
 </div>

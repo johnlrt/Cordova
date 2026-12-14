@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+bash scripts/bootstrap-dev.sh
+# shellcheck source=/dev/null
+set -a
+. ./.local/dev.env
+set +a
+
+TMP="$(mktemp -d)"
+NGINX_NAME="cordova-pw-nginx-$$"
+cleanup() {
+  local rc=$?
+  docker rm -f "$NGINX_NAME" >/dev/null 2>&1 || true
+  kill "${SRV_PID:-}" 2>/dev/null || true
+  rm -rf "$TMP"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+export ADDR="0.0.0.0:8080"
+export SNAP_PATH="$TMP/state.json"
+export STATIC_DIR="$ROOT/frontend/build"
+export DEV_MODE=1
+export DEV_INSECURE_COOKIES=0
+export PUBLIC_ORIGIN="https://127.0.0.1:8443"
+
+"$ROOT/server/bin/cordova-server" >"$TMP/server.log" 2>&1 &
+SRV_PID=$!
+
+for _ in $(seq 1 40); do
+  if curl -sf "http://127.0.0.1:8080/healthz" >/dev/null; then break; fi
+  sleep 0.2
+done
+curl -sf "http://127.0.0.1:8080/healthz" >/dev/null
+
+NGINX_IMAGE="nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591"
+docker run -d --name "$NGINX_NAME" \
+  --add-host=server:host-gateway \
+  -p 127.0.0.1:8443:8443 \
+  -v "$ROOT/infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+  -v "$ROOT/infra/nginx/headers.conf:/etc/nginx/headers.conf:ro" \
+  -v "$ROOT/.local/certs:/etc/nginx/certs:ro" \
+  "$NGINX_IMAGE" >/dev/null
+
+for _ in $(seq 1 40); do
+  if curl -sfk "https://127.0.0.1:8443/healthz" >/dev/null; then break; fi
+  sleep 0.2
+done
+
+(cd "$ROOT/frontend" && BASE_URL="https://127.0.0.1:8443" npm run test:browser)

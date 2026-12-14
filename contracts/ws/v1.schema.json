@@ -13,8 +13,8 @@
   },
   "x-message-directions": {
     "node": {
-      "node-to-server": ["hello", "heartbeat", "model.state", "model.accepted", "model.progress", "model.ready", "model.reject", "inference.accepted", "inference.delta", "inference.complete", "inference.cancelled", "benchmark.delta", "benchmark.result", "drain.ack", "goodbye"],
-      "server-to-node": ["welcome", "heartbeat.ack", "catalog.get", "catalog.snapshot", "model.query", "model.load", "model.download", "inference.start", "inference.cancel", "benchmark.start", "drain"],
+      "node-to-server": ["hello", "heartbeat", "catalog.get", "model.state", "model.accepted", "model.progress", "model.ready", "model.reject", "inference.accepted", "inference.delta", "inference.complete", "inference.cancelled", "benchmark.delta", "benchmark.result", "drain.ack", "goodbye"],
+      "server-to-node": ["welcome", "heartbeat.ack", "catalog.snapshot", "model.query", "model.load", "model.download", "inference.start", "inference.cancel", "benchmark.start", "drain"],
       "both": ["error"]
     },
     "live": {
@@ -23,7 +23,7 @@
       "both": ["live.ping", "live.pong", "error"]
     }
   },
-  "x-session-invariant": "session_id is null only on hello and live.auth; every other frame uses the current fenced session.",
+  "x-session-invariant": "session_id is null only on hello, live.auth, or pre-session error frames; every other frame uses the current fenced session.",
   "x-request-id-invariant": "request_id may be null only for unsolicited connection/state events; control replies echo their request ID, and inference frames share the logical request ID.",
   "x-sequence-invariant": "seq starts at 1 and strictly increases per direction per connection; reconnect creates a new session and resets seq.",
   "$defs": {
@@ -65,7 +65,7 @@
     },
     "Money": {
       "type": "string",
-      "pattern": "^(?:0|[1-8][0-9]{0,18}|9(?:0{0,18}))$",
+      "pattern": "^(?:0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|90{18})$",
       "description": "Canonical piconero decimal string capped at 9000000000000000000."
     },
     "ModelDefinition": {
@@ -252,10 +252,10 @@
         "lease_id": { "$ref": "#/$defs/Id" },
         "model_id": { "$ref": "#/$defs/ModelSlug" },
         "catalog_version": { "$ref": "#/$defs/Id" },
-        "input_token_ids": { "type": "array", "minItems": 1, "maxItems": 8192, "items": { "type": "integer", "minimum": 0, "maximum": 2147483647 } },
-        "input_tokens": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "input_token_ids": { "type": "array", "minItems": 1, "maxItems": 131072, "items": { "type": "integer", "minimum": 0, "maximum": 2147483647 } },
+        "input_tokens": { "type": "integer", "minimum": 1, "maximum": 131072 },
         "tokenization_verified": { "type": "boolean" },
-        "max_tokens": { "type": "integer", "minimum": 1, "maximum": 2048 },
+        "max_tokens": { "type": "integer", "minimum": 1, "maximum": 32768 },
         "parameters": {
           "type": "object", "additionalProperties": false,
           "required": ["temperature", "top_p", "stop", "seed"],
@@ -304,7 +304,7 @@
         "benchmark_id": { "$ref": "#/$defs/Id" },
         "model_id": { "$ref": "#/$defs/ModelSlug" },
         "catalog_version": { "$ref": "#/$defs/Id" },
-        "input_token_ids": { "type": "array", "minItems": 1, "maxItems": 8192, "items": { "type": "integer", "minimum": 0, "maximum": 2147483647 } },
+        "input_token_ids": { "type": "array", "minItems": 1, "maxItems": 131072, "items": { "type": "integer", "minimum": 0, "maximum": 2147483647 } },
         "max_tokens": { "const": 256 },
         "seed": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
         "required_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
@@ -457,7 +457,7 @@
     {
       "if": {
         "required": ["type"],
-        "properties": { "type": { "not": { "enum": ["hello", "live.auth"] } } }
+        "properties": { "type": { "not": { "enum": ["hello", "live.auth", "error"] } } }
       },
       "then": {
         "required": ["session_id"],

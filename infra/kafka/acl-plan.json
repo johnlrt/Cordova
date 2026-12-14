@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "authentication": "SASL_SSL (SCRAM-SHA-256)",
+  "deny_if_no_acl_found": true,
+  "principals": [
+    {
+      "principal": "User:cordova-publisher",
+      "description": "Outbox publisher reading durable Redis Streams and writing validated metadata events",
+      "allow": [
+        {
+          "resource_type": "TOPIC",
+          "names": [
+            "cordova.node.events.v1",
+            "cordova.account.usage.v1",
+            "cordova.events.dlq.v1"
+          ],
+          "operations": ["WRITE", "DESCRIBE"]
+        }
+      ]
+    },
+    {
+      "principal": "User:cordova-ranker",
+      "description": "Node rank calculator consuming node events and emitting rank projections",
+      "allow": [
+        {
+          "resource_type": "TOPIC",
+          "names": ["cordova.node.events.v1"],
+          "operations": ["READ", "DESCRIBE"]
+        },
+        {
+          "resource_type": "TOPIC",
+          "names": ["cordova.node.rank.v1", "cordova.events.dlq.v1"],
+          "operations": ["WRITE", "DESCRIBE"]
+        },
+        {
+          "resource_type": "GROUP",
+          "names": ["cordova-ranker"],
+          "operations": ["READ"]
+        }
+      ]
+    },
+    {
+      "principal": "User:cordova-projections",
+      "description": "Usage and live UI invalidation projector",
+      "allow": [
+        {
+          "resource_type": "TOPIC",
+          "names": ["cordova.account.usage.v1", "cordova.node.rank.v1"],
+          "operations": ["READ", "DESCRIBE"]
+        },
+        {
+          "resource_type": "TOPIC",
+          "names": ["cordova.events.dlq.v1"],
+          "operations": ["WRITE", "DESCRIBE"]
+        },
+        {
+          "resource_type": "GROUP",
+          "names": ["cordova-projections"],
+          "operations": ["READ"]
+        }
+      ]
+    }
+  ]
+}

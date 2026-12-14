@@ -1,0 +1,279 @@
+package antifraud_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+	"github.com/johnlrt/deliciouscow/server/internal/antifraud"
+	"github.com/johnlrt/deliciouscow/server/internal/auth"
+	"github.com/johnlrt/deliciouscow/server/internal/events"
+	"github.com/johnlrt/deliciouscow/server/internal/ledger"
+	"github.com/johnlrt/deliciouscow/server/internal/router"
+	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
+	"github.com/johnlrt/deliciouscow/server/internal/types"
+	"github.com/johnlrt/deliciouscow/server/internal/ws"
+	"github.com/redis/go-redis/v9"
+)
+
+func dialTestWSNode(t *testing.T, ts *httptest.Server, authCfg *auth.Config, nodeID string, models []types.NodeModel, now time.Time) {
+	t.Helper()
+	tok, _, err := authCfg.MintNodeJWT(nodeID, 1, uuid.NewString(), now)
+	if err != nil {
+		t.Fatalf("MintNodeJWT: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
+	})
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "test end") })
+
+	hw := types.Hardware{
+		Platform: "linux", Arch: "x86_64", Backend: "cpu", RAMBytes: 8 * 1024 * 1024 * 1024,
+	}
+	hp, _ := json.Marshal(map[string]any{
+		"node_id":           nodeID,
+		"node_version":      "0.2.0",
+		"protocol_versions": []int{1},
+		"hardware":          hw,
+		"hwid_hash":         strings.Repeat("a", 64),
+	})
+	hb, _ := json.Marshal(ws.Envelope{
+		V: 1, Type: "hello", MessageID: uuid.NewString(), Seq: 1,
+		SentAt: now.UTC().Format(time.RFC3339), Payload: hp,
+	})
+	if err := conn.Write(ctx, websocket.MessageText, hb); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	_, rawWelcome, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+	var welcome ws.Envelope
+	_ = json.Unmarshal(rawWelcome, &welcome)
+	if welcome.Type != "welcome" || welcome.SessionID == nil {
+		t.Fatalf("expected welcome, got %s", welcome.Type)
+	}
+	hbp, _ := json.Marshal(map[string]any{
+		"active_leases": []string{},
+		"hardware":      hw,
+		"models":        models,
+	})
+	hbf, _ := json.Marshal(ws.Envelope{
+		V: 1, Type: "heartbeat", MessageID: uuid.NewString(), SessionID: welcome.SessionID, Seq: 2,
+		SentAt: now.UTC().Format(time.RFC3339), Payload: hbp,
+	})
+	if err := conn.Write(ctx, websocket.MessageText, hbf); err != nil {
+		t.Fatalf("write heartbeat: %v", err)
+	}
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read heartbeat.ack: %v", err)
+	}
+	go func() {
+		for {
+			if _, _, rErr := conn.Read(context.Background()); rErr != nil {
+				return
+			}
+		}
+	}()
+}
+
+func TestBenchmarkCanaryAndDetectors(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", CreatedAt: now}
+		tx.Nodes["n1"] = &store.NodeRecord{
+			ID: "n1", OwnerAccountID: "o1", Status: "online", CreatedAt: now,
+			Models: []types.NodeModel{{ModelID: "m1", State: "loaded", MaxSlots: 4}},
+		}
+		return nil
+	})
+	bus := events.NewMemoryBus()
+	bt := antifraud.NewBenchmarkTracker(st, bus)
+	ctx := context.Background()
+
+	// 1. Passing benchmark caps slots with 20% headroom:
+	// peak VRAM 10_000_000_000 -> safeCap 8_000_000_000 -> at 3_000_000_000/slot => calibratedMaxSlots=2
+	ch := antifraud.NewChallenge("n1", "m1", "v1", 4, []string{"l1", "l2", "l3", "l4"})
+	res, err := bt.RecordResult(ctx, ch, 4, 200, 4*time.Second, 500*time.Millisecond, 10_000_000_000, 3_000_000_000)
+	if err != nil || !res.Passed || res.CalibratedMaxSlots != 2 || res.SafeCapacityBytes != 8_000_000_000 {
+		t.Fatalf("unexpected benchmark result: %+v err=%v", res, err)
+	}
+
+	// 2. Two successive <2 tok/s failures disqualify model
+	rFail1, _ := bt.RecordResult(ctx, ch, 4, 10, 10*time.Second, time.Second, 10_000_000_000, 3_000_000_000)
+	if rFail1.Passed || rFail1.Disqualified {
+		t.Fatalf("1st failure should not yet disqualify: %+v", rFail1)
+	}
+	rFail2, _ := bt.RecordResult(ctx, ch, 4, 10, 10*time.Second, 35*time.Second, 10_000_000_000, 3_000_000_000)
+	if !rFail2.Disqualified {
+		t.Fatalf("2nd failure must disqualify: %+v", rFail2)
+	}
+
+	// 3. Property canary
+	can := antifraud.GenerateCanary([]byte("0123456789abcdef"))
+	validOut := fmt.Sprintf("Here is your JSON:\n{\"sum\": %d, \"parity\": %q, \"nonce\": %q}", can.ExpectedSum, can.ExpectedParity, can.Nonce)
+	if ok, r := antifraud.VerifyCanary(can, validOut); !ok {
+		t.Fatalf("expected valid canary output to pass, got reason %q", r)
+	}
+	if ok, _ := antifraud.VerifyCanary(can, fmt.Sprintf(`{"sum": %d, "parity": %q, "nonce": "bad"}`, can.ExpectedSum, can.ExpectedParity)); ok {
+		t.Fatal("expected wrong nonce to fail canary verification")
+	}
+
+	// 4. T01 claim deviation & T03 throughput anomaly
+	if antifraud.CheckClaimDeviation(102, 100) {
+		t.Fatal("expected within 2% tolerance to pass")
+	}
+	if !antifraud.CheckClaimDeviation(110, 100) {
+		t.Fatal("expected >2% deviation to flag T01")
+	}
+	if sig := antifraud.CheckThroughputAnomaly(500, 2*time.Second, 50); sig != antifraud.SignalT03InflatedTPS {
+		t.Fatalf("expected t03_inflated_tps, got %q", sig)
+	}
+	if sig := antifraud.CheckThroughputAnomaly(32, 20*time.Second, 50); sig != antifraud.SignalT03Stalled {
+		t.Fatalf("expected t03_stalled_quality, got %q", sig)
+	}
+}
+
+func TestForeignOwnerShadowSamplingA19AndQuarantineHolds(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	var stores []store.Store
+	ms, _ := store.NewMemoryStore("", func() time.Time { return now })
+	stores = append(stores, ms)
+	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("REDIS_PASSWORD")})
+		prefix := "test:af:" + uuid.NewString() + ":"
+		rs := store.NewRedisStoreFromClient(rdb, prefix, false, func() time.Time { return now })
+		t.Cleanup(func() {
+			keys, _ := rdb.Keys(context.Background(), prefix+"*").Result()
+			if len(keys) > 0 {
+				_ = rdb.Del(context.Background(), keys...).Err()
+			}
+			_ = rdb.Close()
+		})
+		stores = append(stores, rs)
+	}
+
+	ctx := context.Background()
+	for idx, st := range stores {
+		authCfg, err := auth.NewConfigStrict("", "", "", true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cat := tokenizer.DefaultCatalog()
+		bus := events.NewMemoryBus()
+		hub := ws.NewHub(st, authCfg, cat, bus)
+		rtr := router.New(st, hub)
+		wsSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+		defer wsSrv.Close()
+
+		_ = st.WithLock(func(tx *store.Tx) error {
+			tx.Accounts["user1"] = &store.Account{ID: "user1", Username: "user1", BalanceUpdatedAt: now}
+			tx.Accounts["owner1"] = &store.Account{ID: "owner1", Username: "owner1", BalanceUpdatedAt: now}
+			tx.Accounts["owner2"] = &store.Account{ID: "owner2", Username: "owner2", BalanceUpdatedAt: now}
+			rank50 := 50
+			tx.Nodes["n-o1"] = &store.NodeRecord{
+				ID: "n-o1", OwnerAccountID: "owner1", Status: "online", Rank: &rank50, RankScore: 50, SecretVersion: 1,
+				Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, CreatedAt: now,
+			}
+			tx.Nodes["n-o2"] = &store.NodeRecord{
+				ID: "n-o2", OwnerAccountID: "owner2", Status: "online", Rank: &rank50, RankScore: 50, SecretVersion: 1,
+				Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, CreatedAt: now,
+			}
+			return nil
+		})
+		dialTestWSNode(t, wsSrv, authCfg, "n-o1", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+		dialTestWSNode(t, wsSrv, authCfg, "n-o2", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+
+		if _, err := ledger.ExecDeposit(ctx, st, "dep-u1", "user1", "tx-u1", 5_000_000_000, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Foreign-owner shadow sampling funded strictly by A19 (user1 balance untouched!)
+		sampler := antifraud.NewShadowSampler(1.0)
+		so, err := sampler.Execute(ctx, st, rtr, cat[0], "req-sh-1", "n-o1", "owner1", "Here is a helpful stochastic explanation.", 100,
+			func(_ context.Context, targetNodeID, _ string) (string, int, time.Duration, bool, error) {
+				if targetNodeID != "n-o2" {
+					t.Fatalf("expected foreign owner n-o2, got %s", targetNodeID)
+				}
+				return "Different wording via Tor latency.", 50, 12 * time.Second, true, nil
+			})
+		if err != nil || !so.Sampled || so.ForeignOwnerID != "owner2" || !so.Plausible || so.SuspiciousMismatch || so.PaidPiconero == 0 {
+			t.Fatalf("store[%d] unexpected shadow outcome (must tolerate stochastic Tor variation): %+v err=%v", idx, so, err)
+		}
+		u1Bal, _ := ledger.GetBalance(ctx, st, "user1")
+		if u1Bal.AvailablePiconero != "5000000000" {
+			t.Fatalf("store[%d] shadow work must never charge user1, got %+v", idx, u1Bal)
+		}
+		if err := ledger.VerifyLedgerIntegrity(ctx, st); err != nil {
+			t.Fatalf("store[%d] ledger integrity after shadow pay: %v", idx, err)
+		}
+
+		// 2. Quarantining owner1's node moves matured lots BACK to pending and cancels ONLY queued payouts
+		lotTime := now.Add(-48 * time.Hour)
+		if _, err := ledger.ExecReserve(ctx, st, "res-q", "user1", "", "req-q", "att1", 100_000, lotTime); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ledger.ExecSettle(ctx, st, "settle:req-q", "user1", "owner1", "", lotTime.Format("2006-01-02"), "req-q", "att1", 100_000, 50_000, 40_000, lotTime); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ledger.ExecMatureEarnings(ctx, st, "mat-q", "owner1", 40_000, lotTime.Add(25*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		_ = store.RecordEarningLot(ctx, st, &store.EarningLot{
+			ID: "lot-1", SettlementID: "req-q", NodeID: "n-o1", OwnerAccountID: "owner1",
+			AmountPiconero: 40_000, Status: "available", MaturesAt: lotTime.Add(24 * time.Hour), CreatedAt: lotTime,
+		})
+
+		sum, err := antifraud.QuarantineAndHoldNode(ctx, st, rtr, hub, bus, "n-o1", "op-1", "t01_claim_deviation", now)
+		if err != nil {
+			t.Fatalf("store[%d] QuarantineAndHoldNode: %v", idx, err)
+		}
+		if sum.MovedBackToPending != 40_000 {
+			t.Fatalf("store[%d] expected 40000 moved back to pending, got %d", idx, sum.MovedBackToPending)
+		}
+		o1Bal, _ := ledger.GetBalance(ctx, st, "owner1")
+		if o1Bal.EarningsAvailablePiconero != "0" || o1Bal.EarningsPendingPiconero != "40000" {
+			t.Fatalf("store[%d] expected owner1 available=0 pending=40000 on hold, got %+v", idx, o1Bal)
+		}
+		var nRank int
+		var nStatus string
+		_ = st.WithReadLock(func(tx *store.Tx) error {
+			nStatus = tx.Nodes["n-o1"].Status
+			if tx.Nodes["n-o1"].Rank != nil {
+				nRank = *tx.Nodes["n-o1"].Rank
+			}
+			return nil
+		})
+		if nStatus != "quarantined" || nRank != 0 {
+			t.Fatalf("store[%d] expected quarantined/rank 0, got %s/%d", idx, nStatus, nRank)
+		}
+
+		// 3. Audited release of false-positive hold restores eligibility
+		if err := antifraud.ReleaseNodeHold(ctx, st, bus, "n-o1", "op-2", "false_positive_confirmed", now); err != nil {
+			t.Fatalf("store[%d] ReleaseNodeHold: %v", idx, err)
+		}
+		hold, _ := store.GetHold(ctx, st, "n-o1")
+		if hold == nil || hold.Active {
+			t.Fatalf("store[%d] expected hold inactive after release, got %+v", idx, hold)
+		}
+		if err := ledger.VerifyLedgerIntegrity(ctx, st); err != nil {
+			t.Fatalf("store[%d] final integrity failed: %v", idx, err)
+		}
+	}
+}

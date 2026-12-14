@@ -120,24 +120,17 @@ func (SimpleEstimator) CountOutput(_ string, text string) (int, error) {
 func DefaultCatalog() []types.Model {
 	return []types.Model{
 		{
-			ID:                       "cordova-tiny-chat",
-			Name:                     "Cordova Tiny Chat (M1)",
-			ContextLength:            8192,
-			MaxOutputTokens:          2048,
-			InputPricePer1MPiconero:  100_000_000, // 0.0001 XMR per 1M input tokens
-			OutputPricePer1MPiconero: 200_000_000, // 0.0002 XMR per 1M output tokens
-			OwnerShareBPS:            8000,        // 80%
-			Availability:             "unavailable",
-		},
-		{
-			ID:                       "llama-3-8b-instruct",
-			Name:                     "Llama 3 8B Instruct",
-			ContextLength:            8192,
-			MaxOutputTokens:          4096,
-			InputPricePer1MPiconero:  500_000_000,
-			OutputPricePer1MPiconero: 1_000_000_000,
-			OwnerShareBPS:            8000,
-			Availability:             "unavailable",
+			ID:                           "cordova-chat-small-v1",
+			Object:                       "model",
+			Created:                      0,
+			OwnedBy:                      "cordova",
+			ContextTokens:                8192,
+			MaxOutputTokens:              2048,
+			Availability:                 "unavailable",
+			InputRatePiconeroPerMillion:  types.ContractMoney(10_000_000_000),
+			OutputRatePiconeroPerMillion: types.ContractMoney(20_000_000_000),
+			OwnerShareBps:                8000,
+			PriceVersion:                 "00000000-0000-4000-8000-000000000001",
 		},
 	}
 }

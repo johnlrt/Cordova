@@ -8,58 +8,105 @@ permissions:
   contents: read
 
 jobs:
-  config-check:
-    runs-on: ubuntu-latest
+  config-contracts-linters:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.3'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: bash scripts/config-check.sh
+      - run: bash scripts/contracts-check.sh
+      - name: Lint shell scripts (shellcheck)
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck scripts/*.sh infra/backup/*.sh infra/release/*.sh
+      - name: Lint Dockerfiles (hadolint)
+        run: |
+          docker run --rm -i hadolint/hadolint:v2.12.0-alpine < infra/Dockerfile.server
+          docker run --rm -i hadolint/hadolint:v2.12.0-alpine < infra/Dockerfile.frontend
+          docker run --rm -i hadolint/hadolint:v2.12.0-alpine < infra/Dockerfile.node
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          actionlint -no-color .github/workflows/*.yml
 
   server:
-    runs-on: ubuntu-latest
+    needs: [config-contracts-linters]
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.27'
+          go-version: '1.27.3'
+      - run: test -z "$(gofmt -l server contracts/generated/go)"
+      - run: cd server && go vet ./...
+      - name: Run gosec static security analysis
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.22.2
+          cd server && gosec -exclude=G104,G304 ./...
       - run: make -C server test
-      - run: go build -C server ./...
+      - run: make -C server build
+      - run: make test-tokenizer-parity
 
   node:
-    runs-on: ubuntu-latest
+    needs: [config-contracts-linters]
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - run: cd node && cargo fmt --check && cargo clippy -- -D warnings && cargo test
+      - run: cd node && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked
+      - run: make test-node-transport test-model-runner test-node-privacy
 
   frontend:
-    runs-on: ubuntu-latest
+    needs: [config-contracts-linters]
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '24'
-      - run: cd frontend && npm ci && npm run check && npm test && npm run build
+          node-version: '24.12.0'
+      - run: cd frontend && npm ci && npm run contracts:check && npm run check && npm run lint && npm test && npm run build
 
-  smoke-m1:
-    needs: [config-check, server, node, frontend]
-    runs-on: ubuntu-latest
+  audit-quick:
+    needs: [config-contracts-linters]
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.27'
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+          go-version: '1.27.3'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '24'
+          node-version: '24.12.0'
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          cd server && govulncheck ./...
+      - name: Run cargo audit
+        run: |
+          cargo install cargo-audit --version 0.21.2 --locked
+          cd node && cargo audit
+      - name: Run npm audit high+
+        run: cd frontend && npm ci && npm audit --audit-level=high
+
+  smoke-and-edge:
+    needs: [server, node, frontend]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.3'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.12.0'
       - run: cd frontend && npm ci
+      - run: make network-check
       - run: make smoke
-
-  compose-smoke:
-    needs: [config-check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/smoke-compose.sh
+      - run: make test-edge

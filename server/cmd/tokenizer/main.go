@@ -1,13 +1,13 @@
 package main
 
 import (
-	"crypto/subtle"
-	"encoding/json"
-	"io"
+	"context"
 	"log"
 	"net/http"
 	"os"
-	"strings"
+	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
@@ -23,84 +23,92 @@ func getenv(k, def string) string {
 func main() {
 	addr := getenv("ADDR", ":8090")
 	secret := os.Getenv("TOKENIZER_SECRET")
-	catalogVer := getenv("CATALOG_VERSION", "v1-m1")
-	tok := tokenizer.SimpleEstimator{}
+	devMode := os.Getenv("DEV_MODE") == "1"
+	catalogVer := getenv("CATALOG_VERSION", "00000000-0000-4000-8000-000000000001")
 
-	authOK := func(r *http.Request) bool {
-		if secret == "" {
-			return true
-		}
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
+	if !devMode && secret == "" {
+		log.Fatal("TOKENIZER_SECRET is required outside DEV_MODE=1")
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ready"}`))
-	})
-	mux.HandleFunc("POST /internal/tokenizer/prepare", func(w http.ResponseWriter, r *http.Request) {
-		if !authOK(r) {
-			http.Error(w, `{"error":{"code":"unauthenticated"}}`, http.StatusUnauthorized)
-			return
-		}
-		var req struct {
-			ModelID        string                  `json:"model_id"`
-			CatalogVersion string                  `json:"catalog_version"`
-			Messages       []tokenizer.ChatMessage `json:"messages"`
-		}
-		b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if err != nil || json.Unmarshal(b, &req) != nil {
-			http.Error(w, `{"error":{"code":"invalid_request"}}`, http.StatusBadRequest)
-			return
-		}
-		if req.CatalogVersion != "" && req.CatalogVersion != catalogVer {
-			http.Error(w, `{"error":{"code":"conflict"}}`, http.StatusConflict)
-			return
-		}
-		n, ids, err := tok.CountInput(req.ModelID, req.Messages)
-		if err != nil {
-			http.Error(w, `{"error":{"code":"tokenizer_unavailable"}}`, http.StatusServiceUnavailable)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"input_token_ids":  ids,
-			"input_tokens":     n,
-			"context_tokens":   n,
-			"tokenizer_sha256": "simple-estimator-v1",
-			"template_sha256":  "simple-template-v1",
-		})
-	})
-	mux.HandleFunc("POST /internal/tokenizer/count", func(w http.ResponseWriter, r *http.Request) {
-		if !authOK(r) {
-			http.Error(w, `{"error":{"code":"unauthenticated"}}`, http.StatusUnauthorized)
-			return
-		}
-		var req struct {
-			ModelID        string `json:"model_id"`
-			CatalogVersion string `json:"catalog_version"`
-			Text           string `json:"text"`
-		}
-		b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if err != nil || json.Unmarshal(b, &req) != nil {
-			http.Error(w, `{"error":{"code":"invalid_request"}}`, http.StatusBadRequest)
-			return
-		}
-		n, err := tok.CountOutput(req.ModelID, req.Text)
-		if err != nil {
-			http.Error(w, `{"error":{"code":"tokenizer_unavailable"}}`, http.StatusServiceUnavailable)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"tokens": n})
-	})
+	llamaBin := os.Getenv("LLAMA_SERVER_BIN")
+	modelsConfigPath := os.Getenv("TOKENIZER_MODELS_CONFIG")
 
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	log.Printf("cordova-tokenizer listening on %s", addr)
-	log.Fatal(srv.ListenAndServe())
+	var backend tokenizer.ServerBackend
+	var mgr *tokenizer.LlamaTokenizerManager
+
+	if llamaBin != "" {
+		var specs []tokenizer.ManagedModelSpec
+		var err error
+		if modelsConfigPath != "" {
+			specs, err = tokenizer.LoadManagerModelsFile(modelsConfigPath)
+			if err != nil {
+				log.Fatalf("load TOKENIZER_MODELS_CONFIG: %v", err)
+			}
+		} else {
+			ctxTok := 8192
+			if s := os.Getenv("LLAMA_CONTEXT_TOKENS"); s != "" {
+				if n, perr := strconv.Atoi(s); perr == nil && n > 0 {
+					ctxTok = n
+				}
+			}
+			specs = []tokenizer.ManagedModelSpec{{
+				ModelID:         getenv("LLAMA_MODEL_ID", "cordova-chat-small-v1"),
+				GGUFPath:        os.Getenv("LLAMA_MODEL_PATH"),
+				ArtifactSHA256:  os.Getenv("LLAMA_ARTIFACT_SHA256"),
+				TokenizerSHA256: os.Getenv("LLAMA_TOKENIZER_SHA256"),
+				TemplateSHA256:  os.Getenv("LLAMA_TEMPLATE_SHA256"),
+				ContextTokens:   ctxTok,
+				AddBOS:          os.Getenv("LLAMA_ADD_BOS") != "0",
+			}}
+		}
+		mgr, err = tokenizer.NewLlamaTokenizerManager(context.Background(), tokenizer.ManagerConfig{
+			LlamaBin:       llamaBin,
+			CatalogVersion: catalogVer,
+			Models:         specs,
+		})
+		if err != nil {
+			log.Fatalf("initialize llama tokenizer manager: %v", err)
+		}
+		backend = mgr
+	} else {
+		if !devMode {
+			log.Fatal("LLAMA_SERVER_BIN is required outside DEV_MODE=1")
+		}
+		cat := tokenizer.DefaultCatalog()
+		names := make([]string, 0, len(cat))
+		for _, m := range cat {
+			names = append(names, m.ID)
+		}
+		log.Println("WARNING: cordova-tokenizer running SimpleEstimator fallback in DEV_MODE=1 (non-billable)")
+		backend = &tokenizer.DevFallbackBackend{
+			CatalogVer: catalogVer,
+			Models:     names,
+		}
+	}
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           tokenizer.NewHTTPHandler(backend, secret),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		if mgr != nil {
+			_ = mgr.Close()
+		}
+	}()
+
+	log.Printf("cordova-tokenizer listening on %s (dev=%v)", addr, devMode)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if mgr != nil {
+			_ = mgr.Close()
+		}
+		log.Fatal(err)
+	}
 }

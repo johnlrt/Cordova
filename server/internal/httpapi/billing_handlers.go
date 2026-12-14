@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/ledger"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
@@ -15,10 +16,58 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/wallet"
 )
 
+const (
+	defaultConfirmationsRequired = 10
+	defaultMinimumPayoutPiconero = types.Money(10_000_000_000)
+)
+
+func (s *Server) moneroNetwork() string {
+	if s.Network != "" {
+		return s.Network
+	}
+	if s.Wallet != nil && s.Wallet.Network() != "" {
+		return s.Wallet.Network()
+	}
+	return "stagenet"
+}
+
+func (s *Server) confirmationsRequired() int {
+	if s.Wallet != nil {
+		return s.Wallet.ConfirmationsRequired()
+	}
+	return defaultConfirmationsRequired
+}
+
+func (s *Server) minimumPayout() types.Money {
+	if s.Wallet != nil {
+		return s.Wallet.MinimumPayoutPiconero()
+	}
+	return defaultMinimumPayoutPiconero
+}
+
+func toUsageRowDTO(u store.UsageRecord) types.UsageRow {
+	apiKeyID := u.APIKeyID
+	return types.UsageRow{
+		RequestID:            u.RequestID,
+		APIKeyID:             &apiKeyID,
+		ModelID:              u.ModelID,
+		Status:               u.Status,
+		InputTokens:          u.InputTokens,
+		OutputTokens:         u.OutputTokens,
+		ChargedPiconero:      types.NullableContractMoney(u.ChargedPiconero),
+		Billable:             types.BoolPtr(u.Billable),
+		TokenizationVerified: types.BoolPtr(u.TokenizationVerified),
+		BillingNote:          types.ErrPtr(u.BillingNote),
+		LatencyMS:            u.LatencyMS,
+		CreatedAt:            types.FormatTS(u.CreatedAt),
+		FinishedAt:           types.FormatTSPtr(u.FinishedAt),
+	}
+}
+
 func (s *Server) handleBillingAddress(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	now := s.Store.Now()
@@ -26,7 +75,13 @@ func (s *Server) handleBillingAddress(w http.ResponseWriter, r *http.Request) {
 	var createdAt time.Time
 	err = s.Store.WithLock(func(tx *store.Tx) error {
 		acc := tx.Accounts[ses.AccountID]
+		if acc == nil {
+			return store.ErrNotFound
+		}
 		if acc.DepositAddress == "" {
+			if !s.DevMode || s.Wallet == nil {
+				return store.ErrConflict
+			}
 			a, err := s.Wallet.CreateSubaddress(acc.ID)
 			if err != nil {
 				return err
@@ -43,13 +98,13 @@ func (s *Server) handleBillingAddress(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeErr(w, r, "wallet_unavailable", "failed to allocate subaddress", nil)
+		writeErr(w, r, contracts.ErrCodeWalletUnavailable, "deposit subaddress not yet allocated by payments service", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, types.DepositAddress{
 		Address:               addr,
-		Network:               s.Wallet.Network(),
-		ConfirmationsRequired: s.Wallet.ConfirmationsRequired(),
+		Network:               s.moneroNetwork(),
+		ConfirmationsRequired: s.confirmationsRequired(),
 		URI:                   "monero:" + addr,
 		CreatedAt:             types.FormatTS(createdAt),
 	})
@@ -58,12 +113,12 @@ func (s *Server) handleBillingAddress(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBillingBalance(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	bal, err := ledger.GetBalance(r.Context(), s.Store, ses.AccountID)
 	if err != nil {
-		writeErr(w, r, "server_error", "failed to load balance", nil)
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "failed to load balance", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, bal)
@@ -72,18 +127,18 @@ func (s *Server) handleBillingBalance(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBillingDeposits(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	var out []types.Deposit
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for i := len(tx.Deposits) - 1; i >= 0; i-- {
 			d := tx.Deposits[i]
 			if d.AccountID == ses.AccountID {
 				out = append(out, types.Deposit{
 					ID:             d.ID,
-					TxID:           d.TxID,
-					AmountPiconero: d.AmountPiconero,
+					TxID:           contracts.Hash(d.TxID),
+					AmountPiconero: types.ContractMoney(d.AmountPiconero),
 					Confirmations:  d.Confirmations,
 					Status:         d.Status,
 					ObservedAt:     types.FormatTS(d.ObservedAt),
@@ -92,7 +147,10 @@ func (s *Server) handleBillingDeposits(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if out == nil {
 		out = []types.Deposit{}
 	}
@@ -102,12 +160,12 @@ func (s *Server) handleBillingDeposits(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBillingHistory(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	rows, err := ledger.GetAccountLedger(r.Context(), s.Store, ses.AccountID)
 	if err != nil {
-		writeErr(w, r, "server_error", "failed to load billing history", nil)
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "failed to load billing history", nil)
 		return
 	}
 	out := make([]types.LedgerView, 0, len(rows))
@@ -116,8 +174,8 @@ func (s *Server) handleBillingHistory(w http.ResponseWriter, r *http.Request) {
 			ID:                   row.ID,
 			Kind:                 row.Kind,
 			RequestID:            row.RequestID,
-			AmountPiconero:       row.AmountPiconero,
-			BalanceAfterPiconero: row.BalanceAfterPiconero,
+			AmountPiconero:       types.SignedMoneyString(row.AmountPiconero),
+			BalanceAfterPiconero: types.ContractMoney(row.BalanceAfterPiconero),
 			CreatedAt:            types.FormatTS(row.CreatedAt),
 			ReferenceID:          row.ReferenceID,
 		})
@@ -128,21 +186,27 @@ func (s *Server) handleBillingHistory(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetPayoutSettings(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	var ps types.PayoutSettings
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		acc := tx.Accounts[ses.AccountID]
+		if acc == nil {
+			return store.ErrNotFound
+		}
 		ps = types.PayoutSettings{
 			Address:         acc.PayoutAddress,
-			Network:         s.Wallet.Network(),
-			MinimumPiconero: s.Wallet.MinimumPayoutPiconero(),
+			Network:         s.moneroNetwork(),
+			MinimumPiconero: types.ContractMoney(s.minimumPayout()),
 			ChangedAt:       types.FormatTSPtr(acc.PayoutChangedAt),
 			EligibleAfter:   types.FormatTSPtr(acc.PayoutEligibleAfter),
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	writeJSON(w, http.StatusOK, ps)
 }
 
@@ -156,16 +220,16 @@ func (s *Server) handlePutPayoutSettings(w http.ResponseWriter, r *http.Request)
 		StepUpToken string `json:"step_up_token"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, r, "invalid_request", "invalid json", nil)
+		writeDecodeErr(w, r, err)
 		return
 	}
 	req.Address = strings.TrimSpace(req.Address)
-	if !s.Wallet.ValidateAddress(req.Address) {
-		writeErr(w, r, "invalid_request", "invalid monero address for network", types.ErrPtr("address"))
+	if !wallet.ValidateAddressFormat(req.Address, s.moneroNetwork()) {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid monero address checksum or network prefix", types.ErrPtr("address"))
 		return
 	}
 	if req.StepUpToken == "" {
-		writeErr(w, r, "verification_required", "step_up_token required", types.ErrPtr("step_up_token"))
+		writeErr(w, r, contracts.ErrCodeVerificationRequired, "step_up_token required", types.ErrPtr("step_up_token"))
 		return
 	}
 	now := s.Store.Now()
@@ -186,15 +250,15 @@ func (s *Server) handlePutPayoutSettings(w http.ResponseWriter, r *http.Request)
 		store.EmitEventLocked(tx, ses.AccountID, "billing", ses.AccountID)
 		ps = types.PayoutSettings{
 			Address:         acc.PayoutAddress,
-			Network:         s.Wallet.Network(),
-			MinimumPiconero: s.Wallet.MinimumPayoutPiconero(),
+			Network:         s.moneroNetwork(),
+			MinimumPiconero: types.ContractMoney(s.minimumPayout()),
 			ChangedAt:       types.FormatTSPtr(acc.PayoutChangedAt),
 			EligibleAfter:   types.FormatTSPtr(acc.PayoutEligibleAfter),
 		}
 		return nil
 	})
 	if err != nil {
-		writeErr(w, r, "verification_required", "invalid or expired step_up_token", nil)
+		writeErr(w, r, contracts.ErrCodeVerificationRequired, "invalid or expired step_up_token", nil)
 		return
 	}
 	s.Hub.NotifyAccount(ses.AccountID, "billing", ses.AccountID)
@@ -204,19 +268,23 @@ func (s *Server) handlePutPayoutSettings(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleBillingPayouts(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	var out []types.Payout
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for i := len(tx.Payouts) - 1; i >= 0; i-- {
 			p := tx.Payouts[i]
 			if p.AccountID == ses.AccountID {
+				txids := make([]contracts.Hash, len(p.TxIDs))
+				for idx, h := range p.TxIDs {
+					txids[idx] = contracts.Hash(h)
+				}
 				out = append(out, types.Payout{
 					ID:             p.ID,
-					AmountPiconero: p.AmountPiconero,
+					AmountPiconero: types.ContractMoney(p.AmountPiconero),
 					Status:         p.Status,
-					TxIDs:          p.TxIDs,
+					TxIDs:          txids,
 					CreatedAt:      types.FormatTS(p.CreatedAt),
 					UpdatedAt:      types.FormatTS(p.UpdatedAt),
 					HoldReason:     p.HoldReason,
@@ -224,7 +292,10 @@ func (s *Server) handleBillingPayouts(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if out == nil {
 		out = []types.Payout{}
 	}
@@ -240,7 +311,7 @@ func (s *Server) handleDevDeposit(w http.ResponseWriter, r *http.Request) {
 		AmountPiconero types.Money `json:"amount_piconero"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.AmountPiconero <= 0 {
-		writeErr(w, r, "invalid_request", "positive amount_piconero required", types.ErrPtr("amount_piconero"))
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "positive amount_piconero required", types.ErrPtr("amount_piconero"))
 		return
 	}
 	now := s.Store.Now()
@@ -249,7 +320,7 @@ func (s *Server) handleDevDeposit(w http.ResponseWriter, r *http.Request) {
 	opID := fmt.Sprintf("deposit:%s:1", depID)
 	applied, err := ledger.ExecDeposit(r.Context(), s.Store, opID, ses.AccountID, txid, req.AmountPiconero, now)
 	if err != nil {
-		writeErr(w, r, "server_error", "deposit failed", nil)
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "deposit failed", nil)
 		return
 	}
 	if applied {
@@ -259,7 +330,7 @@ func (s *Server) handleDevDeposit(w http.ResponseWriter, r *http.Request) {
 				AccountID:      ses.AccountID,
 				TxID:           txid,
 				AmountPiconero: req.AmountPiconero,
-				Confirmations:  s.Wallet.ConfirmationsRequired(),
+				Confirmations:  s.confirmationsRequired(),
 				Status:         "credited",
 				ObservedAt:     now,
 				CreditedAt:     &now,
@@ -269,7 +340,7 @@ func (s *Server) handleDevDeposit(w http.ResponseWriter, r *http.Request) {
 	}
 	bal, err := ledger.GetBalance(r.Context(), s.Store, ses.AccountID)
 	if err != nil {
-		writeErr(w, r, "server_error", "deposit succeeded but balance lookup failed", nil)
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "deposit succeeded but balance lookup failed", nil)
 		return
 	}
 	s.Hub.NotifyAccount(ses.AccountID, "billing", ses.AccountID)
@@ -280,31 +351,32 @@ func (s *Server) handleDevDeposit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
-	var accountID, keyIDFilter string
+func (s *Server) resolveUsagePrincipal(w http.ResponseWriter, r *http.Request) (accountID, keyIDFilter string, ok bool) {
 	if ses, err := s.resolveSession(r); err == nil {
-		accountID = ses.AccountID
-	} else if k, err := s.resolveAPIKey(r); err == nil {
-		hasPerm := false
-		for _, p := range k.Permissions {
-			if p == "usage:read" {
-				hasPerm = true
-				break
-			}
+		return ses.AccountID, "", true
+	}
+	k, err := s.resolveAPIKey(r)
+	if err != nil {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
+		return "", "", false
+	}
+	for _, p := range k.Permissions {
+		if p == "usage:read" {
+			return k.AccountID, k.ID, true
 		}
-		if !hasPerm {
-			writeErr(w, r, "forbidden", "missing usage:read permission", nil)
-			return
-		}
-		accountID = k.AccountID
-		keyIDFilter = k.ID
-	} else {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+	}
+	writeErr(w, r, contracts.ErrCodeForbidden, "missing usage:read permission", nil)
+	return "", "", false
+}
+
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	accountID, keyIDFilter, ok := s.resolveUsagePrincipal(w, r)
+	if !ok {
 		return
 	}
 	modelFilter := r.URL.Query().Get("model_id")
 	var out []types.UsageRow
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for i := len(tx.Usage) - 1; i >= 0; i-- {
 			u := tx.Usage[i]
 			if u.AccountID != accountID {
@@ -316,66 +388,119 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 			if modelFilter != "" && u.ModelID != modelFilter {
 				continue
 			}
-			out = append(out, types.UsageRow{
-				RequestID:            u.RequestID,
-				APIKeyID:             u.APIKeyID,
-				ModelID:              u.ModelID,
-				Status:               u.Status,
-				InputTokens:          u.InputTokens,
-				OutputTokens:         u.OutputTokens,
-				ChargedPiconero:      u.ChargedPiconero,
-				Billable:             u.Billable,
-				TokenizationVerified: u.TokenizationVerified,
-				BillingNote:          types.ErrPtr(u.BillingNote),
-				LatencyMS:            u.LatencyMS,
-				CreatedAt:            types.FormatTS(u.CreatedAt),
-				FinishedAt:           types.FormatTSPtr(u.FinishedAt),
-			})
+			out = append(out, toUsageRowDTO(u))
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	if out == nil {
 		out = []types.UsageRow{}
 	}
 	writeJSON(w, http.StatusOK, types.Page[types.UsageRow]{Data: out, NextCursor: nil})
 }
 
+func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request) {
+	accountID, keyIDFilter, ok := s.resolveUsagePrincipal(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if _, err := contracts.ParseID(id); err != nil {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid request id", types.ErrPtr("id"))
+		return
+	}
+	var found *types.UsageRow
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+		for i := len(tx.Usage) - 1; i >= 0; i-- {
+			u := tx.Usage[i]
+			if u.RequestID == id && u.AccountID == accountID {
+				if keyIDFilter != "" && u.APIKeyID != keyIDFilter {
+					return nil
+				}
+				dto := toUsageRowDTO(u)
+				found = &dto
+				return nil
+			}
+		}
+		return nil
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
+	if found == nil {
+		writeErr(w, r, contracts.ErrCodeNotFound, "request not found", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, found)
+}
+
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	ses, err := s.resolveSession(r)
 	if err != nil {
-		writeErr(w, r, "unauthenticated", "authentication required", nil)
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
 	now := s.Store.Now()
 	bucket := r.URL.Query().Get("bucket")
-	if bucket != "hour" {
+	if bucket == "" {
 		bucket = "day"
+	} else if bucket != "hour" && bucket != "day" {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "bucket must be hour or day", types.ErrPtr("bucket"))
+		return
 	}
 	to := now
 	from := now.Add(-7 * 24 * time.Hour)
 	if f := r.URL.Query().Get("from"); f != "" {
-		if t, err := time.Parse(time.RFC3339, f); err == nil {
-			from = t.UTC()
+		t, err := time.Parse(time.RFC3339, f)
+		if err != nil {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "from must be RFC3339 timestamp", types.ErrPtr("from"))
+			return
 		}
+		from = t.UTC()
 	}
 	if tstr := r.URL.Query().Get("to"); tstr != "" {
-		if t, err := time.Parse(time.RFC3339, tstr); err == nil {
-			to = t.UTC()
+		t, err := time.Parse(time.RFC3339, tstr)
+		if err != nil {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "to must be RFC3339 timestamp", types.ErrPtr("to"))
+			return
 		}
+		to = t.UTC()
 	}
-	if to.Sub(from) > 30*24*time.Hour {
-		writeErr(w, r, "invalid_request", "analytics span cannot exceed 30 days", nil)
+	if !from.Before(to) {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "from must be before to", types.ErrPtr("from"))
+		return
+	}
+	if to.Sub(from) > 90*24*time.Hour {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "analytics span cannot exceed 90 days", nil)
+		return
+	}
+	modelFilter := r.URL.Query().Get("model_id")
+	if modelFilter != "" && !contracts.IsValidModelSlug(modelFilter) {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid model_id", types.ErrPtr("model_id"))
 		return
 	}
 
 	type accBucket struct {
-		types.AnalyticsBucket
-		latencies []int64
+		Start        string
+		Requests     int
+		InputTokens  int64
+		OutputTokens int64
+		Spend        types.Money
+		P50LatencyMS *int64
+		P95LatencyMS *int64
+		Successes    int
+		Failures     int
+		latencies    []int64
 	}
 	m := make(map[string]*accBucket)
-	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for _, u := range tx.Usage {
 			if u.AccountID != ses.AccountID || u.CreatedAt.Before(from) || u.CreatedAt.After(to) {
+				continue
+			}
+			if modelFilter != "" && u.ModelID != modelFilter {
 				continue
 			}
 			var key string
@@ -386,14 +511,14 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			}
 			b, ok := m[key]
 			if !ok {
-				b = &accBucket{AnalyticsBucket: types.AnalyticsBucket{Start: key}}
+				b = &accBucket{Start: key}
 				m[key] = b
 			}
 			b.Requests++
 			b.InputTokens += int64(u.InputTokens)
 			b.OutputTokens += int64(u.OutputTokens)
 			if u.ChargedPiconero != nil {
-				b.SpendPiconero += *u.ChargedPiconero
+				b.Spend += *u.ChargedPiconero
 			}
 			if u.Status == "settled" {
 				b.Successes++
@@ -405,7 +530,10 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
+	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -425,7 +553,17 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			b.P50LatencyMS = &p50
 			b.P95LatencyMS = &p95
 		}
-		buckets = append(buckets, b.AnalyticsBucket)
+		buckets = append(buckets, types.AnalyticsBucket{
+			Start:         b.Start,
+			Requests:      b.Requests,
+			InputTokens:   b.InputTokens,
+			OutputTokens:  b.OutputTokens,
+			SpendPiconero: types.ContractMoney(b.Spend),
+			P50LatencyMS:  b.P50LatencyMS,
+			P95LatencyMS:  b.P95LatencyMS,
+			Successes:     b.Successes,
+			Failures:      b.Failures,
+		})
 	}
 	writeJSON(w, http.StatusOK, types.Analytics{
 		From:    types.FormatTS(from),

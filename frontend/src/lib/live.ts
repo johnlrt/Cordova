@@ -1,69 +1,93 @@
-import { browser } from '$app/environment';
+import { api } from './api';
+import { LiveConnection } from './live/connection';
+import type { LiveConnectionState, LiveTopic } from './types';
 
-export type LiveTopic = 'nodes' | 'usage' | 'billing';
+export type LiveHandler = (topic: LiveTopic) => void;
 
-export function connectLive(onInvalidate: (topic: LiveTopic, resourceId: string) => void): () => void {
-	if (!browser || import.meta.env.VITE_MOCK === '1') {
-		return () => {};
+const listeners = new Set<LiveHandler>();
+const stateListeners = new Set<(state: LiveConnectionState) => void>();
+let sharedConn: LiveConnection | null = null;
+let currentState: LiveConnectionState = 'offline';
+let visHooked = false;
+
+function notifyState(next: LiveConnectionState): void {
+	currentState = next;
+	for (const fn of stateListeners) fn(next);
+}
+
+function onVisibilityChange(): void {
+	if (typeof document === 'undefined' || !sharedConn) return;
+	sharedConn.setVisibility(document.hidden);
+}
+
+function ensureSharedConnection(): void {
+	if (typeof window === 'undefined' || import.meta.env.VITE_MOCK === '1') {
+		return;
 	}
-	let ws: WebSocket | null = null;
-	let closed = false;
-	let timer: ReturnType<typeof setTimeout> | null = null;
-	const pending = new Map<LiveTopic, ReturnType<typeof setTimeout>>();
-
-	const schedule = (topic: LiveTopic, resourceId: string) => {
-		const prev = pending.get(topic);
-		if (prev) clearTimeout(prev);
-		pending.set(
-			topic,
-			setTimeout(() => {
-				pending.delete(topic);
-				onInvalidate(topic, resourceId);
-			}, 250)
-		);
-	};
-
-	const connect = () => {
-		if (closed) return;
-		const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-		ws = new WebSocket(`${proto}//${location.host}/api/live`);
-		ws.onopen = () => {
-			ws?.send(
-				JSON.stringify({
-					v: 1,
-					type: 'live.subscribe',
-					message_id: crypto.randomUUID(),
-					request_id: null,
-					session_id: null,
-					seq: 1,
-					sent_at: new Date().toISOString(),
-					payload: { topics: ['nodes', 'usage', 'billing'], last_event_id: null },
-					error: null
-				})
-			);
-		};
-		ws.onmessage = (ev) => {
-			try {
-				const msg = JSON.parse(ev.data);
-				if (msg.type === 'live.event' && msg.payload?.topic) {
-					schedule(msg.payload.topic as LiveTopic, msg.payload.resource_id || '');
+	if (!sharedConn) {
+		sharedConn = new LiveConnection({
+			getTicket: () => api.getLiveTicket(),
+			createSocket: (url) => new WebSocket(url),
+			wsUrl: () => `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/live`,
+			onInvalidate: (topic) => {
+				for (const fn of listeners) fn(topic);
+			},
+			onResync: () => {
+				for (const fn of listeners) {
+					fn('nodes');
+					fn('usage');
+					fn('billing');
 				}
-			} catch {
-				// ignore malformed frame
-			}
-		};
-		ws.onclose = () => {
-			if (!closed) {
-				timer = setTimeout(connect, 3000);
-			}
-		};
-	};
+			},
+			onPollFallback: () => {
+				for (const fn of listeners) {
+					fn('nodes');
+					fn('usage');
+					fn('billing');
+				}
+			},
+			onStateChange: notifyState
+		});
+	}
+	if (!visHooked && typeof document !== 'undefined') {
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		visHooked = true;
+	}
+	if (sharedConn.getState() === 'offline') {
+		sharedConn.start();
+	}
+}
 
-	connect();
+export function stopLiveConnection(): void {
+	if (sharedConn) {
+		sharedConn.stop();
+	}
+	notifyState('offline');
+}
+
+export function getLiveState(): LiveConnectionState {
+	return currentState;
+}
+
+export function subscribeLiveState(fn: (state: LiveConnectionState) => void): () => void {
+	stateListeners.add(fn);
+	fn(currentState);
 	return () => {
-		closed = true;
-		if (timer) clearTimeout(timer);
-		for (const t of pending.values()) clearTimeout(t);
-		ws?.close();
+		stateListeners.delete(fn);
+	};
+}
+
+export function connectLive(onTopic: LiveHandler): () => void {
+	listeners.add(onTopic);
+	ensureSharedConnection();
+	return () => {
+		listeners.delete(onTopic);
+		if (listeners.size === 0 && sharedConn) {
+			sharedConn.stop();
+			if (visHooked && typeof document !== 'undefined') {
+				document.removeEventListener('visibilitychange', onVisibilityChange);
+				visHooked = false;
+			}
+		}
 	};
 }

@@ -1,0 +1,11 @@
+{
+  "id": "706134d8-0590-437c-ab24-bb9c396c815b",
+  "amount_piconero": "50000000000",
+  "status": "unknown",
+  "txids": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ],
+  "created_at": "2026-10-09T10:00:00Z",
+  "updated_at": "2026-10-09T10:05:00Z",
+  "hold_reason": "reconciliation_paused"
+}

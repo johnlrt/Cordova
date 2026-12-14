@@ -125,8 +125,8 @@ provision_demo_and_mock_node() {
   csrf="$(printf '%s' "$auth_json" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')"
   if [ -z "$csrf" ]; then
     auth_json="$($curl_bin -skf -c "$cookie" -X POST "$base_url/api/auth/register" \
-      -H "Content-Type: application/json" \
-      -d "{\"username\":\"$demo_user\",\"password\":\"$demo_pass\",\"privacy_notice_version\":\"v1\"}")"
+      -H "Content-Type: application/json" -H "Origin: https://localhost:8443" \
+      -d "{\"username\":\"$demo_user\",\"password\":\"$demo_pass\",\"privacy_notice_version\":\"privacy-v1\"}")"
     csrf="$(printf '%s' "$auth_json" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')"
   fi
   if [ -z "$csrf" ]; then
@@ -135,14 +135,14 @@ provision_demo_and_mock_node() {
     return 1
   fi
 
-  $curl_bin -skf -b "$cookie" -H "X-CSRF-Token: $csrf" -X POST "$base_url/api/dev/deposit" \
+  $curl_bin -skf -b "$cookie" -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$base_url/api/dev/deposit" \
     -H "Content-Type: application/json" \
     -d '{"amount_piconero":"10000000000"}' >/dev/null
 
   local key_json
-  key_json="$($curl_bin -skf -b "$cookie" -H "X-CSRF-Token: $csrf" -X POST "$base_url/api/keys" \
+  key_json="$($curl_bin -skf -b "$cookie" -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$base_url/api/keys" \
     -H "Content-Type: application/json" \
-    -d '{"name":"dev-up-key"}')"
+    -d '{"name":"dev-up-key","permissions":["chat:write","models:read","usage:read"],"model_ids":["cordova-chat-small-v1"],"daily_spend_cap_piconero":"10000000000"}')"
   local api_key
   api_key="$(printf '%s' "$key_json" | sed -n 's/.*"secret":"\([^"]*\)".*/\1/p')"
   if [ -z "$api_key" ]; then
@@ -180,7 +180,7 @@ EOF
     return 1
   fi
 
-  $curl_bin -skf -b "$cookie" -H "X-CSRF-Token: $csrf" -X POST "$base_url/api/nodes/link" \
+  $curl_bin -skf -b "$cookie" -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$base_url/api/nodes/link" \
     -H "Content-Type: application/json" \
     -d "{\"user_code\":\"$user_code\",\"name\":\"dev-mock-node\"}" >/dev/null
 
@@ -191,29 +191,29 @@ EOF
 
   local ready=0
   for _ in $(seq 1 40); do
-    if $curl_bin -skf "$base_url/v1/models" | grep -q '"availability":"available"'; then
+    if $curl_bin -skf -H "Authorization: Bearer $api_key" "$base_url/v1/models" | grep -q '"availability":"ready"'; then
       ready=1
       break
     fi
     sleep 0.5
   done
   if [ "$ready" -ne 1 ]; then
-    echo "ERROR: model cordova-tiny-chat did not become available after mock-node started" >&2
+    echo "ERROR: model cordova-chat-small-v1 did not become ready after mock-node started" >&2
     return 1
   fi
 
   echo ""
   echo "Cordova dev environment is ready (with connected mock-node):"
-  echo "  Web UI:        https://localhost:8443  (self-signed dev TLS cert)"
+  echo "  Web UI:        https://localhost:8443  (local dev CA TLS cert)"
   echo "  Demo login:    $demo_user / $demo_pass  (saved in .local/demo.env)"
   echo "  Demo API key:  $api_key"
-  echo "  Model ready:   cordova-tiny-chat (availability: available)"
+  echo "  Model ready:   cordova-chat-small-v1 (availability: ready)"
   echo ""
   echo "Test SSE completion right now:"
   echo "  curl -skN https://localhost:8443/v1/chat/completions \\"
   echo "    -H \"Authorization: Bearer $api_key\" \\"
   echo "    -H \"Content-Type: application/json\" \\"
-  echo "    -d '{\"model\":\"cordova-tiny-chat\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}'"
+  echo "    -d '{\"model\":\"cordova-chat-small-v1\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}'"
   echo ""
   echo "Manage stack:"
   echo "  Status:   ./scripts/cordova-dev.sh status"

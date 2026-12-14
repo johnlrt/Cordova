@@ -1,6 +1,10 @@
 package auth_test
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
@@ -8,15 +12,21 @@ import (
 )
 
 func TestPasswordAndRecoveryAndTOTPAndJWT(t *testing.T) {
-	cfg, err := auth.NewConfig("pepper-secret", true)
+	cfg, err := auth.NewConfig("pepper-secret-0123456789abcdef0123456789", true)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Password hashing
+	// Argon2id Password hashing
 	h, err := auth.HashPassword("correcthorsebatterystaple")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.HasPrefix(h, "$argon2id$") {
+		t.Fatalf("expected argon2id hash prefix, got %q", h)
+	}
+	if auth.NeedsRehash(h) {
+		t.Fatal("fresh argon2id hash should not need rehash")
 	}
 	if !auth.VerifyPassword("correcthorsebatterystaple", h) {
 		t.Fatal("password verify failed")
@@ -24,18 +34,34 @@ func TestPasswordAndRecoveryAndTOTPAndJWT(t *testing.T) {
 	if auth.VerifyPassword("wrong", h) {
 		t.Fatal("wrong password should fail")
 	}
+	auth.DummyVerifyPassword("wrong")
 
-	// TOTP
+	// Peppered recovery codes (crv_<32hex>)
+	plain, hashes, err := cfg.GenerateRecoveryCodes(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range plain {
+		if !strings.HasPrefix(c, "crv_") || len(c) != 36 {
+			t.Fatalf("unexpected recovery code format: %q", c)
+		}
+		if cfg.HashRecoveryCode(strings.ToUpper(c)) != hashes[i] {
+			t.Fatalf("recovery code hash mismatch at %d", i)
+		}
+	}
+
+	// TOTP with step return
 	sec, _ := auth.RandomBase32(20)
 	now := time.Unix(1700000000, 0).UTC()
 	code, err := auth.TOTPCode(sec, now)
 	if err != nil || len(code) != 6 {
 		t.Fatalf("totp code failed: %q err=%v", code, err)
 	}
-	if !auth.VerifyTOTP(sec, code, now) {
-		t.Fatal("totp verify failed")
+	ok, step := auth.VerifyTOTP(sec, code, now)
+	if !ok || step != now.Unix()/30 {
+		t.Fatalf("totp verify failed: ok=%v step=%d", ok, step)
 	}
-	if auth.VerifyTOTP(sec, "000000", now) && code != "000000" {
+	if badOK, _ := auth.VerifyTOTP(sec, "000000", now); badOK && code != "000000" {
 		t.Fatal("wrong totp should fail")
 	}
 
@@ -56,6 +82,34 @@ func TestPasswordAndRecoveryAndTOTPAndJWT(t *testing.T) {
 	proof := auth.ComputeNodeProof("node-sec", "node-1", "nonce-1")
 	if !auth.VerifyNodeProof("node-sec", "node-1", "nonce-1", proof) {
 		t.Fatal("node proof failed")
+	}
+}
+
+func TestStrictProdSecretsAndPersistentEd25519Key(t *testing.T) {
+	if _, err := auth.NewConfigStrict("", "", "", false, false); err == nil {
+		t.Fatal("expected strict prod config with missing secrets to fail closed")
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	pepper := strings.Repeat("a", 32)
+	master := strings.Repeat("b", 64)
+	cfg1, err := auth.NewConfigStrict(pepper, master, hex.EncodeToString(seed), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := auth.NewConfigStrict(pepper, master, hex.EncodeToString(seed), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	tok, _, err := cfg1.MintNodeJWT("node-x", 1, "jti-x", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg2.VerifyNodeJWT(tok, now); err != nil {
+		t.Fatalf("expected persistent ed25519 key verification across instances: %v", err)
 	}
 }
 

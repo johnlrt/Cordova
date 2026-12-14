@@ -1,0 +1,19 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: cordova-ops-webhook
+  group_by: ["alertname", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - match:
+        severity: critical
+      repeat_interval: 15m
+
+receivers:
+  - name: cordova-ops-webhook
+    webhook_configs:
+      - url: "${ALERTMANAGER_WEBHOOK_URL:-http://127.0.0.1:19999/alerts}"
+        send_resolved: true

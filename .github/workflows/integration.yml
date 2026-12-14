@@ -1,0 +1,38 @@
+name: Integration & Qualification
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-redis-kafka:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.3'
+      - run: make test-node-routing
+      - run: make test-ledger-recovery
+      - run: make test-rank-fraud
+      - run: make test-payment-faults
+      - run: make test-payments-stagenet
+      - run: make restore-drill
+      - run: make test-privacy
+      - run: make test-adversarial
+
+  browser-wcag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.3'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.12.0'
+      - run: cd frontend && npm ci && npx playwright install chromium firefox webkit
+      - run: make test-product

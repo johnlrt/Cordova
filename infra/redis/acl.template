@@ -1,0 +1,16 @@
+# Redis 7.4+ ACL template for Cordova (substitute secrets via envsubst / deploy script)
+# Disable unauthenticated default user in production
+user default off
+
+# Control plane + router + limits + SSE/WS hub
+user cordova-server on >${REDIS_PASSWORD_SERVER} ~cv:v1:* ~* -@dangerous +@read +@write +@scripting +@stream +@hash +@set +@sortedset +@list +@transaction +ping +info +wait +waitaof +evalsha +eval +script
+
+# Isolated single-writer Monero payment & reconciliation daemon
+user cordova-payments on >${REDIS_PASSWORD_PAYMENTS} ~cv:v1:* ~* -@dangerous +@read +@write +@scripting +@stream +@hash +@set +@list +ping +info +wait +waitaof +evalsha +eval +script
+
+# Kafka outbox publisher, ranker, and usage/live projections
+user cordova-workers on >${REDIS_PASSWORD_WORKERS} ~cv:v1:* ~* -@dangerous +@read +@write +@scripting +@stream +@hash +@list +ping +info +evalsha +eval +script
+
+# Off-host backup & replica synchronization
+user cordova-replica on >${REDIS_PASSWORD_REPLICA} +psync +replconf +ping
+user cordova-backup on >${REDIS_PASSWORD_BACKUP} ~cv:v1:* +rdb +bgsave +lastsave +info +ping +readonly

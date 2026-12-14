@@ -1,0 +1,43 @@
+services:
+  redis-replica:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024M
+    command:
+      - "redis-server"
+      - "/etc/redis/replica.conf"
+      - "--replicaof"
+      - "${REDIS_PRIMARY_HOST:-redis}"
+      - "${REDIS_PRIMARY_PORT:-6379}"
+      - "--masteruser"
+      - "cordova-replica"
+      - "--masterauth"
+      - "${REDIS_PASSWORD_REPLICA:-replace-replica-secret}"
+    volumes:
+      - ./redis/replica.conf:/etc/redis/replica.conf:ro
+      - ./redis/acl.template:/etc/redis/acl.template:ro
+      - redis_replica_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - replica-net
+
+networks:
+  replica-net:
+    internal: true
+
+volumes:
+  redis_replica_data:

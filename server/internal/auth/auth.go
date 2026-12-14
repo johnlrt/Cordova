@@ -9,21 +9,34 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/scrypt"
 )
+
+const (
+	argonMemoryKiB uint32 = 64 * 1024
+	argonTime      uint32 = 3
+	argonThreads   uint8  = 2
+	argonKeyLen    uint32 = 32
+)
+
+var dummyArgonSalt = []byte("cordova-dummy-salt-01")
 
 type Config struct {
 	Pepper          []byte
@@ -33,7 +46,101 @@ type Config struct {
 	InsecureCookies bool
 }
 
+// ReadSecretEnv reads an environment secret from ENV_NAME or ENV_NAME_FILE.
+func ReadSecretEnv(key string) (string, error) {
+	if p := strings.TrimSpace(os.Getenv(key + "_FILE")); p != "" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read %s_FILE (%s): %w", key, p, err)
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	return strings.TrimSpace(os.Getenv(key)), nil
+}
+
+func parseEd25519PrivateKey(raw string) (ed25519.PrivateKey, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("empty ed25519 key")
+	}
+	if strings.Contains(s, "BEGIN") {
+		block, _ := pem.Decode([]byte(s))
+		if block == nil {
+			return nil, errors.New("invalid PEM block for ed25519 private key")
+		}
+		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		priv, ok := k.(ed25519.PrivateKey)
+		if !ok {
+			return nil, errors.New("PEM key is not ed25519")
+		}
+		return priv, nil
+	}
+	if b, err := hex.DecodeString(s); err == nil {
+		if len(b) == ed25519.SeedSize {
+			return ed25519.NewKeyFromSeed(b), nil
+		}
+		if len(b) == ed25519.PrivateKeySize {
+			return ed25519.PrivateKey(b), nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(s); err == nil {
+			if len(b) == ed25519.SeedSize {
+				return ed25519.NewKeyFromSeed(b), nil
+			}
+			if len(b) == ed25519.PrivateKeySize {
+				return ed25519.PrivateKey(b), nil
+			}
+		}
+	}
+	return nil, errors.New("unrecognized ed25519 private key encoding (expected PEM PKCS8, hex, or base64 seed/key)")
+}
+
+func decodeMasterKey(envKey string, pepper []byte, strict bool) ([]byte, error) {
+	masterKey := make([]byte, 32)
+	if envKey != "" {
+		if strict && len(envKey) < 32 {
+			return nil, errors.New("NODE_SECRET_MASTER_KEY must be at least 32 characters/hex bytes in production")
+		}
+		if decoded, err := hex.DecodeString(envKey); err == nil && len(decoded) == 32 {
+			copy(masterKey, decoded)
+			return masterKey, nil
+		}
+		sum := sha256.Sum256([]byte(envKey))
+		copy(masterKey, sum[:])
+		return masterKey, nil
+	}
+	if strict {
+		return nil, errors.New("NODE_SECRET_MASTER_KEY is required when DEV_MODE=0")
+	}
+	mac := hmac.New(sha256.New, pepper)
+	mac.Write([]byte("cordova-node-master-key-v1"))
+	copy(masterKey, mac.Sum(nil))
+	return masterKey, nil
+}
+
+// NewConfig initializes auth config allowing ephemeral dev fallbacks (used by unit tests and DEV_MODE=1).
 func NewConfig(pepperHex string, insecureCookies bool) (*Config, error) {
+	masterKeyEnv, err := ReadSecretEnv("NODE_SECRET_MASTER_KEY")
+	if err != nil {
+		return nil, err
+	}
+	jwtKeyEnv, err := ReadSecretEnv("NODE_JWT_PRIVATE_KEY")
+	if err != nil {
+		return nil, err
+	}
+	return NewConfigStrict(pepperHex, masterKeyEnv, jwtKeyEnv, insecureCookies, true)
+}
+
+// NewConfigStrict initializes auth config, failing closed when devMode is false and any required secret is missing.
+func NewConfigStrict(pepperHex, masterKeyEnv, jwtPrivKeyEnv string, insecureCookies, devMode bool) (*Config, error) {
+	pepperHex = strings.TrimSpace(pepperHex)
+	if !devMode && len(pepperHex) < 32 {
+		return nil, errors.New("API_KEY_PEPPER / SESSION_PEPPER must be at least 32 characters when DEV_MODE=0")
+	}
 	pepper := []byte(pepperHex)
 	if len(pepper) == 0 {
 		pepper = make([]byte, 32)
@@ -41,22 +148,27 @@ func NewConfig(pepperHex string, insecureCookies bool) (*Config, error) {
 			return nil, err
 		}
 	}
-	masterKey := make([]byte, 32)
-	if envKey := strings.TrimSpace(os.Getenv("NODE_SECRET_MASTER_KEY")); envKey != "" {
-		if decoded, err := hex.DecodeString(envKey); err == nil && len(decoded) == 32 {
-			copy(masterKey, decoded)
-		} else {
-			sum := sha256.Sum256([]byte(envKey))
-			copy(masterKey, sum[:])
-		}
-	} else {
-		mac := hmac.New(sha256.New, pepper)
-		mac.Write([]byte("cordova-node-master-key-v1"))
-		copy(masterKey, mac.Sum(nil))
-	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	masterKey, err := decodeMasterKey(strings.TrimSpace(masterKeyEnv), pepper, !devMode)
 	if err != nil {
 		return nil, err
+	}
+
+	var priv ed25519.PrivateKey
+	var pub ed25519.PublicKey
+	if strings.TrimSpace(jwtPrivKeyEnv) != "" {
+		priv, err = parseEd25519PrivateKey(jwtPrivKeyEnv)
+		if err != nil {
+			return nil, err
+		}
+		pub = priv.Public().(ed25519.PublicKey)
+	} else {
+		if !devMode {
+			return nil, errors.New("NODE_JWT_PRIVATE_KEY is required when DEV_MODE=0")
+		}
+		pub, priv, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &Config{
 		Pepper:          pepper,
@@ -83,19 +195,81 @@ func RandomBase32(nBytes int) (string, error) {
 	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b), nil
 }
 
+// HashPassword hashes a password using Argon2id (C5/Security).
 func HashPassword(pw string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	dk, err := scrypt.Key([]byte(pw), salt, 32768, 8, 1, 32)
-	if err != nil {
-		return "", err
+	dk := argon2.IDKey([]byte(pw), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+	return fmt.Sprintf(
+		"$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version,
+		argonMemoryKiB,
+		argonTime,
+		argonThreads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(dk),
+	), nil
+}
+
+// NeedsRehash reports whether a stored hash uses legacy scrypt or outdated Argon2id parameters.
+func NeedsRehash(stored string) bool {
+	if !strings.HasPrefix(stored, "$argon2id$") {
+		return true
 	}
-	return hex.EncodeToString(salt) + ":" + hex.EncodeToString(dk), nil
+	parts := strings.Split(stored, "$")
+	if len(parts) != 6 {
+		return true
+	}
+	wantParams := fmt.Sprintf("m=%d,t=%d,p=%d", argonMemoryKiB, argonTime, argonThreads)
+	return parts[2] != fmt.Sprintf("v=%d", argon2.Version) || parts[3] != wantParams
+}
+
+// DummyVerifyPassword performs constant-effort Argon2id work to prevent username-enumeration timing leaks.
+func DummyVerifyPassword(pw string) {
+	_ = argon2.IDKey([]byte(pw), dummyArgonSalt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
 }
 
 func VerifyPassword(pw, stored string) bool {
+	if strings.HasPrefix(stored, "$argon2id$") {
+		parts := strings.Split(stored, "$")
+		if len(parts) != 6 || parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
+			return false
+		}
+		var mem, tm uint32
+		var thr uint64
+		for _, kv := range strings.Split(parts[3], ",") {
+			p := strings.SplitN(kv, "=", 2)
+			if len(p) != 2 {
+				return false
+			}
+			v, err := strconv.ParseUint(p[1], 10, 32)
+			if err != nil {
+				return false
+			}
+			switch p[0] {
+			case "m":
+				mem = uint32(v)
+			case "t":
+				tm = uint32(v)
+			case "p":
+				thr = v
+			}
+		}
+		if mem == 0 || tm == 0 || thr == 0 || thr > 255 {
+			return false
+		}
+		salt, err1 := base64.RawStdEncoding.DecodeString(parts[4])
+		want, err2 := base64.RawStdEncoding.DecodeString(parts[5])
+		if err1 != nil || err2 != nil || len(salt) == 0 || len(want) == 0 {
+			return false
+		}
+		dk := argon2.IDKey([]byte(pw), salt, tm, mem, uint8(thr), uint32(len(want)))
+		return subtle.ConstantTimeCompare(dk, want) == 1
+	}
+
+	// Legacy scrypt format (<salt_hex>:<hash_hex>) for smooth migration.
 	parts := strings.SplitN(stored, ":", 2)
 	if len(parts) != 2 {
 		return false
@@ -123,17 +297,22 @@ func SHA256Hex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func GenerateRecoveryCodes(n int) (plain []string, hashes []string, err error) {
+func (c *Config) HashRecoveryCode(code string) string {
+	normalized := strings.ToLower(strings.TrimSpace(code))
+	return c.HashWithPepper("recovery:" + normalized)
+}
+
+func (c *Config) GenerateRecoveryCodes(n int) (plain []string, hashes []string, err error) {
 	plain = make([]string, n)
 	hashes = make([]string, n)
 	for i := 0; i < n; i++ {
-		raw, err := RandomHex(8)
+		raw, err := RandomHex(16)
 		if err != nil {
 			return nil, nil, err
 		}
-		code := raw[:4] + "-" + raw[4:8] + "-" + raw[8:12] + "-" + raw[12:16]
+		code := "crv_" + raw
 		plain[i] = code
-		hashes[i] = SHA256Hex(code)
+		hashes[i] = c.HashRecoveryCode(code)
 	}
 	return plain, hashes, nil
 }
@@ -245,18 +424,23 @@ func TOTPCode(secretBase32 string, at time.Time) (string, error) {
 	return fmt.Sprintf("%06d", code%1000000), nil
 }
 
-func VerifyTOTP(secretBase32, code string, now time.Time) bool {
+// VerifyTOTP validates a 6-digit TOTP code across [-1, 0, +1] 30-second steps and returns the matched step counter for replay tracking.
+func VerifyTOTP(secretBase32, code string, now time.Time) (bool, int64) {
 	code = strings.TrimSpace(code)
 	if len(code) != 6 {
-		return false
+		return false, 0
 	}
-	for _, delta := range []time.Duration{-30 * time.Second, 0, 30 * time.Second} {
-		want, err := TOTPCode(secretBase32, now.Add(delta))
+	for _, delta := range []int64{-1, 0, 1} {
+		step := now.Unix()/30 + delta
+		if step < 0 {
+			continue
+		}
+		want, err := TOTPCode(secretBase32, time.Unix(step*30, 0).UTC())
 		if err == nil && subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
-			return true
+			return true, step
 		}
 	}
-	return false
+	return false, 0
 }
 
 func BuildOTPAuthURI(username, secret string) string {

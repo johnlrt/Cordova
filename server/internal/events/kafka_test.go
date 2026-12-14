@@ -2,50 +2,195 @@ package events_test
 
 import (
 	"context"
-	"encoding/binary"
-	"io"
-	"net"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
+	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
-func TestKafkaBusProduceWire(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func TestEventEnvelopePrivacyValidation(t *testing.T) {
+	bus := events.NewMemoryBus()
+	defer bus.Close()
+
+	nodeID := "node-1"
+	valid := events.EventEnvelope{
+		V:          1,
+		EventID:    uuid.NewString(),
+		EventType:  "node.join",
+		OccurredAt: time.Now().UTC().Format(time.RFC3339),
+		ObservedAt: time.Now().UTC().Format(time.RFC3339),
+		NodeID:     &nodeID,
+		Sequence:   1,
+		Payload:    map[string]any{"session_id": "sess-1"},
 	}
-	defer ln.Close()
+	if err := bus.Publish(context.Background(), events.TopicNodeEvents, nodeID, valid); err != nil {
+		t.Fatalf("expected valid C7 envelope to publish, got %v", err)
+	}
 
-	done := make(chan []byte, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
+	for _, badKey := range []string{"prompt", "messages", "content", "output", "token_ids", "delta", "secret"} {
+		bad := valid
+		bad.EventID = uuid.NewString()
+		bad.Payload = map[string]any{
+			"nested": map[string]any{badKey: "sensitive"},
 		}
-		defer conn.Close()
-		var lenBuf [4]byte
-		_, _ = io.ReadFull(conn, lenBuf[:])
-		n := binary.BigEndian.Uint32(lenBuf[:])
-		req := make([]byte, n)
-		_, _ = io.ReadFull(conn, req)
-		done <- req
-		// Send minimal 8-byte response (length=4, corrID=1)
-		_, _ = conn.Write([]byte{0, 0, 0, 4, 0, 0, 0, 1})
-	}()
+		if err := bus.Publish(context.Background(), events.TopicNodeEvents, nodeID, bad); !errors.Is(err, events.ErrPrivacyViolation) {
+			t.Fatalf("expected ErrPrivacyViolation for forbidden key %q, got %v", badKey, err)
+		}
+	}
 
-	bus, err := events.NewKafkaBus([]string{ln.Addr().String()})
+	if got := len(bus.Snapshot()); got != 1 {
+		t.Fatalf("expected only 1 valid event stored, got %d", got)
+	}
+}
+
+type failingBus struct{}
+
+func (failingBus) Publish(_ context.Context, _, _ string, _ any) error {
+	return errors.New("broker down")
+}
+func (failingBus) Close() {}
+
+func TestRedisOutboxPublisherAckAndDLQ(t *testing.T) {
+	addr := os.Getenv("REDIS_ADDR")
+	if addr == "" {
+		t.Skip("REDIS_ADDR not set")
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("REDIS_PASSWORD")})
+	prefix := "test:outbox:" + uuid.NewString() + ":"
+	rs := store.NewRedisStoreFromClient(rdb, prefix, false, nil)
+	ctx := context.Background()
+	t.Cleanup(func() {
+		cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		keys, _ := rdb.Keys(cCtx, prefix+"*").Result()
+		if len(keys) > 0 {
+			_ = rdb.Del(cCtx, keys...).Err()
+		}
+		_ = rdb.Close()
+	})
+
+	nodeID := "n1"
+	err := events.AppendOutbox(ctx, rs, nil, events.StreamOutboxNode, events.TopicNodeEvents, nodeID, events.EventEnvelope{
+		EventType: "node.join",
+		NodeID:    &nodeID,
+		Payload:   map[string]any{"session_id": "s1"},
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("AppendOutbox failed: %v", err)
+	}
+
+	// Poison message injected directly into Redis Stream with forbidden content field & bad JSON
+	_ = rdb.XAdd(ctx, &redis.XAddArgs{
+		Stream: prefix + events.StreamOutboxNode,
+		Values: map[string]any{
+			"topic":    events.TopicNodeEvents,
+			"key":      nodeID,
+			"event_id": "poison-1",
+			"payload":  `{"v":1,"event_id":"poison-1","event_type":"bad","occurred_at":"2026-12-14T00:00:00Z","observed_at":"2026-12-14T00:00:00Z","sequence":1,"payload":{"prompt":"secret-sentinel"}}`,
+		},
+	}).Err()
+
+	// 1. Failing broker MUST NOT XACK messages
+	failPub := events.NewOutboxPublisher(rs, failingBus{}, "pub-grp", "pub-1")
+	if _, _, err := failPub.RunOnce(ctx); err == nil {
+		t.Fatal("expected error when broker fails")
+	}
+	pend, err := rdb.XPending(ctx, prefix+events.StreamOutboxNode, "pub-grp").Result()
+	if err != nil || pend.Count == 0 {
+		t.Fatalf("expected pending messages preserved on broker failure, got %+v err=%v", pend, err)
+	}
+
+	// 2. Healthy MemoryBus recovers pending messages, publishes valid, routes poison metadata to DLQ without raw prompt, and XACKs
+	memBus := events.NewMemoryBus()
+	okPub := events.NewOutboxPublisher(rs, memBus, "pub-grp", "pub-1")
+	pubCount, dlqCount, err := okPub.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if pubCount != 1 || dlqCount != 1 {
+		t.Fatalf("expected published=1 dlq=1, got published=%d dlq=%d", pubCount, dlqCount)
+	}
+	pend2, err := rdb.XPending(ctx, prefix+events.StreamOutboxNode, "pub-grp").Result()
+	if err != nil || pend2.Count != 0 {
+		t.Fatalf("expected 0 pending after broker ack, got %+v err=%v", pend2, err)
+	}
+	snap := memBus.Snapshot()
+	if len(snap) != 2 || snap[1].Topic != events.TopicEventsDLQ {
+		t.Fatalf("expected 2 events with 2nd on DLQ, got %+v", snap)
+	}
+	if strings.Contains(string(snap[1].Value), "secret-sentinel") {
+		t.Fatalf("DLQ event leaked raw prompt payload: %s", string(snap[1].Value))
+	}
+}
+
+func TestFranzGoLiveKafkaRoundTrip(t *testing.T) {
+	brokersEnv := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
+	if brokersEnv == "" {
+		t.Skip("KAFKA_BROKERS not set; skipping live Kafka 4.0.0 produce/consume test")
+	}
+	brokers := strings.Split(brokersEnv, ",")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := events.EnsureTopics(ctx, brokers, 1, 1); err != nil {
+		t.Fatalf("EnsureTopics failed: %v", err)
+	}
+
+	bus, err := events.NewKafkaBus(brokers)
+	if err != nil {
+		t.Fatalf("NewKafkaBus failed: %v", err)
 	}
 	defer bus.Close()
 
-	if err := bus.Publish(context.Background(), events.TopicNodeEvents, "node-1", map[string]string{"type": "node.join"}); err != nil {
-		t.Fatal(err)
+	nodeID := "kafka-node-" + uuid.NewString()[:8]
+	env := events.EventEnvelope{
+		V:          1,
+		EventID:    uuid.NewString(),
+		EventType:  "node.join",
+		OccurredAt: time.Now().UTC().Format(time.RFC3339),
+		ObservedAt: time.Now().UTC().Format(time.RFC3339),
+		NodeID:     &nodeID,
+		Sequence:   1,
+		Payload:    map[string]any{"session_id": "sess-live"},
 	}
-	req := <-done
-	// apiKey=0, apiVersion=2
-	if binary.BigEndian.Uint16(req[0:2]) != 0 || binary.BigEndian.Uint16(req[2:4]) != 2 {
-		t.Fatalf("unexpected kafka header: %v", req[:4])
+	if err := bus.Publish(ctx, events.TopicNodeEvents, nodeID, env); err != nil {
+		t.Fatalf("Publish to Kafka 4.0.0 failed: %v", err)
+	}
+
+	group := "test-grp-" + uuid.NewString()[:8]
+	cons, err := events.NewConsumer(events.FranzConfig{Brokers: brokers}, group, events.TopicNodeEvents)
+	if err != nil {
+		t.Fatalf("NewConsumer failed: %v", err)
+	}
+	defer cons.Close()
+
+	found := false
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) && !found {
+		recs, err := cons.Poll(ctx)
+		if err != nil {
+			continue
+		}
+		for _, r := range recs {
+			var got events.EventEnvelope
+			if json.Unmarshal(r.Value, &got) == nil && got.EventID == env.EventID {
+				found = true
+			}
+		}
+		if len(recs) > 0 {
+			if err := cons.Commit(ctx, recs...); err != nil {
+				t.Fatalf("Commit failed: %v", err)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("did not consume published event %s from live Kafka 4.0.0", env.EventID)
 	}
 }
