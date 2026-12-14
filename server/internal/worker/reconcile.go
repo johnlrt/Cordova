@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -32,13 +33,13 @@ const DefaultMaxColdAttestationAge = 24 * time.Hour
 
 // ColdAttestation records an operator-signed offline treasury attestation (C8).
 type ColdAttestation struct {
-	Version              int    `json:"version"`
-	Network              string `json:"network"`
-	Timestamp            string `json:"timestamp"`
-	CashColdPiconero     string `json:"cash_cold_piconero"`
+	Version               int    `json:"version"`
+	Network               string `json:"network"`
+	Timestamp             string `json:"timestamp"`
+	CashColdPiconero      string `json:"cash_cold_piconero"`
 	CashInTransitPiconero string `json:"cash_in_transit_piconero"`
-	OperatorID           string `json:"operator_id"`
-	SignatureHex         string `json:"signature_hex"`
+	OperatorID            string `json:"operator_id"`
+	SignatureHex          string `json:"signature_hex"`
 }
 
 func (a *ColdAttestation) canonicalPayload() string {
@@ -231,6 +232,10 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 	if err != nil {
 		rep.FailureReason = "wallet_get_balance_error"
 		return rep, err
+	}
+	if balTotal > math.MaxInt64 || balUnlocked > math.MaxInt64 {
+		rep.FailureReason = "wallet_balance_overflow"
+		return rep, fmt.Errorf("wallet balance exceeds int64: total=%d unlocked=%d", balTotal, balUnlocked)
 	}
 	rep.WalletTotalPiconero = types.Money(balTotal)
 	rep.WalletUnlockedPiconero = types.Money(balUnlocked)

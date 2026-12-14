@@ -7,6 +7,14 @@
 		"src/service-worker"
 	],
 	"compilerOptions": {
+		"paths": {
+			"$lib": [
+				"./src/lib"
+			],
+			"$lib/*": [
+				"./src/lib/*"
+			]
+		},
 		"strict": true,
 		"allowJs": false,
 		"checkJs": false,

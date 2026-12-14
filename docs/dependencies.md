@@ -2,9 +2,9 @@
 
 ## 1. Authoritative Version & Digest Lock
 
-All language toolchains, OCI base/runtime images, and `llama.cpp` revision pins live in [`contracts/versions.lock.json`](file:///home/antigravity/johnlrt/deliciouscow/contracts/versions.lock.json):
+All language toolchains, OCI base/runtime images, and `llama.cpp` revision pins live in [`contracts/versions.lock.json`](../contracts/versions.lock.json):
 
-- **Go:** `1.27.3` (`golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18`)
+- **Go:** `1.27.5` (`golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1`)
 - **Rust:** `1.93.0` (`rust:1.93.0-alpine@sha256:69d7b9d9aeaf108a1419d9a7fcf7860dcc043e9dbd1ab7ce88e44228774d99e9`)
 - **Node.js:** `24.12.0` (`node:24.12.0-alpine@sha256:c921b97d4b74f51744057454b306b418cf693865e73b8100559189605f6955b8`)
 - **Python:** `3.12.16` (stdlib-only contract generator & schema checker)
@@ -24,7 +24,7 @@ All language toolchains, OCI base/runtime images, and `llama.cpp` revision pins 
 
 ## 3. Supply-Chain & Security Audit Gates
 
-Blocking checks across [`.github/workflows/ci.yml`](file:///home/antigravity/johnlrt/deliciouscow/.github/workflows/ci.yml), [`audit.yml`](file:///home/antigravity/johnlrt/deliciouscow/.github/workflows/audit.yml), and [`images.yml`](file:///home/antigravity/johnlrt/deliciouscow/.github/workflows/images.yml):
+Blocking checks across [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), [`audit.yml`](../.github/workflows/audit.yml), and [`images.yml`](../.github/workflows/images.yml):
 - Go: `gofmt`, `go vet`, `gosec`, `govulncheck ./...`
 - Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo audit --locked`
 - Frontend: `svelte-check`, `eslint`, `npm audit --audit-level=high` (`0 vulnerabilities` verified locally)

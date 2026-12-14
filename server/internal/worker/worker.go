@@ -2,10 +2,13 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +25,8 @@ const (
 	DepositFullRecheckPeriod = 24 * time.Hour
 )
 
+var subaddrAllocMu sync.Mutex
+
 type Config struct {
 	TxMetadataKey         []byte
 	TxMetadataKeyID       string
@@ -33,7 +38,137 @@ type Config struct {
 	ReconcileInterval     time.Duration
 }
 
-// Run executes periodic background tasks: earnings maturity, deposit scanning, payouts, and reconciliation.
+// AllocateDepositSubaddresses serializes C8 idempotent subaddress allocation for accounts without a DepositAddress.
+// It labels each subaddress with the opaque accountID, verifies wallet `store` persistence, and recovers by label on timeout.
+func AllocateDepositSubaddresses(ctx context.Context, st store.Store, wal wallet.Wallet) (int, error) {
+	if wal == nil {
+		return 0, errors.New("wallet unavailable")
+	}
+	subaddrAllocMu.Lock()
+	defer subaddrAllocMu.Unlock()
+
+	var pendingIDs []string
+	usedAddrs := make(map[string]string)
+	if err := st.WithReadLock(func(tx *store.Tx) error {
+		for accID, acc := range tx.Accounts {
+			if acc == nil {
+				continue
+			}
+			if acc.DepositAddress == "" {
+				pendingIDs = append(pendingIDs, accID)
+			} else {
+				usedAddrs[acc.DepositAddress] = accID
+			}
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	if len(pendingIDs) == 0 {
+		return 0, nil
+	}
+	sort.Strings(pendingIDs)
+
+	rpc, isRPC := wal.(wallet.RPCClient)
+	var byLabel map[string]wallet.SubaddressEntry
+	if isRPC {
+		addrs, err := rpc.GetAddress(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("monero get_address: %w", err)
+		}
+		byLabel = indexSubaddressesByLabel(addrs)
+	}
+
+	allocated := 0
+	for _, accID := range pendingIDs {
+		if err := ctx.Err(); err != nil {
+			return allocated, err
+		}
+
+		var addr string
+		if isRPC {
+			if existing, ok := byLabel[accID]; ok {
+				if err := rpc.StoreWallet(ctx); err != nil {
+					return allocated, fmt.Errorf("store wallet for recovered subaddress %s: %w", accID, err)
+				}
+				addr = existing.Address
+			}
+		}
+		if addr == "" {
+			a, cErr := wal.CreateSubaddress(accID)
+			if cErr != nil {
+				if isRPC {
+					if addrs, gErr := rpc.GetAddress(ctx); gErr == nil {
+						recMap := indexSubaddressesByLabel(addrs)
+						if recovered, ok := recMap[accID]; ok {
+							if sErr := rpc.StoreWallet(ctx); sErr != nil {
+								return allocated, fmt.Errorf("store wallet after subaddress recovery %s: %w", accID, sErr)
+							}
+							addr = recovered.Address
+						}
+					}
+				}
+				if addr == "" {
+					return allocated, fmt.Errorf("allocate subaddress for %s: %w", accID, cErr)
+				}
+			} else {
+				addr = a
+			}
+		}
+		if addr == "" {
+			return allocated, fmt.Errorf("allocate subaddress for %s: empty address", accID)
+		}
+		if owner, taken := usedAddrs[addr]; taken && owner != accID {
+			return allocated, fmt.Errorf("refusing duplicate subaddress assignment for %s (already owned by %s)", accID, owner)
+		}
+
+		assigned := false
+		if err := st.WithLock(func(tx *store.Tx) error {
+			acc := tx.Accounts[accID]
+			if acc == nil || acc.DepositAddress != "" {
+				return nil
+			}
+			for otherID, other := range tx.Accounts {
+				if otherID != accID && other != nil && other.DepositAddress == addr {
+					return fmt.Errorf("%w: subaddress already assigned to %s", store.ErrConflict, otherID)
+				}
+			}
+			tCopy := st.Now().UTC()
+			acc.DepositAddress = addr
+			acc.DepositAddrCreatedAt = &tCopy
+			store.EmitEventLocked(tx, accID, "billing", accID)
+			assigned = true
+			return nil
+		}); err != nil {
+			return allocated, err
+		}
+		usedAddrs[addr] = accID
+		if byLabel != nil {
+			if _, exists := byLabel[accID]; !exists {
+				byLabel[accID] = wallet.SubaddressEntry{Address: addr, Label: accID}
+			}
+		}
+		if assigned {
+			allocated++
+		}
+	}
+	return allocated, nil
+}
+
+func indexSubaddressesByLabel(addrs []wallet.SubaddressEntry) map[string]wallet.SubaddressEntry {
+	byLabel := make(map[string]wallet.SubaddressEntry)
+	for _, a := range addrs {
+		if a.Label == "" || a.Address == "" {
+			continue
+		}
+		if prev, exists := byLabel[a.Label]; !exists || a.AddressIndex < prev.AddressIndex {
+			byLabel[a.Label] = a
+		}
+	}
+	return byLabel
+}
+
+// Run executes periodic background tasks: subaddress allocation, earnings maturity, deposit scanning, payouts, and reconciliation.
 func Run(ctx context.Context, st store.Store, wal wallet.Wallet, interval time.Duration) {
 	RunWithConfig(ctx, st, wal, interval, Config{
 		BypassBatchWindow: true,
@@ -49,6 +184,11 @@ func RunWithConfig(ctx context.Context, st store.Store, wal wallet.Wallet, inter
 	if reconcileInterval <= 0 {
 		reconcileInterval = DefaultReconcileInterval
 	}
+	if wal != nil {
+		if _, err := AllocateDepositSubaddresses(ctx, st, wal); err != nil {
+			log.Printf("startup deposit subaddress allocation error: %v", err)
+		}
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -59,6 +199,11 @@ func RunWithConfig(ctx context.Context, st store.Store, wal wallet.Wallet, inter
 			return
 		case <-ticker.C:
 			MaturePendingEarnings(st)
+			if wal != nil {
+				if _, err := AllocateDepositSubaddresses(ctx, st, wal); err != nil {
+					log.Printf("deposit subaddress allocation error: %v", err)
+				}
+			}
 			if rpc, ok := wal.(wallet.RPCClient); ok {
 				if err := ScanMoneroDepositsWithConfig(ctx, st, rpc, cfg); err != nil {
 					log.Printf("monero deposit scan error: %v", err)
@@ -104,7 +249,11 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 	}
 
 	now := st.Now().UTC()
-	reqConfs := uint64(rpc.ConfirmationsRequired())
+	reqConfsInt := rpc.ConfirmationsRequired()
+	if reqConfsInt < 0 {
+		reqConfsInt = 0
+	}
+	reqConfs := uint64(reqConfsInt)
 
 	// 1. Advance broadcast payouts to confirmed once all constituent txs hit 10 confirmations.
 	if err := advanceBroadcastPayouts(ctx, st, rpc, reqConfs, now, cfg.StrictC8); err != nil {
@@ -258,6 +407,9 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 
 	destinations := make([]map[string]any, 0, len(cands))
 	for _, c := range cands {
+		if c.amount <= 0 {
+			continue
+		}
 		destinations = append(destinations, map[string]any{
 			"address": c.address,
 			"amount":  uint64(c.amount),
@@ -308,6 +460,9 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 
 	var totalFee types.Money
 	for _, f := range prep.FeeList {
+		if f > math.MaxInt64 || totalFee > types.Money(math.MaxInt64)-types.Money(f) {
+			return fmt.Errorf("payout fee overflow: %d", f)
+		}
 		totalFee += types.Money(f)
 	}
 
@@ -693,7 +848,11 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		}
 	}
 
-	reqConfs := uint64(rpc.ConfirmationsRequired())
+	reqConfsInt := rpc.ConfirmationsRequired()
+	if reqConfsInt < 0 {
+		reqConfsInt = 0
+	}
+	reqConfs := uint64(reqConfsInt)
 
 	addrToAcc := make(map[string]string)
 	_ = st.WithReadLock(func(tx *store.Tx) error {
@@ -723,7 +882,14 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		if tr.Locked || tr.DoubleSpend || tr.Confirmations < reqConfs || tr.Amount == 0 {
 			continue
 		}
-		observed[key] += types.Money(tr.Amount)
+		if tr.Amount > math.MaxInt64 {
+			return fmt.Errorf("deposit transfer amount exceeds int64: %d", tr.Amount)
+		}
+		amt := types.Money(tr.Amount)
+		if observed[key] > types.Money(math.MaxInt64)-amt {
+			return fmt.Errorf("accumulated deposit overflow for %s", key)
+		}
+		observed[key] += amt
 		if tr.Height > observedHeight[key] {
 			observedHeight[key] = tr.Height
 		}
@@ -779,7 +945,7 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 					AccountID:      accID,
 					TxID:           txid,
 					AmountPiconero: delta,
-					Confirmations:  int(reqConfs),
+					Confirmations:  reqConfsInt,
 					Status:         "credited",
 					ObservedAt:     now,
 					CreditedAt:     &now,

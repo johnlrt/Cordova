@@ -10,5 +10,10 @@ if command -v go >/dev/null 2>&1; then
   (cd contracts/generated/go && go test ./...)
 fi
 if command -v cargo >/dev/null 2>&1; then
-  (cd contracts/generated/rust && cargo test --offline 2>/dev/null || cargo test)
+  (
+    cd contracts/generated/rust
+    if ! cargo test --offline 2>/dev/null; then
+      cargo test
+    fi
+  )
 fi

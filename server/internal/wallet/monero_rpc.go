@@ -3,7 +3,7 @@ package wallet
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
+	"crypto/md5" // #nosec G501 -- RFC 2617 HTTP Digest auth required by monero-wallet-rpc
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -130,7 +130,7 @@ func (w *MoneroRPCWallet) buildDigestAuth(method, uri string, ch *digestState) s
 		if strings.HasPrefix(algUpper, "SHA-256") {
 			return sha256.New()
 		}
-		return md5.New()
+		return md5.New() // #nosec G401 -- monero-wallet-rpc Digest auth uses MD5 unless server offers SHA-256
 	}
 	hHex := func(s string) string {
 		h := newHash()
@@ -308,20 +308,39 @@ func (w *MoneroRPCWallet) ValidateAddressRPC(ctx context.Context, addr string) (
 	return res.Valid, res.Integrated, res.Subaddress, res.NetType, err
 }
 
+func findSubaddressByLabel(addrs []SubaddressEntry, label string) (SubaddressEntry, bool) {
+	var best SubaddressEntry
+	found := false
+	for _, a := range addrs {
+		if a.Label == label && a.Address != "" {
+			if !found || a.AddressIndex < best.AddressIndex {
+				best = a
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
 // CreateSubaddress allocates a deterministic subaddress labeled by opaque accountID, calls store(),
 // and recovers by label via get_address if a transient timeout occurs (C8).
 func (w *MoneroRPCWallet) CreateSubaddress(accountID string) (string, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return "", errors.New("accountID is required for subaddress label")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Check existing label first for allocation-timeout idempotency (C8).
-	if addrs, gErr := w.GetAddress(ctx); gErr == nil {
-		for _, a := range addrs {
-			if a.Label == accountID && a.Address != "" {
-				_ = w.StoreWallet(ctx)
-				return a.Address, nil
-			}
+	// Check existing label first (fail closed if wallet state cannot be inspected) for allocation idempotency (C8).
+	addrs, gErr := w.GetAddress(ctx)
+	if gErr != nil {
+		return "", fmt.Errorf("get_address before create_address: %w", gErr)
+	}
+	if existing, ok := findSubaddressByLabel(addrs, accountID); ok {
+		if sErr := w.StoreWallet(ctx); sErr != nil {
+			return "", fmt.Errorf("store wallet for existing subaddress: %w", sErr)
 		}
+		return existing.Address, nil
 	}
 
 	var res struct {
@@ -334,12 +353,12 @@ func (w *MoneroRPCWallet) CreateSubaddress(accountID string) (string, error) {
 	}, &res)
 	if err != nil {
 		// Timeout recovery: check if wallet RPC persisted the labeled address despite lost reply.
-		if addrs, gErr := w.GetAddress(ctx); gErr == nil {
-			for _, a := range addrs {
-				if a.Label == accountID && a.Address != "" {
-					_ = w.StoreWallet(ctx)
-					return a.Address, nil
+		if recAddrs, rErr := w.GetAddress(ctx); rErr == nil {
+			if recovered, ok := findSubaddressByLabel(recAddrs, accountID); ok {
+				if sErr := w.StoreWallet(ctx); sErr != nil {
+					return "", fmt.Errorf("store wallet after subaddress recovery: %w", sErr)
 				}
+				return recovered.Address, nil
 			}
 		}
 		return "", err

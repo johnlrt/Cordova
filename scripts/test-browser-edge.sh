@@ -5,8 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 bash scripts/bootstrap-dev.sh
-# shellcheck source=/dev/null
 set -a
+# shellcheck source=/dev/null
 . ./.local/dev.env
 set +a
 
@@ -51,4 +51,29 @@ for _ in $(seq 1 40); do
   sleep 0.2
 done
 
-(cd "$ROOT/frontend" && BASE_URL="https://127.0.0.1:8443" npm run test:browser)
+CACHE_DIR="${PLAYWRIGHT_BROWSERS_PATH:-}"
+if [ -z "$CACHE_DIR" ]; then
+  if [ -d "$HOME/.cache/ms-playwright" ]; then
+    CACHE_DIR="$HOME/.cache/ms-playwright"
+  elif [ -d "/opt/ms-playwright" ]; then
+    CACHE_DIR="/opt/ms-playwright"
+  else
+    CACHE_DIR="$HOME/.cache/ms-playwright"
+  fi
+fi
+PW_ARGS=()
+if [ -n "${PLAYWRIGHT_PROJECTS:-}" ]; then
+  for proj in $PLAYWRIGHT_PROJECTS; do
+    PW_ARGS+=("--project=$proj")
+  done
+else
+  PW_ARGS+=("--project=chromium")
+  if compgen -G "$CACHE_DIR/firefox-*" >/dev/null; then
+    PW_ARGS+=("--project=firefox")
+  fi
+  if compgen -G "$CACHE_DIR/webkit-*" >/dev/null; then
+    PW_ARGS+=("--project=webkit")
+  fi
+fi
+
+(cd "$ROOT/frontend" && BASE_URL="https://127.0.0.1:8443" npx playwright test "${PW_ARGS[@]}")

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -104,7 +105,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("cordova-tokenizer listening on %s (dev=%v)", addr, devMode)
+	log.Printf("cordova-tokenizer listening on %s (dev=%v)", strings.NewReplacer("\r", "", "\n", "").Replace(addr), devMode) // #nosec G706 -- operator startup env config sanitized
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		if mgr != nil {
 			_ = mgr.Close()

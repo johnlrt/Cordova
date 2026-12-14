@@ -8,13 +8,19 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/wallet"
 	"github.com/johnlrt/deliciouscow/server/internal/worker"
 )
+
+func sanitizeLogVal(s string) string {
+	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
+}
 
 func main() {
 	lockPath := strings.TrimSpace(os.Getenv("PAYMENTS_LOCK_FILE"))
@@ -23,7 +29,7 @@ func main() {
 	}
 	writerLock, err := worker.AcquireWriterLock(lockPath)
 	if err != nil {
-		log.Fatalf("single-writer lock failed (%s): %v", lockPath, err)
+		log.Fatalf("single-writer lock failed (%s): %v", sanitizeLogVal(lockPath), err) // #nosec G706 -- operator startup env config sanitized
 	}
 	defer func() { _ = writerLock.Release() }()
 
@@ -52,10 +58,10 @@ func main() {
 		netName = "stagenet"
 	}
 	rpcUser := os.Getenv("MONERO_WALLET_RPC_USER")
-	rpcPass := os.Getenv("MONERO_WALLET_RPC_PASS")
-	if pf := strings.TrimSpace(os.Getenv("MONERO_WALLET_RPC_PASS_FILE")); pf != "" && rpcPass == "" {
-		if b, rErr := os.ReadFile(pf); rErr == nil {
-			rpcPass = strings.TrimSpace(string(b))
+	rpcPass := strings.TrimSpace(os.Getenv("MONERO_WALLET_RPC_PASS"))
+	if rpcPass == "" {
+		if rpcPass, err = auth.ReadSecretEnv("MONERO_WALLET_RPC_PASS"); err != nil {
+			log.Fatalf("read MONERO_WALLET_RPC_PASS_FILE: %v", err)
 		}
 	}
 
@@ -66,9 +72,9 @@ func main() {
 
 	var metaKey []byte
 	metaKeyHex := strings.TrimSpace(os.Getenv("PAYMENTS_METADATA_KEY_HEX"))
-	if mf := strings.TrimSpace(os.Getenv("PAYMENTS_METADATA_KEY_FILE")); mf != "" && metaKeyHex == "" {
-		if b, rErr := os.ReadFile(mf); rErr == nil {
-			metaKeyHex = strings.TrimSpace(string(b))
+	if metaKeyHex == "" {
+		if metaKeyHex, err = auth.ReadSecretEnv("PAYMENTS_METADATA_KEY"); err != nil {
+			log.Fatalf("read PAYMENTS_METADATA_KEY_FILE: %v", err)
 		}
 	}
 	if metaKeyHex != "" {
@@ -81,7 +87,8 @@ func main() {
 
 	var reconf worker.ReconcileConfig
 	if attFile := strings.TrimSpace(os.Getenv("COLD_ATTESTATION_FILE")); attFile != "" {
-		raw, rErr := os.ReadFile(attFile)
+		cleanAtt := filepath.Clean(attFile)
+		raw, rErr := os.ReadFile(cleanAtt) // #nosec G703 -- operator-configured attestation file path from process env
 		if rErr != nil {
 			log.Fatalf("read COLD_ATTESTATION_FILE: %v", rErr)
 		}
@@ -110,6 +117,6 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	log.Printf("cordova-payments single-writer worker started (network=%s lock=%s strict_c8=%v)", netName, lockPath, cfg.StrictC8)
+	log.Printf("cordova-payments single-writer worker started (network=%s lock=%s strict_c8=%v)", sanitizeLogVal(netName), sanitizeLogVal(lockPath), cfg.StrictC8) // #nosec G706 -- operator startup env config sanitized
 	worker.RunWithConfig(ctx, st, wal, worker.DefaultWorkerInterval, cfg)
 }

@@ -1107,16 +1107,16 @@ type SessionView struct {
 }
 
 type ModelDefinition struct {
-\tID                          string `json:"id"`
-\tObject                      string `json:"object"`
-\tCreated                     int64  `json:"created"`
-\tOwnedBy                     string `json:"owned_by"`
-\tContextTokens               int    `json:"context_tokens"`
-\tMaxOutputTokens             int    `json:"max_output_tokens"`
-\tInputRatePiconeroPerMillion Money  `json:"input_rate_piconero_per_million"`
-\tOutputRatePiconeroPerMillion Money `json:"output_rate_piconero_per_million"`
-\tOwnerShareBps               int    `json:"owner_share_bps"`
-\tPriceVersion                string `json:"price_version"`
+\tID                           string `json:"id"`
+\tObject                       string `json:"object"`
+\tCreated                      int64  `json:"created"`
+\tOwnedBy                      string `json:"owned_by"`
+\tContextTokens                int    `json:"context_tokens"`
+\tMaxOutputTokens              int    `json:"max_output_tokens"`
+\tInputRatePiconeroPerMillion  Money  `json:"input_rate_piconero_per_million"`
+\tOutputRatePiconeroPerMillion Money  `json:"output_rate_piconero_per_million"`
+\tOwnerShareBps                int    `json:"owner_share_bps"`
+\tPriceVersion                 string `json:"price_version"`
 }
 
 type CatalogManifest struct {
@@ -1136,17 +1136,17 @@ type CatalogManifest struct {
 }
 
 type Model struct {
-\tID                          string `json:"id"`
-\tObject                      string `json:"object"`
-\tCreated                     int64  `json:"created"`
-\tOwnedBy                     string `json:"owned_by"`
-\tContextTokens               int    `json:"context_tokens"`
-\tMaxOutputTokens             int    `json:"max_output_tokens"`
-\tAvailability                string `json:"availability"`
-\tInputRatePiconeroPerMillion Money  `json:"input_rate_piconero_per_million"`
-\tOutputRatePiconeroPerMillion Money `json:"output_rate_piconero_per_million"`
-\tOwnerShareBps               int    `json:"owner_share_bps"`
-\tPriceVersion                string `json:"price_version"`
+\tID                           string `json:"id"`
+\tObject                       string `json:"object"`
+\tCreated                      int64  `json:"created"`
+\tOwnedBy                      string `json:"owned_by"`
+\tContextTokens                int    `json:"context_tokens"`
+\tMaxOutputTokens              int    `json:"max_output_tokens"`
+\tAvailability                 string `json:"availability"`
+\tInputRatePiconeroPerMillion  Money  `json:"input_rate_piconero_per_million"`
+\tOutputRatePiconeroPerMillion Money  `json:"output_rate_piconero_per_million"`
+\tOwnerShareBps                int    `json:"owner_share_bps"`
+\tPriceVersion                 string `json:"price_version"`
 }
 
 type ModelList struct {
@@ -1186,22 +1186,22 @@ type NodeModel struct {
 }
 
 type Node struct {
-\tID                       string      `json:"id"`
-\tName                     string      `json:"name"`
-\tStatus                   string      `json:"status"`
-\tRank                     *int        `json:"rank"`
-\tRankUpdatedAt            *string     `json:"rank_updated_at"`
-\tHardware                 *Hardware   `json:"hardware"`
-\tVerifiedCapacityBytes    *uint64     `json:"verified_capacity_bytes"`
-\tMeasuredTokensPerSecond  *float64    `json:"measured_tokens_per_second"`
-\tLatencyMS                *uint64     `json:"latency_ms"`
-\tUptimeRatio              *float64    `json:"uptime_ratio"`
-\tSuccessRatio             *float64    `json:"success_ratio"`
-\tLastSeenAt               *string     `json:"last_seen_at"`
-\tModels                   []NodeModel `json:"models"`
-\tEarningsPendingPiconero  *Money      `json:"earnings_pending_piconero"`
-\tEarningsAvailablePiconero *Money     `json:"earnings_available_piconero"`
-\tHoldUntil                *string     `json:"hold_until"`
+\tID                        string      `json:"id"`
+\tName                      string      `json:"name"`
+\tStatus                    string      `json:"status"`
+\tRank                      *int        `json:"rank"`
+\tRankUpdatedAt             *string     `json:"rank_updated_at"`
+\tHardware                  *Hardware   `json:"hardware"`
+\tVerifiedCapacityBytes     *uint64     `json:"verified_capacity_bytes"`
+\tMeasuredTokensPerSecond   *float64    `json:"measured_tokens_per_second"`
+\tLatencyMS                 *uint64     `json:"latency_ms"`
+\tUptimeRatio               *float64    `json:"uptime_ratio"`
+\tSuccessRatio              *float64    `json:"success_ratio"`
+\tLastSeenAt                *string     `json:"last_seen_at"`
+\tModels                    []NodeModel `json:"models"`
+\tEarningsPendingPiconero   *Money      `json:"earnings_pending_piconero"`
+\tEarningsAvailablePiconero *Money      `json:"earnings_available_piconero"`
+\tHoldUntil                 *string     `json:"hold_until"`
 }
 
 type NodePage struct {
@@ -1258,11 +1258,11 @@ type LedgerPage struct {
 }
 
 type PayoutSettings struct {
-\tAddress        *string `json:"address"`
-\tNetwork        string  `json:"network"`
-\tMinimumPiconero Money  `json:"minimum_piconero"`
-\tChangedAt      *string `json:"changed_at"`
-\tEligibleAfter  *string `json:"eligible_after"`
+\tAddress         *string `json:"address"`
+\tNetwork         string  `json:"network"`
+\tMinimumPiconero Money   `json:"minimum_piconero"`
+\tChangedAt       *string `json:"changed_at"`
+\tEligibleAfter   *string `json:"eligible_after"`
 }
 
 type Payout struct {
@@ -1455,17 +1455,17 @@ type WsInferenceParameters struct {
 }
 
 type WsInferenceStartPayload struct {
-\tAttemptID           string                `json:"attempt_id"`
-\tLeaseID             string                `json:"lease_id"`
-\tModelID             string                `json:"model_id"`
-\tCatalogVersion      string                `json:"catalog_version"`
-\tInputTokenIDs       []int                 `json:"input_token_ids"`
-\tInputTokens         int                   `json:"input_tokens"`
-\tTokenizationVerified bool                 `json:"tokenization_verified"`
-\tMaxTokens           int                   `json:"max_tokens"`
-\tParameters          WsInferenceParameters `json:"parameters"`
-\tDeadlineAt          string                `json:"deadline_at"`
-\tKind                string                `json:"kind"`
+\tAttemptID            string                `json:"attempt_id"`
+\tLeaseID              string                `json:"lease_id"`
+\tModelID              string                `json:"model_id"`
+\tCatalogVersion       string                `json:"catalog_version"`
+\tInputTokenIDs        []int                 `json:"input_token_ids"`
+\tInputTokens          int                   `json:"input_tokens"`
+\tTokenizationVerified bool                  `json:"tokenization_verified"`
+\tMaxTokens            int                   `json:"max_tokens"`
+\tParameters           WsInferenceParameters `json:"parameters"`
+\tDeadlineAt           string                `json:"deadline_at"`
+\tKind                 string                `json:"kind"`
 }
 
 type WsAttemptLeasePayload struct {
@@ -1528,10 +1528,10 @@ type WsBenchmarkSlotResult struct {
 }
 
 type WsBenchmarkResultPayload struct {
-\tBenchmarkID            string                  `json:"benchmark_id"`
-\tSlots                  []WsBenchmarkSlotResult `json:"slots"`
-\tReportedPeakVRAMBytes  uint64                  `json:"reported_peak_vram_bytes"`
-\tCompletedSlots         int                     `json:"completed_slots"`
+\tBenchmarkID           string                  `json:"benchmark_id"`
+\tSlots                 []WsBenchmarkSlotResult `json:"slots"`
+\tReportedPeakVRAMBytes uint64                  `json:"reported_peak_vram_bytes"`
+\tCompletedSlots        int                     `json:"completed_slots"`
 }
 
 type WsDrainPayload struct {
@@ -1732,6 +1732,7 @@ pub const MAX_DELTA_TEXT_BYTES: usize = 16_384;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 pub const HEARTBEAT_TIMEOUT_MS: u64 = 45_000;
 pub const MAX_PICONERO: u64 = 9_000_000_000_000_000_000;
+pub const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum ContractError {
@@ -1743,6 +1744,8 @@ pub enum ContractError {
     InvalidHash,
     #[error("duplicate json key: {0}")]
     DuplicateJsonKey(String),
+    #[error("json nesting depth exceeded")]
+    MaxDepthExceeded,
     #[error("json parse error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -1866,7 +1869,7 @@ pub fn reject_duplicate_json_keys(raw: &str) -> Result<(), ContractError> {
     let bytes = raw.as_bytes();
     let mut idx = 0usize;
     skip_ws(bytes, &mut idx);
-    scan_value(bytes, &mut idx)?;
+    scan_value(bytes, &mut idx, 0)?;
     skip_ws(bytes, &mut idx);
     if idx != bytes.len() {
         return Err(ContractError::InvalidMoney); // trailing bytes handled by serde_json as well
@@ -1898,7 +1901,7 @@ fn scan_string(b: &[u8], i: &mut usize) -> Result<String, ()> {
     while *i < b.len() {
         match b[*i] {
             b'\\\\' => {
-                *i += 2;
+                *i = i.saturating_add(2);
             }
             b'"' => {
                 *i += 1;
@@ -1913,7 +1916,10 @@ fn scan_string(b: &[u8], i: &mut usize) -> Result<String, ()> {
     Err(())
 }
 
-fn scan_value(b: &[u8], i: &mut usize) -> Result<(), ContractError> {
+fn scan_value(b: &[u8], i: &mut usize, depth: usize) -> Result<(), ContractError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(ContractError::MaxDepthExceeded);
+    }
     skip_ws(b, i);
     if *i >= b.len() {
         return Ok(());
@@ -1940,7 +1946,7 @@ fn scan_value(b: &[u8], i: &mut usize) -> Result<(), ContractError> {
                     return Ok(());
                 }
                 *i += 1;
-                scan_value(b, i)?;
+                scan_value(b, i, depth + 1)?;
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
                     *i += 1;
@@ -1961,7 +1967,7 @@ fn scan_value(b: &[u8], i: &mut usize) -> Result<(), ContractError> {
                 return Ok(());
             }
             loop {
-                scan_value(b, i)?;
+                scan_value(b, i, depth + 1)?;
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
                     *i += 1;

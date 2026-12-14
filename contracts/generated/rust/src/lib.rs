@@ -13,6 +13,7 @@ pub const MAX_DELTA_TEXT_BYTES: usize = 16_384;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 pub const HEARTBEAT_TIMEOUT_MS: u64 = 45_000;
 pub const MAX_PICONERO: u64 = 9_000_000_000_000_000_000;
+pub const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum ContractError {
@@ -24,6 +25,8 @@ pub enum ContractError {
     InvalidHash,
     #[error("duplicate json key: {0}")]
     DuplicateJsonKey(String),
+    #[error("json nesting depth exceeded")]
+    MaxDepthExceeded,
     #[error("json parse error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -147,7 +150,7 @@ pub fn reject_duplicate_json_keys(raw: &str) -> Result<(), ContractError> {
     let bytes = raw.as_bytes();
     let mut idx = 0usize;
     skip_ws(bytes, &mut idx);
-    scan_value(bytes, &mut idx)?;
+    scan_value(bytes, &mut idx, 0)?;
     skip_ws(bytes, &mut idx);
     if idx != bytes.len() {
         return Err(ContractError::InvalidMoney); // trailing bytes handled by serde_json as well
@@ -179,7 +182,7 @@ fn scan_string(b: &[u8], i: &mut usize) -> Result<String, ()> {
     while *i < b.len() {
         match b[*i] {
             b'\\' => {
-                *i += 2;
+                *i = i.saturating_add(2);
             }
             b'"' => {
                 *i += 1;
@@ -194,7 +197,10 @@ fn scan_string(b: &[u8], i: &mut usize) -> Result<String, ()> {
     Err(())
 }
 
-fn scan_value(b: &[u8], i: &mut usize) -> Result<(), ContractError> {
+fn scan_value(b: &[u8], i: &mut usize, depth: usize) -> Result<(), ContractError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(ContractError::MaxDepthExceeded);
+    }
     skip_ws(b, i);
     if *i >= b.len() {
         return Ok(());
@@ -221,7 +227,7 @@ fn scan_value(b: &[u8], i: &mut usize) -> Result<(), ContractError> {
                     return Ok(());
                 }
                 *i += 1;
-                scan_value(b, i)?;
+                scan_value(b, i, depth + 1)?;
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
                     *i += 1;
@@ -242,7 +248,7 @@ fn scan_value(b: &[u8], i: &mut usize) -> Result<(), ContractError> {
                 return Ok(());
             }
             loop {
-                scan_value(b, i)?;
+                scan_value(b, i, depth + 1)?;
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
                     *i += 1;

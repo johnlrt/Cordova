@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	FormulaVersion = "c6-v1"
-	ProvisionalRank = 10
+	FormulaVersion   = "c6-v1"
+	ProvisionalRank  = 10
 	capacityCap24GiB = float64(24 << 30)
 )
 

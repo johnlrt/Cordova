@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,20 +52,27 @@ func openFaultStores(t *testing.T, clk func() time.Time) []store.Store {
 }
 
 type mockMoneroState struct {
-	mu           sync.Mutex
-	user         string
-	pass         string
-	height       uint64
-	balance      uint64
-	unlocked     uint64
-	inTransfers  []wallet.IncomingTransfer
-	pool         []wallet.IncomingTransfer
-	relayed      map[string]wallet.TransferInfo
-	prepareCalls atomic.Int32
-	relayCalls   atomic.Int32
-	failPrepare  atomic.Bool
-	splitMode    atomic.Bool
-	nextConf     uint64
+	mu                     sync.Mutex
+	user                   string
+	pass                   string
+	height                 uint64
+	balance                uint64
+	unlocked               uint64
+	addresses              []wallet.SubaddressEntry
+	inTransfers            []wallet.IncomingTransfer
+	pool                   []wallet.IncomingTransfer
+	relayed                map[string]wallet.TransferInfo
+	prepareCalls           atomic.Int32
+	relayCalls             atomic.Int32
+	createAddrCalls        atomic.Int32
+	getAddrCalls           atomic.Int32
+	storeCalls             atomic.Int32
+	failPrepare            atomic.Bool
+	failCreateAfterPersist atomic.Bool
+	failCreateAndNextGet   atomic.Bool
+	failNextGetAddr        atomic.Int32
+	splitMode              atomic.Bool
+	nextConf               uint64
 }
 
 func newStatefulMoneroRPC(t *testing.T, st *mockMoneroState) *httptest.Server {
@@ -95,6 +103,7 @@ func newStatefulMoneroRPC(t *testing.T, st *mockMoneroState) *httptest.Server {
 		return kv["username"] == st.user && kv["realm"] == realm && kv["nonce"] == nonce && kv["response"] == exp
 	}
 
+	mw := wallet.NewMockWallet("stagenet")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !verifyDigest(r.Header.Get("Authorization"), r.Method, r.URL.RequestURI()) {
 			w.Header().Set("WWW-Authenticate", `Digest realm="`+realm+`", nonce="`+nonce+`", qop="auth", algorithm=MD5`)
@@ -111,6 +120,41 @@ func newStatefulMoneroRPC(t *testing.T, st *mockMoneroState) *httptest.Server {
 		defer st.mu.Unlock()
 
 		switch req.Method {
+		case "get_address":
+			st.getAddrCalls.Add(1)
+			if st.failNextGetAddr.Load() > 0 {
+				st.failNextGetAddr.Add(-1)
+				http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{
+				"addresses": append([]wallet.SubaddressEntry(nil), st.addresses...),
+			}})
+		case "create_address":
+			st.createAddrCalls.Add(1)
+			label, _ := req.Params["label"].(string)
+			idx := uint32(len(st.addresses) + 1)
+			addr, _ := mw.CreateSubaddress(fmt.Sprintf("%s#%d", label, idx))
+			st.addresses = append(st.addresses, wallet.SubaddressEntry{
+				Address:      addr,
+				AddressIndex: idx,
+				Label:        label,
+			})
+			if st.failCreateAndNextGet.Load() {
+				st.failNextGetAddr.Store(2)
+				http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+				return
+			}
+			if st.failCreateAfterPersist.Load() {
+				http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{
+				"address": addr, "address_index": idx,
+			}})
+		case "store":
+			st.storeCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{}})
 		case "get_height":
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{"height": st.height}})
 		case "get_balance":
@@ -392,9 +436,9 @@ func TestMaturityHoldAndPayoutCrashRecovery(t *testing.T) {
 
 		crashErr := errors.New("simulated power loss after WAITAOF")
 		cfgCrashPrepare := worker.Config{
-			TxMetadataKey: metaKey,
+			TxMetadataKey:   metaKey,
 			TxMetadataKeyID: "mk1",
-			StrictC8:      true,
+			StrictC8:        true,
 			AfterPrepareHook: func(payoutID string) error {
 				return crashErr
 			},
@@ -629,6 +673,153 @@ func TestAmbiguousPrepareMarksUnknownWithoutRetry(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestAllocateDepositSubaddressesIdempotentAndTimeoutRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	mw := wallet.NewMockWallet("stagenet")
+	existingAddr, _ := mw.CreateSubaddress("preexisting-fixed")
+	walletOnlyAddr, _ := mw.CreateSubaddress("acc-wallet-only-pre")
+
+	for idx, st := range openFaultStores(t, func() time.Time { return now }) {
+		ctx := context.Background()
+		_ = st.WithLock(func(tx *store.Tx) error {
+			tx.Accounts["acc-existing"] = &store.Account{
+				ID:             "acc-existing",
+				Username:       "acc-existing",
+				DepositAddress: existingAddr,
+				CreatedAt:      now,
+			}
+			tx.Accounts["acc-normal"] = &store.Account{
+				ID:        "acc-normal",
+				Username:  "acc-normal",
+				CreatedAt: now,
+			}
+			return nil
+		})
+
+		rpcState := &mockMoneroState{
+			user:    "payuser",
+			pass:    "paypass",
+			height:  800,
+			relayed: map[string]wallet.TransferInfo{},
+		}
+		srv := newStatefulMoneroRPC(t, rpcState)
+		rpc := wallet.NewMoneroRPCWalletWithAuth(srv.URL, "stagenet", "payuser", "paypass")
+
+		// 1. Existing account untouched; new account allocated & wallet store called.
+		alloc, err := worker.AllocateDepositSubaddresses(ctx, st, rpc)
+		if err != nil {
+			t.Fatalf("store[%d] initial allocate failed: %v", idx, err)
+		}
+		if alloc != 1 {
+			t.Fatalf("store[%d] expected 1 allocated, got %d", idx, alloc)
+		}
+		if rpcState.createAddrCalls.Load() != 1 || rpcState.storeCalls.Load() < 1 {
+			t.Fatalf("store[%d] expected 1 create_address and >=1 store calls, got create=%d store=%d",
+				idx, rpcState.createAddrCalls.Load(), rpcState.storeCalls.Load())
+		}
+		var normalAddr string
+		_ = st.WithReadLock(func(tx *store.Tx) error {
+			if tx.Accounts["acc-existing"].DepositAddress != existingAddr {
+				t.Fatalf("store[%d] existing account address mutated", idx)
+			}
+			normalAddr = tx.Accounts["acc-normal"].DepositAddress
+			return nil
+		})
+		if normalAddr == "" || !wallet.ValidateAddressFormat(normalAddr, "stagenet") {
+			t.Fatalf("store[%d] expected valid allocated stagenet subaddress, got %q", idx, normalAddr)
+		}
+
+		// 2. Timeout during create_address after daemon persisted labeled subaddress -> immediate recovery via get_address + store.
+		_ = st.WithLock(func(tx *store.Tx) error {
+			tx.Accounts["acc-timeout"] = &store.Account{ID: "acc-timeout", Username: "acc-timeout", CreatedAt: now}
+			return nil
+		})
+		rpcState.failCreateAfterPersist.Store(true)
+		alloc, err = worker.AllocateDepositSubaddresses(ctx, st, rpc)
+		rpcState.failCreateAfterPersist.Store(false)
+		if err != nil {
+			t.Fatalf("store[%d] timeout recovery allocate failed: %v", idx, err)
+		}
+		if alloc != 1 || rpcState.createAddrCalls.Load() != 2 {
+			t.Fatalf("store[%d] expected 1 allocated & 2 total create_address calls, got alloc=%d create=%d",
+				idx, alloc, rpcState.createAddrCalls.Load())
+		}
+		var timeoutAddr string
+		_ = st.WithReadLock(func(tx *store.Tx) error {
+			timeoutAddr = tx.Accounts["acc-timeout"].DepositAddress
+			return nil
+		})
+		if timeoutAddr == "" || timeoutAddr == normalAddr {
+			t.Fatalf("store[%d] invalid recovered address %q", idx, timeoutAddr)
+		}
+
+		// 3. Re-running worker pass is strictly idempotent with zero additional create_address RPC calls.
+		alloc, err = worker.AllocateDepositSubaddresses(ctx, st, rpc)
+		if err != nil || alloc != 0 || rpcState.createAddrCalls.Load() != 2 {
+			t.Fatalf("store[%d] idempotent pass failed: alloc=%d create=%d err=%v",
+				idx, alloc, rpcState.createAddrCalls.Load(), err)
+		}
+
+		// 4. Hard timeout (create_address + immediate get_address both time out) -> pass 1 fails & leaves DepositAddress empty;
+		// pass 2 recovers existing opaque-labeled subaddress via get_address + store WITHOUT creating a duplicate subaddress!
+		_ = st.WithLock(func(tx *store.Tx) error {
+			tx.Accounts["acc-hard-timeout"] = &store.Account{ID: "acc-hard-timeout", Username: "acc-hard-timeout", CreatedAt: now}
+			return nil
+		})
+		rpcState.failCreateAndNextGet.Store(true)
+		_, err = worker.AllocateDepositSubaddresses(ctx, st, rpc)
+		rpcState.failCreateAndNextGet.Store(false)
+		rpcState.failNextGetAddr.Store(0)
+		if err == nil {
+			t.Fatalf("store[%d] expected error when create_address and recovery get_address both fail", idx)
+		}
+		_ = st.WithReadLock(func(tx *store.Tx) error {
+			if got := tx.Accounts["acc-hard-timeout"].DepositAddress; got != "" {
+				t.Fatalf("store[%d] expected empty DepositAddress after failed recovery, got %q", idx, got)
+			}
+			return nil
+		})
+		createBeforeRetry := rpcState.createAddrCalls.Load()
+		storeBeforeRetry := rpcState.storeCalls.Load()
+		alloc, err = worker.AllocateDepositSubaddresses(ctx, st, rpc)
+		if err != nil {
+			t.Fatalf("store[%d] retry after hard timeout failed: %v", idx, err)
+		}
+		if alloc != 1 || rpcState.createAddrCalls.Load() != createBeforeRetry || rpcState.storeCalls.Load() <= storeBeforeRetry {
+			t.Fatalf("store[%d] expected opaque-label recovery without duplicate create_address (alloc=%d create %d->%d store %d->%d)",
+				idx, alloc, createBeforeRetry, rpcState.createAddrCalls.Load(), storeBeforeRetry, rpcState.storeCalls.Load())
+		}
+
+		// 5. Pre-persisted wallet label (e.g. previous Redis write failure) recovers without calling create_address.
+		rpcState.mu.Lock()
+		rpcState.addresses = append(rpcState.addresses, wallet.SubaddressEntry{
+			Address:      walletOnlyAddr,
+			AddressIndex: 99,
+			Label:        "acc-wallet-only",
+		})
+		rpcState.mu.Unlock()
+		_ = st.WithLock(func(tx *store.Tx) error {
+			tx.Accounts["acc-wallet-only"] = &store.Account{ID: "acc-wallet-only", Username: "acc-wallet-only", CreatedAt: now}
+			return nil
+		})
+		createBeforePre := rpcState.createAddrCalls.Load()
+		alloc, err = worker.AllocateDepositSubaddresses(ctx, st, rpc)
+		if err != nil {
+			t.Fatalf("store[%d] pre-persisted label recovery failed: %v", idx, err)
+		}
+		if alloc != 1 || rpcState.createAddrCalls.Load() != createBeforePre {
+			t.Fatalf("store[%d] expected recovery without create_address: alloc=%d create %d->%d",
+				idx, alloc, createBeforePre, rpcState.createAddrCalls.Load())
+		}
+		_ = st.WithReadLock(func(tx *store.Tx) error {
+			if got := tx.Accounts["acc-wallet-only"].DepositAddress; got != walletOnlyAddr {
+				t.Fatalf("store[%d] expected %q, got %q", idx, walletOnlyAddr, got)
+			}
+			return nil
+		})
+	}
 }
 
 func ledgerRedisKeysForTest(rs *store.RedisStore) (string, string, string, string, string, string, string, string) {

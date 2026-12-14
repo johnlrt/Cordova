@@ -53,11 +53,11 @@ func markRecoveredUsage(st store.Store, requestID, status string, zeroCharge boo
 }
 
 // RunStartupRecovery performs B7 startup recovery with gateway readiness held false:
-// 1. Fence online node sessions offline and expire/reap active slot leases.
-// 2. Scan active request metadata and idempotently refund only orphan reservations,
-//    never touching already-settled requests or pre-reserve entries.
-// 3. Verify ledger hash-chain continuity, non-negative buckets, and accounting conservation,
-//    latching control:billing fail-closed on any integrity or recovery error.
+//  1. Fence online node sessions offline and expire/reap active slot leases.
+//  2. Scan active request metadata and idempotently refund only orphan reservations,
+//     never touching already-settled requests or pre-reserve entries.
+//  3. Verify ledger hash-chain continuity, non-negative buckets, and accounting conservation,
+//     latching control:billing fail-closed on any integrity or recovery error.
 func RunStartupRecovery(ctx context.Context, st store.Store, rtr *router.Router) (*Report, error) {
 	rep := &Report{}
 

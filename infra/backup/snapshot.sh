@@ -108,10 +108,59 @@ PY
 ARCHIVE_PLAIN="$WORK_DIR/cordova-snapshot-${TS}.tar.gz"
 tar -C "$BUNDLE_DIR" -czf "$ARCHIVE_PLAIN" .
 
-if command -v restic >/dev/null 2>&1 && [ -n "${RESTIC_REPOSITORY:-}" ]; then
-  restic backup "$BUNDLE_DIR" --tag "cordova-${TS}"
-  restic check
-  echo "PASS: encrypted off-host snapshot stored via restic ($TS)"
+RESTIC_IMAGE="${RESTIC_IMAGE:-restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a}"
+
+run_restic_snapshot() {
+  if command -v restic >/dev/null 2>&1; then
+    restic "$@"
+    return
+  fi
+  local -a docker_args=(
+    run --rm
+    --user "$(id -u):$(id -g)"
+    -e HOME=/tmp
+    -e RESTIC_CACHE_DIR=/tmp/restic-cache
+    -v "$BUNDLE_DIR:/bundle:ro"
+  )
+  if [[ "$RESTIC_REPOSITORY" != *:* ]]; then
+    mkdir -p "$RESTIC_REPOSITORY"
+    local repo_abs
+    repo_abs="$(cd "$RESTIC_REPOSITORY" && pwd)"
+    docker_args+=(-v "$repo_abs:/repo:rw" -e "RESTIC_REPOSITORY=/repo")
+  else
+    docker_args+=(-e "RESTIC_REPOSITORY=$RESTIC_REPOSITORY")
+  fi
+  if [ -n "${RESTIC_PASSWORD_FILE:-}" ] && [ -f "$RESTIC_PASSWORD_FILE" ]; then
+    local pass_abs
+    pass_abs="$(cd "$(dirname "$RESTIC_PASSWORD_FILE")" && pwd)/$(basename "$RESTIC_PASSWORD_FILE")"
+    docker_args+=(-v "$pass_abs:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
+  else
+    docker_args+=(-e "RESTIC_PASSWORD=${RESTIC_PASSWORD:-${BACKUP_ENC_PASSPHRASE:-cordova-drill-dev-passphrase}}")
+  fi
+  for env_key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REST_USERNAME RESTIC_REST_PASSWORD; do
+    if [ -n "${!env_key:-}" ]; then
+      docker_args+=(-e "$env_key=${!env_key}")
+    fi
+  done
+  docker "${docker_args[@]}" "$RESTIC_IMAGE" "$@"
+}
+
+if [ -n "${RESTIC_REPOSITORY:-}" ] && { command -v restic >/dev/null 2>&1 || command -v docker >/dev/null 2>&1; }; then
+  if command -v restic >/dev/null 2>&1; then
+    RESTIC_MODE="host"
+    BACKUP_SRC="$BUNDLE_DIR"
+  else
+    RESTIC_MODE="docker:$RESTIC_IMAGE"
+    BACKUP_SRC="/bundle"
+  fi
+  if [ "${RESTIC_AUTO_INIT:-0}" = "1" ]; then
+    if ! run_restic_snapshot cat config >/dev/null 2>&1; then
+      run_restic_snapshot init >/dev/null
+    fi
+  fi
+  run_restic_snapshot backup "$BACKUP_SRC" --tag "cordova-${TS}" >/dev/null
+  run_restic_snapshot check >/dev/null
+  echo "PASS: encrypted off-host snapshot stored via restic ($RESTIC_MODE, tag=cordova-${TS}, ledger_entries=${LEDGER_COUNT:-0}, head=${LEDGER_HEAD:-genesis})"
   exit 0
 fi
 

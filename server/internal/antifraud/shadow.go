@@ -17,26 +17,26 @@ import (
 )
 
 const (
-	DefaultShadowSampleRate = 0.01 // 1% dispatch-time verification sampling per PLAN/A11
+	DefaultShadowSampleRate = 0.01                       // 1% dispatch-time verification sampling per PLAN/A11
 	DefaultSeedBudget       = types.Money(1_000_000_000) // 1e9 piconero seed per A19
 	RevenueBudgetRatio      = 0.05                       // 5% platform equity revenue allocation
 )
 
 var (
-	ErrNoForeignOwner   = errors.New("no foreign owner node available for shadow sample")
-	ErrBudgetExhausted  = errors.New("a19 shadow verification budget exhausted")
+	ErrNoForeignOwner  = errors.New("no foreign owner node available for shadow sample")
+	ErrBudgetExhausted = errors.New("a19 shadow verification budget exhausted")
 )
 
 type ShadowRunnerFunc func(ctx context.Context, targetNodeID, leaseID string) (shadowOutput string, outTokens int, elapsed time.Duration, viaTor bool, err error)
 
 type ShadowOutcome struct {
-	Sampled             bool
-	PaidPiconero        types.Money
-	Plausible           bool
-	SuspiciousMismatch  bool
-	ShortfallReason     string
-	ForeignNodeID       string
-	ForeignOwnerID      string
+	Sampled            bool
+	PaidPiconero       types.Money
+	Plausible          bool
+	SuspiciousMismatch bool
+	ShortfallReason    string
+	ForeignNodeID      string
+	ForeignOwnerID     string
 }
 
 type ShadowSampler struct {

@@ -30,9 +30,67 @@ trap cleanup EXIT
 
 mkdir -p "$TARGET_DIR"
 
-if [[ "$SNAP_INPUT" == restic:* ]] && command -v restic >/dev/null 2>&1; then
+RESTIC_IMAGE="${RESTIC_IMAGE:-restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a}"
+
+run_restic_restore() {
+  local restic_out="$1"
+  shift
+  if command -v restic >/dev/null 2>&1; then
+    restic "$@"
+    return
+  fi
+  local -a docker_args=(
+    run --rm
+    --user "$(id -u):$(id -g)"
+    -e HOME=/tmp
+    -e RESTIC_CACHE_DIR=/tmp/restic-cache
+    -v "$restic_out:/restore:rw"
+  )
+  if [[ "$RESTIC_REPOSITORY" != *:* ]]; then
+    local repo_abs
+    repo_abs="$(cd "$RESTIC_REPOSITORY" && pwd)"
+    docker_args+=(-v "$repo_abs:/repo:rw" -e "RESTIC_REPOSITORY=/repo")
+  else
+    docker_args+=(-e "RESTIC_REPOSITORY=$RESTIC_REPOSITORY")
+  fi
+  if [ -n "${RESTIC_PASSWORD_FILE:-}" ] && [ -f "$RESTIC_PASSWORD_FILE" ]; then
+    local pass_abs
+    pass_abs="$(cd "$(dirname "$RESTIC_PASSWORD_FILE")" && pwd)/$(basename "$RESTIC_PASSWORD_FILE")"
+    docker_args+=(-v "$pass_abs:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
+  else
+    docker_args+=(-e "RESTIC_PASSWORD=${RESTIC_PASSWORD:-${BACKUP_ENC_PASSPHRASE:-cordova-drill-dev-passphrase}}")
+  fi
+  for env_key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REST_USERNAME RESTIC_REST_PASSWORD; do
+    if [ -n "${!env_key:-}" ]; then
+      docker_args+=(-e "$env_key=${!env_key}")
+    fi
+  done
+  docker "${docker_args[@]}" "$RESTIC_IMAGE" "$@"
+}
+
+if [[ "$SNAP_INPUT" == restic:* ]]; then
+  if [ -z "${RESTIC_REPOSITORY:-}" ]; then
+    echo "FAIL: RESTIC_REPOSITORY must be set for restic:* restore" >&2
+    exit 1
+  fi
+  if ! command -v restic >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+    echo "FAIL: neither restic nor docker available for restic:* restore" >&2
+    exit 1
+  fi
   SNAP_ID="${SNAP_INPUT#restic:}"
-  restic restore "$SNAP_ID" --target "$TARGET_DIR"
+  RESTIC_OUT="$WORK_DIR/restic-out"
+  mkdir -p "$RESTIC_OUT"
+  if command -v restic >/dev/null 2>&1; then
+    run_restic_restore "$RESTIC_OUT" restore "$SNAP_ID" --target "$RESTIC_OUT" >/dev/null
+  else
+    run_restic_restore "$RESTIC_OUT" restore "$SNAP_ID" --target "/restore" >/dev/null
+  fi
+  MANIFEST_PATH="$(find "$RESTIC_OUT" -type f -name manifest.json | head -n1)"
+  if [ -z "$MANIFEST_PATH" ]; then
+    echo "FAIL: manifest.json not found in restored restic snapshot ($SNAP_ID)" >&2
+    exit 1
+  fi
+  cp -a "$(dirname "$MANIFEST_PATH")/." "$TARGET_DIR/"
 else
   ENC_PASS="${BACKUP_ENC_PASSPHRASE:-${RESTIC_PASSWORD:-cordova-drill-dev-passphrase}}"
   printf '%s' "$ENC_PASS" > "$WORK_DIR/pass"

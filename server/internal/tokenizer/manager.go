@@ -613,7 +613,7 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 		"--cache-reuse", "0",
 		"--no-webui",
 	}
-	cmd := exec.Command(mm.llamaBin, args...)
+	cmd := exec.Command(mm.llamaBin, args...) // #nosec G204,G702 -- operator-pinned SHA-256 verified llama-server binary and GGUF
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	configureChildProcAttr(cmd)
@@ -666,14 +666,14 @@ func (mm *managedModel) applyTemplate(ctx context.Context, proc *childProc, mess
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proc.baseURL+"/apply-template", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proc.baseURL+"/apply-template", bytes.NewReader(body)) // #nosec G704 -- loopback-only managed llama-server child process (127.0.0.1)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+proc.apiKey)
 
-	resp, err := mm.client.Do(req)
+	resp, err := mm.client.Do(req) // #nosec G704 -- loopback-only managed llama-server child process (127.0.0.1)
 	if err != nil {
 		return "", err
 	}
@@ -704,14 +704,14 @@ func (mm *managedModel) tokenize(ctx context.Context, proc *childProc, content s
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proc.baseURL+"/tokenize", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proc.baseURL+"/tokenize", bytes.NewReader(body)) // #nosec G704 -- loopback-only managed llama-server child process (127.0.0.1)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+proc.apiKey)
 
-	resp, err := mm.client.Do(req)
+	resp, err := mm.client.Do(req) // #nosec G704 -- loopback-only managed llama-server child process (127.0.0.1)
 	if err != nil {
 		return nil, err
 	}
@@ -731,12 +731,12 @@ func (mm *managedModel) tokenize(ctx context.Context, proc *childProc, content s
 
 func (mm *managedModel) eraseSlot(ctx context.Context, proc *childProc, slotID int) error {
 	url := fmt.Sprintf("%s/slots/%d?action=erase", proc.baseURL, slotID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil) // #nosec G704 -- loopback-only managed llama-server child process (127.0.0.1)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+proc.apiKey)
-	resp, err := mm.client.Do(req)
+	resp, err := mm.client.Do(req) // #nosec G704 -- loopback-only managed llama-server child process (127.0.0.1)
 	if err != nil {
 		return err
 	}

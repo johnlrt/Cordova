@@ -17,11 +17,11 @@ import (
 const DefaultHoldDuration = 7 * 24 * time.Hour
 
 type HoldSummary struct {
-	NodeID               string
-	OwnerAccountID       string
-	MovedBackToPending   types.Money
+	NodeID                 string
+	OwnerAccountID         string
+	MovedBackToPending     types.Money
 	CancelledQueuedPayouts int
-	HoldUntil            time.Time
+	HoldUntil              time.Time
 }
 
 // QuarantineAndHoldNode immediately quarantines nodeID (Status="quarantined", Rank=0) bypassing Kafka delay,

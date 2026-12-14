@@ -9,31 +9,31 @@ import (
 // Metrics holds content-free operational counters and gauges exposed in Prometheus text format (B10 / I7).
 // Never attach prompt content, account IDs, key IDs, or request IDs as metric labels.
 type Metrics struct {
-	RequestsTotal                atomic.Int64
-	RequestsSettled              atomic.Int64
-	RequestsFailed               atomic.Int64
-	Requests5xx                  atomic.Int64
-	TokensInputTotal             atomic.Int64
-	TokensOutputTotal            atomic.Int64
-	ReservationsActive           atomic.Int64
-	UncertainWritesTotal         atomic.Int64
-	LeasesActive                 atomic.Int64
-	ActiveNodes                  atomic.Int64
-	LedgerEntries                atomic.Int64
-	TokenizerLatencyMS           atomic.Int64
-	TokenizerQueueDepth          atomic.Int64
-	CanaryFailuresTotal          atomic.Int64
-	ShadowSamplesTotal           atomic.Int64
-	OutboxLag                    atomic.Int64
-	DepositLagBlocks             atomic.Int64
-	PayoutsQueued                atomic.Int64
-	PayoutsPrepared              atomic.Int64
-	PayoutsUnknown               atomic.Int64
-	ReconciliationDiffPiconero   atomic.Int64
-	BackupAgeSeconds             atomic.Int64
-	CircuitBillingClosed         atomic.Int64
-	CircuitPayoutsClosed         atomic.Int64
-	CircuitInferenceClosed       atomic.Int64
+	RequestsTotal              atomic.Int64
+	RequestsSettled            atomic.Int64
+	RequestsFailed             atomic.Int64
+	Requests5xx                atomic.Int64
+	TokensInputTotal           atomic.Int64
+	TokensOutputTotal          atomic.Int64
+	ReservationsActive         atomic.Int64
+	UncertainWritesTotal       atomic.Int64
+	LeasesActive               atomic.Int64
+	ActiveNodes                atomic.Int64
+	LedgerEntries              atomic.Int64
+	TokenizerLatencyMS         atomic.Int64
+	TokenizerQueueDepth        atomic.Int64
+	CanaryFailuresTotal        atomic.Int64
+	ShadowSamplesTotal         atomic.Int64
+	OutboxLag                  atomic.Int64
+	DepositLagBlocks           atomic.Int64
+	PayoutsQueued              atomic.Int64
+	PayoutsPrepared            atomic.Int64
+	PayoutsUnknown             atomic.Int64
+	ReconciliationDiffPiconero atomic.Int64
+	BackupAgeSeconds           atomic.Int64
+	CircuitBillingClosed       atomic.Int64
+	CircuitPayoutsClosed       atomic.Int64
+	CircuitInferenceClosed     atomic.Int64
 }
 
 func (m *Metrics) Handler() http.Handler {

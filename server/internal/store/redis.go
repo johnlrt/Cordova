@@ -148,34 +148,34 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 	t := newEmptyTx()
 
 	var (
-		metaCmd        *redis.MapStringStringCmd
-		ctlBillCmd     *redis.StringCmd
-		ctlPayoutCmd   *redis.StringCmd
-		ctlInfCmd      *redis.StringCmd
-		accIdxCmd      *redis.StringSliceCmd
-		userIdxCmd     *redis.MapStringStringCmd
-		sessIdxCmd     *redis.StringSliceCmd
-		stepupIdxCmd   *redis.StringSliceCmd
-		ticketIdxCmd   *redis.StringSliceCmd
-		totpCmd        *redis.MapStringStringCmd
-		keyIdxCmd      *redis.StringSliceCmd
-		keyHashCmd     *redis.MapStringStringCmd
-		enrIdxCmd      *redis.StringSliceCmd
-		ucodeCmd       *redis.MapStringStringCmd
-		dcodeCmd       *redis.MapStringStringCmd
-		nodeIdxCmd     *redis.StringSliceCmd
-		nonceIdxCmd    *redis.StringSliceCmd
-		jtiCmd         *redis.MapStringStringCmd
-		reqIdxCmd      *redis.StringSliceCmd
-		reqActiveCmd   *redis.MapStringStringCmd
-		idemIdxCmd     *redis.StringSliceCmd
-		depIdxCmd      *redis.StringSliceCmd
-		payIdxCmd      *redis.StringSliceCmd
-		lotIdxCmd      *redis.StringSliceCmd
-		liveIdxCmd     *redis.StringSliceCmd
-		resRevCmd      *redis.MapStringStringCmd
-		platCmd        *redis.MapStringStringCmd
-		ledgerCmd      *redis.XMessageSliceCmd
+		metaCmd      *redis.MapStringStringCmd
+		ctlBillCmd   *redis.StringCmd
+		ctlPayoutCmd *redis.StringCmd
+		ctlInfCmd    *redis.StringCmd
+		accIdxCmd    *redis.StringSliceCmd
+		userIdxCmd   *redis.MapStringStringCmd
+		sessIdxCmd   *redis.StringSliceCmd
+		stepupIdxCmd *redis.StringSliceCmd
+		ticketIdxCmd *redis.StringSliceCmd
+		totpCmd      *redis.MapStringStringCmd
+		keyIdxCmd    *redis.StringSliceCmd
+		keyHashCmd   *redis.MapStringStringCmd
+		enrIdxCmd    *redis.StringSliceCmd
+		ucodeCmd     *redis.MapStringStringCmd
+		dcodeCmd     *redis.MapStringStringCmd
+		nodeIdxCmd   *redis.StringSliceCmd
+		nonceIdxCmd  *redis.StringSliceCmd
+		jtiCmd       *redis.MapStringStringCmd
+		reqIdxCmd    *redis.StringSliceCmd
+		reqActiveCmd *redis.MapStringStringCmd
+		idemIdxCmd   *redis.StringSliceCmd
+		depIdxCmd    *redis.StringSliceCmd
+		payIdxCmd    *redis.StringSliceCmd
+		lotIdxCmd    *redis.StringSliceCmd
+		liveIdxCmd   *redis.StringSliceCmd
+		resRevCmd    *redis.MapStringStringCmd
+		platCmd      *redis.MapStringStringCmd
+		ledgerCmd    *redis.XMessageSliceCmd
 	)
 
 	_, err := cmdable.Pipelined(ctx, func(pipe redis.Pipeliner) error {

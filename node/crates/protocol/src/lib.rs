@@ -213,6 +213,8 @@ mod tests {
 
     #[test]
     fn test_fuzz_regression_corpus() {
+        let deep_arr = "[".repeat(10_000);
+        let deep_obj = "{\"a\":".repeat(5_000);
         let samples = [
             "",
             "{}",
@@ -221,6 +223,8 @@ mod tests {
             r#"{"v":1,"type":"evil.unknown","message_id":"1","request_id":null,"session_id":null,"seq":1,"sent_at":"x","payload":{},"error":null}"#,
             r#"{"v":1,"type":"welcome","message_id":"1","request_id":null,"session_id":null,"seq":0,"sent_at":"x","payload":{},"error":null}"#,
             r#"{"v":1,"type":"welcome","message_id":"1","request_id":null,"session_id":null,"seq":1,"sent_at":"x","payload":[],"error":null}"#,
+            deep_arr.as_str(),
+            deep_obj.as_str(),
         ];
         for s in samples {
             assert!(parse_and_validate_frame(s, None, 0).is_err());

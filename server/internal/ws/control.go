@@ -479,4 +479,3 @@ func (h *Hub) DisconnectNode(nodeID, reason string) {
 		nc.close(4001, reason)
 	}
 }
-

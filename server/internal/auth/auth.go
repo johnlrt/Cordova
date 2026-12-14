@@ -6,7 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- RFC 6238 TOTP requires HMAC-SHA1
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +50,7 @@ type Config struct {
 // ReadSecretEnv reads an environment secret from ENV_NAME or ENV_NAME_FILE.
 func ReadSecretEnv(key string) (string, error) {
 	if p := strings.TrimSpace(os.Getenv(key + "_FILE")); p != "" {
-		b, err := os.ReadFile(p)
+		b, err := os.ReadFile(filepath.Clean(p)) // #nosec G703 -- operator-configured secret file path from *_FILE env
 		if err != nil {
 			return "", fmt.Errorf("read %s_FILE (%s): %w", key, p, err)
 		}
@@ -262,10 +263,11 @@ func VerifyPassword(pw, stored string) bool {
 		}
 		salt, err1 := base64.RawStdEncoding.DecodeString(parts[4])
 		want, err2 := base64.RawStdEncoding.DecodeString(parts[5])
-		if err1 != nil || err2 != nil || len(salt) == 0 || len(want) == 0 {
+		keyLen := len(want)
+		if err1 != nil || err2 != nil || len(salt) == 0 || keyLen <= 0 || keyLen > 1024 {
 			return false
 		}
-		dk := argon2.IDKey([]byte(pw), salt, tm, mem, uint8(thr), uint32(len(want)))
+		dk := argon2.IDKey([]byte(pw), salt, tm, mem, uint8(thr), uint32(keyLen)) // #nosec G115 -- keyLen explicitly bounded to [1, 1024] above
 		return subtle.ConstantTimeCompare(dk, want) == 1
 	}
 
@@ -410,7 +412,11 @@ func TOTPCode(secretBase32 string, at time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	counter := uint64(at.Unix() / 30)
+	unixSec := at.Unix()
+	if unixSec < 0 {
+		unixSec = 0
+	}
+	counter := uint64(unixSec / 30)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], counter)
 	mac := hmac.New(sha1.New, key)
