@@ -96,3 +96,19 @@ Recorded in [`contracts/versions.lock.json`](../contracts/versions.lock.json):
 ### Honest `unavailable` Capabilities on Local VM (from `make release-gate`)
 - **CI-only packaging & signing CLIs:** `cosign`, `syft` (wired into SHA-pinned GitHub Actions workflows, not run locally in this VM).
 - **External infrastructure & hardware:** live synced Monero stagenet daemon (`MONERO_STAGENET_RPC`), live Qwen2.5-1.5B GGUF weights / `llama-server` / GPU hardware (`CORDOVA_LIVE_GGUF`), Windows x86_64 / macOS / Linux aarch64 release runners, and full `3600s` sustained pilot soak (shortened `15s` soak executed by default via `LOAD_DURATION=15s`).
+
+---
+
+## Follow-up Verification — Windows Client Environment (2026-12-14)
+
+This supplemental check ran against checkout `dc4d705` on a Windows host, not the Linux VM described by the original qualification. The existing Linux VM results above are prior recorded results and were not repeated in this session.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Frontend install, Svelte diagnostics, lint, unit tests, build & npm audit | `passed` | `npm ci` installed 180 packages and reported 0 vulnerabilities; `npm run check` reported 0 errors and 0 warnings; ESLint passed; Vitest passed `5/5` files and `12/12` tests; `npm run build` passed and externalized one inline script; `npm audit --audit-level=high` reported 0 vulnerabilities. |
+| Playwright browser installation and matrix discovery | `passed` (install/list only) | Playwright Chromium, Firefox and WebKit browser binaries installed. `npm run test:browser -- --list` found 12 tests across the three projects. Browser E2E tests were not run because this host has no working Docker daemon or `make` to launch the product stack. |
+| Production Compose configuration | `passed` | `docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops config` exited 0. `KAFKA_SASL_USER`, `KAFKA_SASL_PASSWORD`, `KAFKA_SASL_PASSWORD_FILE`, and `KAFKA_TLS_CA` are environment references in `server`, `event-publisher`, `ranker`, and `projections`; local rendered values were empty because the corresponding shell variables were unset. No secret values are hardcoded in `compose.prod.yaml`. |
+| `make restore-drill`, `make test-product`, `make release-gate` | `unavailable` | `make` is not installed; Docker client cannot connect to the Linux engine; Go and Rust toolchains are absent. The WSL launch also failed with `Wsl/Service/ACCESS_DENIED`, so Linux scripts could not be run from this host. |
+| CI/audit scanner parity | `unavailable` (host tools) | `shellcheck`, `actionlint`, `gosec`, `govulncheck`, `cargo`/`cargo-audit` are not installed. Docker-based `hadolint` and `trivy fs` could not run because the Docker daemon is unavailable. `npm audit` passed with 0 vulnerabilities. |
+
+The Windows check confirms the frontend configuration warning cleanup and Compose interpolation. It does not qualify the Linux-only release gate, real-restic restore drill, Docker-backed cross-browser product suite, or local scanner parity.
