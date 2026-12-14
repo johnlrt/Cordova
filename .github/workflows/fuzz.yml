@@ -33,5 +33,5 @@ jobs:
         run: |
           FUZZ_TIME="60"
           if [ "${{ github.event_name }}" = "schedule" ]; then FUZZ_TIME="1800"; fi
-          cargo install cargo-fuzz --version 0.12.0 --locked
+          cargo install cargo-fuzz --version 0.13.2 --locked
           (cd node && cargo +nightly fuzz run envelope_parser -- -max_total_time="$FUZZ_TIME")

@@ -10,6 +10,14 @@ cleanup() {
   local rc=$?
   docker rm -f "$NGINX_NAME" >/dev/null 2>&1 || true
   kill "${SRV_PID:-}" "${NODE_PID:-}" 2>/dev/null || true
+  if [ "$rc" -ne 0 ]; then
+    for logf in "$TMP/server.log" "$TMP/node.log" "$TMP/login.log"; do
+      if [ -s "$logf" ]; then
+        echo "=== $(basename "$logf") ===" >&2
+        cat "$logf" >&2 || true
+      fi
+    done
+  fi
   rm -rf "$TMP"
   exit "$rc"
 }

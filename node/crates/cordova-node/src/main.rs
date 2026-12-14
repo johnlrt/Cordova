@@ -433,7 +433,7 @@ mod tests {
             model_ids: vec!["cordova-chat-small-v1".into()],
             token_delay_ms: 0,
         };
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         bk.generate(
             backend::InferenceRequest {
                 model_id: "cordova-chat-small-v1".into(),
@@ -450,10 +450,14 @@ mod tests {
         .unwrap();
 
         let mut out = String::new();
+        let mut chunks = 0usize;
         let mut done = false;
         while let Some(c) = rx.recv().await {
             match c {
-                backend::BackendChunk::Delta(t) => out.push_str(&t),
+                backend::BackendChunk::Delta(t) => {
+                    out.push_str(&t);
+                    chunks += 1;
+                }
                 backend::BackendChunk::Done { .. } => {
                     done = true;
                     break;
@@ -462,7 +466,8 @@ mod tests {
             }
         }
         assert!(done);
-        assert!(out.contains("Cordova"));
+        assert_eq!(out, "Hello from Cordova Rust node (cordova-chat-small-v1)!");
+        assert_eq!(chunks, out.chars().count().div_ceil(4));
     }
 
     #[tokio::test]

@@ -74,18 +74,11 @@ impl InferenceBackend for MockBackend {
     }
 
     async fn generate(&self, req: InferenceRequest, tx: mpsc::Sender<BackendChunk>) -> Result<()> {
-        let words = [
-            "Hello",
-            " from",
-            " Cordova",
-            " Rust",
-            " node",
-            " (",
-            &req.model_id,
-            ")!",
-        ];
-        for w in words {
-            if tx.send(BackendChunk::Delta(w.to_string())).await.is_err() {
+        let full = format!("Hello from Cordova Rust node ({})!", req.model_id);
+        let chars: Vec<char> = full.chars().collect();
+        for chunk in chars.chunks(4) {
+            let delta: String = chunk.iter().collect();
+            if tx.send(BackendChunk::Delta(delta)).await.is_err() {
                 return Ok(());
             }
             if self.token_delay_ms > 0 {
