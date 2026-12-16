@@ -15,5 +15,5 @@ route:
 receivers:
   - name: cordova-ops-webhook
     webhook_configs:
-      - url: "${ALERTMANAGER_WEBHOOK_URL:-http://127.0.0.1:19999/alerts}"
+      - url: "http://alertmanager-webhook:8080/alerts"
         send_resolved: true

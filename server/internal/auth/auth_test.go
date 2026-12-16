@@ -1,9 +1,11 @@
 package auth_test
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -145,5 +147,40 @@ func TestEncryptDecryptNodeSecret(t *testing.T) {
 	}
 	if _, err := cfg2.DecryptNodeSecret(enc1); err == nil {
 		t.Fatal("expected decryption with wrong master key to fail")
+	}
+}
+
+func TestArgonConcurrencySemaphoreSaturation(t *testing.T) {
+	releases := make([]func(), 0, auth.DefaultArgonMaxConcurrent)
+	for i := 0; i < auth.DefaultArgonMaxConcurrent; i++ {
+		rel, err := auth.AcquireArgonSlot(context.Background())
+		if err != nil {
+			t.Fatalf("acquire slot %d: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+	t.Cleanup(func() {
+		for _, rel := range releases {
+			rel()
+		}
+	})
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, err := auth.HashPasswordCtx(shortCtx, "correcthorsebatterystaple"); !errors.Is(err, auth.ErrPasswordHashBusy) {
+		t.Fatalf("expected ErrPasswordHashBusy when saturated, got %v", err)
+	}
+	if err := auth.DummyVerifyPasswordCtx(shortCtx, "wrong"); !errors.Is(err, auth.ErrPasswordHashBusy) {
+		t.Fatalf("expected ErrPasswordHashBusy for DummyVerifyPasswordCtx when saturated, got %v", err)
+	}
+
+	releases[0]()
+	h, err := auth.HashPasswordCtx(context.Background(), "correcthorsebatterystaple")
+	if err != nil {
+		t.Fatalf("expected hashing to succeed after slot release: %v", err)
+	}
+	ok, err := auth.VerifyPasswordCtx(context.Background(), "correcthorsebatterystaple", h)
+	if err != nil || !ok {
+		t.Fatalf("expected verify after slot release, ok=%v err=%v", ok, err)
 	}
 }

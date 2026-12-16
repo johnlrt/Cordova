@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/johnlrt/deliciouscow/server/internal/ledger"
+	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/router"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
@@ -45,6 +46,7 @@ type ShadowSampler struct {
 	ShortfallNoForeignOwner atomic.Int64
 	ShortfallBudget         atomic.Int64
 	SamplesPaid             atomic.Int64
+	Metrics                 *observability.Metrics
 }
 
 func NewShadowSampler(rate float64) *ShadowSampler {
@@ -159,11 +161,29 @@ func (s *ShadowSampler) Execute(
 	if st != nil {
 		now = st.Now().UTC()
 	}
-	if _, err := ledger.ExecPayShadow(ctx, st, "shadow:"+requestID, claim.OwnerAccountID, requestID, shadowCredit, now); err != nil {
+	applied, err := ledger.ExecPayShadow(ctx, st, "shadow:"+requestID, claim.OwnerAccountID, requestID, shadowCredit, now)
+	if err != nil {
 		return out, err
+	}
+	if applied && shadowCredit > 0 {
+		if rErr := store.RecordEarningLot(ctx, st, &store.EarningLot{
+			ID:             "shadow:" + requestID,
+			SettlementID:   "shadow:" + requestID,
+			NodeID:         claim.NodeID,
+			OwnerAccountID: claim.OwnerAccountID,
+			AmountPiconero: shadowCredit,
+			Status:         "pending",
+			MaturesAt:      now.Add(24 * time.Hour),
+			CreatedAt:      now,
+		}); rErr != nil {
+			return out, rErr
+		}
 	}
 	out.PaidPiconero = shadowCredit
 	s.SamplesPaid.Add(1)
+	if s.Metrics != nil {
+		s.Metrics.ShadowSamplesTotal.Add(1)
+	}
 
 	plaus, suspicious := ComparePlausibility(primaryOutput, shadowOutput, elapsed, viaTor)
 	out.Plausible = plaus

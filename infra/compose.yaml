@@ -1,6 +1,7 @@
 services:
   nginx:
     image: nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591
+    user: "101:101"
     ports:
       - "127.0.0.1:8443:8443"
     volumes:
@@ -38,6 +39,7 @@ services:
     build:
       context: ..
       dockerfile: infra/Dockerfile.frontend
+    user: "101:101"
     read_only: true
     tmpfs:
       - /var/cache/nginx:mode=1777
@@ -84,12 +86,14 @@ services:
       KAFKA_BROKERS: "kafka:9092"
       TOKENIZER_URL: "http://tokenizer:8090"
       TOKENIZER_SECRET: "${TOKENIZER_SECRET:-}"
+      CATALOG_VERSION: "${CATALOG_VERSION:-00000000-0000-4000-8000-000000000001}"
       TOKENIZER_MODEL_PINS_FILE: "${TOKENIZER_MODEL_PINS_FILE:-}"
       API_KEY_PEPPER: "${API_KEY_PEPPER:-}"
       NODE_SECRET_MASTER_KEY: "${NODE_SECRET_MASTER_KEY:-}"
       MONERO_NETWORK: "${MONERO_NETWORK:-stagenet}"
       DEV_MODE: "${DEV_MODE:-0}"
       DEV_INSECURE_COOKIES: "${DEV_INSECURE_COOKIES:-0}"
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128}"
       STATIC_DIR: "/app/frontend-build"
     depends_on:
       redis:
@@ -163,7 +167,7 @@ services:
       REDIS_ADDR: "redis:6379"
       MONERO_WALLET_RPC: "http://monero-wallet-rpc:18082"
       MONERO_WALLET_RPC_USER: "${MONERO_WALLET_RPC_USER:-cordova}"
-      MONERO_WALLET_RPC_PASS: "${MONERO_WALLET_RPC_PASS:-change-me-dev-rpc-pass}"
+      MONERO_WALLET_RPC_PASS: "${MONERO_WALLET_RPC_PASS:-}"
       PAYMENTS_METADATA_KEY_HEX: "${PAYMENTS_METADATA_KEY_HEX:-}"
       PAYMENTS_LOCK_FILE: "/tmp/cordova-payments.lock"
       MONERO_NETWORK: "${MONERO_NETWORK:-stagenet}"
@@ -172,6 +176,11 @@ services:
         condition: service_healthy
       monero-wallet-rpc:
         condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9091/metrics >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
     networks:
       - data
       - wallet-rpc
@@ -203,6 +212,11 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f cordova-ranker >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
     networks:
       - data
       - events
@@ -233,6 +247,11 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f cordova-event-publisher >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
     networks:
       - data
       - events
@@ -263,12 +282,18 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f cordova-projections >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
     networks:
       - data
       - events
 
   redis:
     image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    user: "999:999"
     command: ["redis-server", "/etc/redis/redis.conf"]
     read_only: true
     tmpfs:
@@ -295,6 +320,7 @@ services:
 
   kafka:
     image: apache/kafka:4.0.0@sha256:3f7b939115cd4872e9cee9369d80bd69712fde55f9902f46d793f64848dedc75
+    user: "1000:1000"
     read_only: true
     tmpfs:
       - /tmp:mode=1777
@@ -333,6 +359,7 @@ services:
 
   monero-wallet-rpc:
     image: ghcr.io/sethforprivacy/simple-monero-wallet-rpc:v0.18.3.4@sha256:b139e87dafffbba91ff60a9dd56fe03279a37d6af5352a668cfe37d718304b97
+    user: "1000:1000"
     profiles: ["payments"]
     cap_drop:
       - ALL
@@ -349,18 +376,24 @@ services:
       - "--rpc-bind-ip=0.0.0.0"
       - "--rpc-bind-port=18082"
       - "--confirm-external-bind"
-      - "--rpc-login=${MONERO_WALLET_RPC_USER:-cordova}:${MONERO_WALLET_RPC_PASS:-change-me-dev-rpc-pass}"
+      - "--rpc-login=${MONERO_WALLET_RPC_USER:-cordova}:${MONERO_WALLET_RPC_PASS:-}"
       - "--wallet-dir=/wallet"
     depends_on:
       - monerod
     volumes:
       - monero_wallet:/wallet
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 18082 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
     networks:
       - wallet-rpc
       - chain-rpc
 
   monerod:
     image: ghcr.io/sethforprivacy/simple-monerod:v0.18.3.4@sha256:d0e5c768e38870ccd22a9a07b3ebe4b2d0f12988388bab499cfa45d08273d4b1
+    user: "1000:1000"
     profiles: ["payments"]
     cap_drop:
       - ALL
@@ -379,11 +412,17 @@ services:
       - "--no-igd"
     volumes:
       - monero_chain:/home/monero/.bitmonero
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 18081 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
     networks:
       - chain-rpc
 
   prometheus:
     image: prom/prometheus:v3.2.1@sha256:6927e0919a144aa7616fd0137d4816816d42f6b816de3af269ab065250859a62
+    user: "65534:65534"
     profiles: ["ops"]
     read_only: true
     tmpfs:
@@ -400,11 +439,17 @@ services:
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
     networks:
       - ops
 
   alertmanager:
     image: prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba
+    user: "65534:65534"
     profiles: ["ops"]
     read_only: true
     tmpfs:
@@ -421,11 +466,17 @@ services:
           memory: 128M
     volumes:
       - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9093/-/healthy >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
     networks:
       - ops
 
   backup:
     image: restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a
+    user: "10001:10001"
     profiles: ["ops"]
     read_only: true
     tmpfs:
@@ -445,6 +496,11 @@ services:
       - redis_data:/mnt/redis:ro
       - monero_wallet:/mnt/wallet:ro
       - backup_staging:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "test -x /opt/cordova/backup/snapshot.sh"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
     networks:
       - data
       - wallet-rpc

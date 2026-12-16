@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
+	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 )
 
@@ -50,8 +51,9 @@ type BenchmarkOutcome struct {
 // BenchmarkTracker evaluates C6 capacity/speed benchmarks using server-measured timings & token counts,
 // reserving 20% memory headroom and disqualifying models after 2 consecutive <2 tok/s or >30s TTFT runs.
 type BenchmarkTracker struct {
-	st  store.Store
-	bus events.Bus
+	st      store.Store
+	bus     events.Bus
+	Metrics *observability.Metrics
 
 	mu          sync.Mutex
 	consecFails map[string]int // nodeID:modelID -> consecutive failure count
@@ -126,6 +128,9 @@ func (b *BenchmarkTracker) RecordResult(
 		out.FailureReason = failReason
 		if b.consecFails[key] >= 2 {
 			out.Disqualified = true
+		}
+		if b.Metrics != nil {
+			b.Metrics.CanaryFailuresTotal.Add(1)
 		}
 	} else {
 		b.consecFails[key] = 0

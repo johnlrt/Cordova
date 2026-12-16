@@ -21,6 +21,7 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
+	"github.com/johnlrt/deliciouscow/server/internal/worker"
 	"github.com/johnlrt/deliciouscow/server/internal/ws"
 	"github.com/redis/go-redis/v9"
 )
@@ -275,5 +276,72 @@ func TestForeignOwnerShadowSamplingA19AndQuarantineHolds(t *testing.T) {
 		if err := ledger.VerifyLedgerIntegrity(ctx, st); err != nil {
 			t.Fatalf("store[%d] final integrity failed: %v", idx, err)
 		}
+	}
+}
+
+func TestHoldReleaseReMaturityAndSiblingLotRestoration(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	clk := now
+	st, err := store.NewMemoryStore("", func() time.Time { return clk })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	bus := events.NoopBus{}
+
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["owner1"] = &store.Account{
+			ID:                      "owner1",
+			Username:                "owner1",
+			EarningsPendingPiconero: 30_000,
+			PayoutReservedPiconero:  10_000,
+			BalanceUpdatedAt:        now,
+		}
+		tx.CashHot = 40_000
+		tx.Nodes["n-bad"] = &store.NodeRecord{ID: "n-bad", OwnerAccountID: "owner1", Status: "online"}
+		tx.Nodes["n-good"] = &store.NodeRecord{ID: "n-good", OwnerAccountID: "owner1", Status: "online"}
+		tx.Payouts = append(tx.Payouts, store.PayoutRecord{
+			ID: "pay-1", AccountID: "owner1", AmountPiconero: 10_000, Status: "queued",
+		})
+		tx.EarningLots["lot-bad"] = &store.EarningLot{
+			ID: "lot-bad", SettlementID: "s1", NodeID: "n-bad", OwnerAccountID: "owner1",
+			AmountPiconero: 30_000, Status: "pending", MaturesAt: now.Add(-time.Hour), CreatedAt: now.Add(-25 * time.Hour),
+		}
+		tx.EarningLots["lot-good"] = &store.EarningLot{
+			ID: "lot-good", SettlementID: "s2", NodeID: "n-good", OwnerAccountID: "owner1",
+			AmountPiconero: 10_000, Status: "payout_reserved", PayoutID: "pay-1", MaturesAt: now.Add(-time.Hour), CreatedAt: now.Add(-25 * time.Hour),
+		}
+		return nil
+	})
+
+	// 1. First maturity moves lot-bad (30_000) to available under opID "mature-lot:lot-bad".
+	worker.MaturePendingEarnings(st)
+	bal, _ := ledger.GetBalance(ctx, st, "owner1")
+	if bal.EarningsAvailablePiconero != "30000" || bal.EarningsPendingPiconero != "0" {
+		t.Fatalf("expected 30000 available after first maturity, got %+v", bal)
+	}
+
+	// 2. Quarantining n-bad cancels pay-1 (restoring sibling lot-good to available!) and reverses lot-bad to held.
+	if _, err := antifraud.QuarantineAndHoldNode(ctx, st, nil, nil, bus, "n-bad", "op-1", "fraud", now); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if got := tx.EarningLots["lot-good"].Status; got != "available" {
+			t.Fatalf("sibling node lot-good must be restored to available on batch cancel, got %q", got)
+		}
+		if got := tx.EarningLots["lot-bad"].Status; got != "held" {
+			t.Fatalf("expected lot-bad status held, got %q", got)
+		}
+		return nil
+	})
+
+	// 3. Release hold and run MaturePendingEarnings: HoldGeneration increment must avoid tombstone collision and re-mature lot-bad.
+	if err := antifraud.ReleaseNodeHold(ctx, st, bus, "n-bad", "op-2", "false_positive", now); err != nil {
+		t.Fatal(err)
+	}
+	worker.MaturePendingEarnings(st)
+	balAfter, _ := ledger.GetBalance(ctx, st, "owner1")
+	if balAfter.EarningsPendingPiconero != "0" || balAfter.EarningsAvailablePiconero != "40000" {
+		t.Fatalf("expected released lot-bad to re-mature cleanly (avail=40000, pending=0), got %+v", balAfter)
 	}
 }

@@ -14,7 +14,7 @@ import (
 
 func TestConfigureTokenizerModes(t *testing.T) {
 	// 1. Default dev/mock mode (no TOKENIZER_URL, no pins): SimpleEstimator, non-billable
-	tok, count, err := configureTokenizer("", "", "v1-m1", "")
+	tok, count, err := configureTokenizer("", "", defaultCatalogVersion, "")
 	if err != nil {
 		t.Fatalf("default mode failed: %v", err)
 	}
@@ -34,7 +34,7 @@ func TestConfigureTokenizerModes(t *testing.T) {
 	if err := os.WriteFile(pinsPath, []byte(`{"models":[{"model_id":"llama-3-8b-instruct","tokenizer_sha256":"`+tokHash+`","template_sha256":"`+tplHash+`"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := configureTokenizer("", "", "v1-m1", pinsPath); err == nil {
+	if _, _, err := configureTokenizer("", "", defaultCatalogVersion, pinsPath); err == nil {
 		t.Fatal("expected error when TOKENIZER_MODEL_PINS_FILE is set without TOKENIZER_URL")
 	}
 
@@ -43,7 +43,7 @@ func TestConfigureTokenizerModes(t *testing.T) {
 	if err := os.WriteFile(badPath, []byte(`{"models":[{"model_id":"m","tokenizer_sha256":"bad","template_sha256":"bad"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := configureTokenizer("http://127.0.0.1:8090", "sec", "v1-m1", badPath); err == nil {
+	if _, _, err := configureTokenizer("http://127.0.0.1:8090", "sec", defaultCatalogVersion, badPath); err == nil {
 		t.Fatal("expected error for malformed pins file")
 	}
 
@@ -59,7 +59,7 @@ func TestConfigureTokenizerModes(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	tok, count, err = configureTokenizer(ts.URL, "sec", "v1-m1", pinsPath)
+	tok, count, err = configureTokenizer(ts.URL, "sec", defaultCatalogVersion, pinsPath)
 	if err != nil {
 		t.Fatalf("valid pins config failed: %v", err)
 	}
@@ -77,5 +77,51 @@ func TestConfigureTokenizerModes(t *testing.T) {
 	prep, err = tokenizer.PrepareInput(tok, "llama-3-8b-instruct", []tokenizer.ChatMessage{{Role: "user", Content: "hi"}})
 	if err != nil || prep.Verified {
 		t.Fatalf("expected Verified=false for tokenizer mismatch, got %+v err=%v", prep, err)
+	}
+}
+
+func TestValidateStartupConfigFailClosed(t *testing.T) {
+	validProd := startupConfig{
+		DevMode:         false,
+		InsecureCookies: false,
+		MoneroNetwork:   "mainnet",
+		PublicOrigin:    "https://cordova.example.invalid",
+		RedisAddr:       "redis:6379",
+		TokenizerURL:    "http://tokenizer:8090",
+		TokenizerSecret: "tokenizer-secret",
+		CatalogVersion:  defaultCatalogVersion,
+	}
+	if err := validateStartupConfig(validProd); err != nil {
+		t.Fatalf("expected valid prod config to pass, got %v", err)
+	}
+
+	cases := []struct {
+		name string
+		mod  func(*startupConfig)
+	}{
+		{"dev_mode_mainnet", func(c *startupConfig) { c.DevMode = true; c.MoneroNetwork = "mainnet" }},
+		{"prod_insecure_cookies", func(c *startupConfig) { c.InsecureCookies = true }},
+		{"invalid_catalog_version", func(c *startupConfig) { c.CatalogVersion = "v1-m1" }},
+		{"missing_redis", func(c *startupConfig) { c.RedisAddr = "" }},
+		{"missing_tokenizer_url", func(c *startupConfig) { c.TokenizerURL = "" }},
+		{"missing_tokenizer_secret", func(c *startupConfig) { c.TokenizerSecret = "" }},
+		{"missing_public_origin", func(c *startupConfig) { c.PublicOrigin = "" }},
+	}
+	for _, tc := range cases {
+		cfg := validProd
+		tc.mod(&cfg)
+		if err := validateStartupConfig(cfg); err == nil {
+			t.Fatalf("%s: expected fail-closed validation error", tc.name)
+		}
+	}
+
+	// Dev stagenet permits empty Redis/Tokenizer/Origin when CatalogVersion is UUIDv4.
+	devStagenet := startupConfig{
+		DevMode:        true,
+		MoneroNetwork:  "stagenet",
+		CatalogVersion: defaultCatalogVersion,
+	}
+	if err := validateStartupConfig(devStagenet); err != nil {
+		t.Fatalf("expected valid dev stagenet config, got %v", err)
 	}
 }

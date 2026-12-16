@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -67,11 +68,11 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
-	var out []types.Node
+	var rawNodes []*store.NodeRecord
 	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for _, n := range tx.Nodes {
 			if n.OwnerAccountID == ses.AccountID && n.RevokedAt == nil {
-				out = append(out, s.toNodeDTO(n))
+				rawNodes = append(rawNodes, n)
 			}
 		}
 		return nil
@@ -79,10 +80,21 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
 	}
-	if out == nil {
-		out = []types.Node{}
+	sort.Slice(rawNodes, func(i, j int) bool {
+		if !rawNodes[i].CreatedAt.Equal(rawNodes[j].CreatedAt) {
+			return rawNodes[i].CreatedAt.After(rawNodes[j].CreatedAt)
+		}
+		return rawNodes[i].ID > rawNodes[j].ID
+	})
+	out := make([]types.Node, 0, len(rawNodes))
+	for _, n := range rawNodes {
+		out = append(out, s.toNodeDTO(n))
 	}
-	writeJSON(w, http.StatusOK, types.Page[types.Node]{Data: out, NextCursor: nil})
+	page, ok := paginateSlice(w, r, out, func(n types.Node) string { return n.ID })
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
@@ -422,6 +434,14 @@ func (s *Server) handleNodeChallenge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "node_id required", nil)
 		return
 	}
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckNodeAuthRate(r.Context(), "node-chal", srcHash, req.NodeID); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many node challenge requests", nil)
+			return
+		}
+	}
 	nonce, err := auth.RandomHex(32) // 256 bits
 	if err != nil {
 		writeErr(w, r, "server_error", "internal error", nil)
@@ -431,6 +451,11 @@ func (s *Server) handleNodeChallenge(w http.ResponseWriter, r *http.Request) {
 	exp := now.Add(60 * time.Second)
 	var exists bool
 	if err := s.Store.WithLock(func(tx *store.Tx) error {
+		for k, ch := range tx.NodeChallenges {
+			if now.After(ch.ExpiresAt) {
+				delete(tx.NodeChallenges, k)
+			}
+		}
 		if n, ok := tx.Nodes[req.NodeID]; ok && n.RevokedAt == nil {
 			exists = true
 			tx.NodeChallenges[nonce] = &store.NodeChallenge{
@@ -464,9 +489,22 @@ func (s *Server) handleNodeAuthToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "node_id, nonce, proof required", nil)
 		return
 	}
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckNodeAuthRate(r.Context(), "node-tok", srcHash, req.NodeID); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many node token requests", nil)
+			return
+		}
+	}
 	now := s.Store.Now()
 	var secretVer int
 	err := s.Store.WithLock(func(tx *store.Tx) error {
+		for k, ch := range tx.NodeChallenges {
+			if now.After(ch.ExpiresAt) {
+				delete(tx.NodeChallenges, k)
+			}
+		}
 		ch, ok := tx.NodeChallenges[req.Nonce]
 		if !ok || ch.NodeID != req.NodeID || now.After(ch.ExpiresAt) {
 			return store.ErrNotFound

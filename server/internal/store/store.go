@@ -14,30 +14,33 @@ var (
 )
 
 type Account struct {
-	ID                        string      `json:"id"`
-	Username                  string      `json:"username"`
-	PasswordHash              string      `json:"password_hash"`
-	PrivacyNoticeVersion      string      `json:"privacy_notice_version"`
-	TOTPEnabled               bool        `json:"totp_enabled"`
-	TOTPSecret                string      `json:"totp_secret,omitempty"`
-	PendingTOTPSetupID        string      `json:"pending_totp_setup_id,omitempty"`
-	PendingTOTPSecret         string      `json:"pending_totp_secret,omitempty"`
-	PendingTOTPExpiresAt      *time.Time  `json:"pending_totp_expires_at,omitempty"`
-	RecoveryCodeHashes        []string    `json:"recovery_code_hashes"`
-	AvailablePiconero         types.Money `json:"available_piconero"`
-	ReservedPiconero          types.Money `json:"reserved_piconero"`
-	EarningsPendingPiconero   types.Money `json:"earnings_pending_piconero"`
-	EarningsAvailablePiconero types.Money `json:"earnings_available_piconero"`
-	PayoutReservedPiconero    types.Money `json:"payout_reserved_piconero"`
-	DepositAddress            string      `json:"deposit_address,omitempty"`
-	DepositAddrCreatedAt      *time.Time  `json:"deposit_addr_created_at,omitempty"`
-	PayoutAddress             *string     `json:"payout_address,omitempty"`
-	PayoutChangedAt           *time.Time  `json:"payout_changed_at,omitempty"`
-	PayoutEligibleAfter       *time.Time  `json:"payout_eligible_after,omitempty"`
-	Frozen                    bool        `json:"frozen,omitempty"`
-	FrozenReason              *string     `json:"frozen_reason,omitempty"`
-	BalanceUpdatedAt          time.Time   `json:"balance_updated_at"`
-	CreatedAt                 time.Time   `json:"created_at"`
+	ID                        string       `json:"id"`
+	Username                  string       `json:"username"`
+	PasswordHash              string       `json:"password_hash"`
+	PrivacyNoticeVersion      string       `json:"privacy_notice_version"`
+	TOTPEnabled               bool         `json:"totp_enabled"`
+	TOTPSecret                string       `json:"totp_secret,omitempty"`
+	PendingTOTPSetupID        string       `json:"pending_totp_setup_id,omitempty"`
+	PendingTOTPSecret         string       `json:"pending_totp_secret,omitempty"`
+	PendingTOTPExpiresAt      *time.Time   `json:"pending_totp_expires_at,omitempty"`
+	RecoveryCodeHashes        []string     `json:"recovery_code_hashes"`
+	AvailablePiconero         types.Money  `json:"available_piconero"`
+	ReservedPiconero          types.Money  `json:"reserved_piconero"`
+	EarningsPendingPiconero   types.Money  `json:"earnings_pending_piconero"`
+	EarningsAvailablePiconero types.Money  `json:"earnings_available_piconero"`
+	PayoutReservedPiconero    types.Money  `json:"payout_reserved_piconero"`
+	DepositAddress            string       `json:"deposit_address,omitempty"`
+	DepositAddrCreatedAt      *time.Time   `json:"deposit_addr_created_at,omitempty"`
+	PayoutAddress             *string      `json:"payout_address,omitempty"`
+	PayoutChangedAt           *time.Time   `json:"payout_changed_at,omitempty"`
+	PayoutEligibleAfter       *time.Time   `json:"payout_eligible_after,omitempty"`
+	DailySpendCapPiconero     *types.Money `json:"daily_spend_cap_piconero,omitempty"`
+	DailySpentDate            string       `json:"daily_spent_date,omitempty"`
+	DailySpentPiconero        types.Money  `json:"daily_spent_piconero,omitempty"`
+	Frozen                    bool         `json:"frozen,omitempty"`
+	FrozenReason              *string      `json:"frozen_reason,omitempty"`
+	BalanceUpdatedAt          time.Time    `json:"balance_updated_at"`
+	CreatedAt                 time.Time    `json:"created_at"`
 }
 
 type Session struct {
@@ -116,6 +119,7 @@ type NodeRecord struct {
 	LatencyMS             *uint64           `json:"latency_ms,omitempty"`
 	UptimeRatio           *float64          `json:"uptime_ratio,omitempty"`
 	SuccessRatio          *float64          `json:"success_ratio,omitempty"`
+	RankStateJSON         []byte            `json:"rank_state_json,omitempty"`
 	EarningsPending       *types.Money      `json:"earnings_pending_piconero,omitempty"`
 	EarningsAvailable     *types.Money      `json:"earnings_available_piconero,omitempty"`
 	HoldUntil             *time.Time        `json:"hold_until,omitempty"`
@@ -270,6 +274,7 @@ type EarningLot struct {
 	MaturesAt      time.Time   `json:"matures_at"`
 	HoldUntil      *time.Time  `json:"hold_until,omitempty"`
 	HoldReason     *string     `json:"hold_reason,omitempty"`
+	HoldGeneration int         `json:"hold_generation,omitempty"`
 	PayoutID       string      `json:"payout_id,omitempty"`
 	CreatedAt      time.Time   `json:"created_at"`
 }

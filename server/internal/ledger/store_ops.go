@@ -55,6 +55,8 @@ func mapLuaError(msg string) error {
 		return ErrInsufficientFunds
 	case "spend_cap_exceeded":
 		return ErrSpendCapExceeded
+	case "account_frozen":
+		return ErrAccountFrozen
 	case "overflow":
 		return ErrOverflow
 	case "invalid_amount":
@@ -202,12 +204,19 @@ func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID,
 	if amount < 0 || amount > MaxMoney {
 		return false, ErrInvalidAmount
 	}
-	var accExists bool
+	var accExists, accFrozen bool
 	hasAPIKey := "0"
 	hasKeyCap := "0"
 	dailyCap := "0"
+	acctDailyCap := DefaultAccountDailySpendCap.String()
 	if err := st.WithReadLock(func(tx *store.Tx) error {
-		_, accExists = tx.Accounts[accountID]
+		if acc, ok := tx.Accounts[accountID]; ok && acc != nil {
+			accExists = true
+			accFrozen = acc.Frozen
+			if acc.DailySpendCapPiconero != nil {
+				acctDailyCap = acc.DailySpendCapPiconero.String()
+			}
+		}
 		if apiKeyID != "" {
 			if k, exists := tx.APIKeys[apiKeyID]; exists {
 				hasAPIKey = "1"
@@ -224,9 +233,13 @@ func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID,
 	if !accExists {
 		return false, store.ErrNotFound
 	}
+	if accFrozen {
+		return false, ErrAccountFrozen
+	}
 
 	opPref, balPref, _, keySpendPref, ledgerKey, headKey, _, outboxKey := redisKeys(rs)
 	today := now.UTC().Format("2006-01-02")
+	acctSpendKey := rs.KeyPrefix() + "spend:" + accountID + ":" + today
 	keySpendKey := keySpendPref + "none:" + today
 	if hasAPIKey == "1" {
 		keySpendKey = keySpendPref + apiKeyID + ":" + today
@@ -237,7 +250,7 @@ func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID,
 	}
 	postingsJSON, _ := json.Marshal(postings)
 	nowStr := now.UTC().Format(time.RFC3339Nano)
-	keys := []string{opPref + opID, balPref + accountID, keySpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "control:billing"}
+	keys := []string{opPref + opID, balPref + accountID, keySpendKey, acctSpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "control:billing"}
 
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
 		entry, err := newEntry(opID, "reserve", &reqID, &attemptID, nil, reqID, prevHead, now, postings)
@@ -245,7 +258,7 @@ func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID,
 			return nil, err
 		}
 		return rs.EvalFinancialScript(ctx, LuaReserveScript, true, keys,
-			amount.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), hasKeyCap, dailyCap, hasAPIKey)
+			amount.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), hasKeyCap, dailyCap, hasAPIKey, acctDailyCap)
 	})
 }
 
@@ -279,6 +292,7 @@ func ExecRefund(ctx context.Context, st store.Store, opID, accountID, apiKeyID, 
 	if spendDay == "" {
 		spendDay = now.UTC().Format("2006-01-02")
 	}
+	acctSpendKey := rs.KeyPrefix() + "spend:" + accountID + ":" + spendDay
 	hasAPIKey := "0"
 	keySpendKey := keySpendPref + "none:" + spendDay
 	if apiKeyID != "" {
@@ -291,7 +305,7 @@ func ExecRefund(ctx context.Context, st store.Store, opID, accountID, apiKeyID, 
 	}
 	postingsJSON, _ := json.Marshal(postings)
 	nowStr := now.UTC().Format(time.RFC3339Nano)
-	keys := []string{opPref + opID, balPref + accountID, keySpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "req-terminal:" + reqID + ":" + attemptID}
+	keys := []string{opPref + opID, balPref + accountID, keySpendKey, acctSpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "req-terminal:" + reqID + ":" + attemptID}
 
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
 		entry, err := newEntry(opID, "refund", &reqID, &attemptID, nil, reqID, prevHead, now, postings)
@@ -336,6 +350,7 @@ func ExecSettle(ctx context.Context, st store.Store, opID, userAccountID, ownerA
 	if spendDay == "" {
 		spendDay = now.UTC().Format("2006-01-02")
 	}
+	acctSpendKey := rs.KeyPrefix() + "spend:" + userAccountID + ":" + spendDay
 	hasAPIKey := "0"
 	keySpendKey := keySpendPref + "none:" + spendDay
 	if apiKeyID != "" {
@@ -389,6 +404,7 @@ func ExecSettle(ctx context.Context, st store.Store, opID, userAccountID, ownerA
 		balPref + ownerAccountID,
 		platKey,
 		keySpendKey,
+		acctSpendKey,
 		ledgerKey,
 		headKey,
 		accLedgerPref + userAccountID,
@@ -854,31 +870,33 @@ func ExecReorgReversal(ctx context.Context, st store.Store, opID, accountID, ref
 	if depositD <= 0 || depositD > MaxMoney {
 		return false, 0, ErrInvalidAmount
 	}
-	bal, err := GetBalance(ctx, rs, accountID)
-	if err != nil {
-		return false, 0, err
-	}
-	curAvail, err := types.ParseMoney(string(bal.AvailablePiconero))
-	if err != nil {
-		return false, 0, err
-	}
-	debitA := depositD
-	if curAvail < depositD {
-		debitA = curAvail
-	}
-	deficit = depositD - debitA
 
 	opPref, balPref, platKey, _, ledgerKey, headKey, _, outboxKey := redisKeys(rs)
-	postings := []store.Posting{
-		{Bucket: "cash.hot", DeltaPiconero: fmtSigned(-depositD)},
-		{Bucket: "user.available", AccountID: &accountID, DeltaPiconero: fmtSigned(debitA)},
-		{Bucket: "chain_loss_expense", DeltaPiconero: fmtSigned(deficit)},
-	}
-	postingsJSON, _ := json.Marshal(postings)
 	nowStr := now.UTC().Format(time.RFC3339Nano)
 	keys := []string{opPref + opID, balPref + accountID, platKey, ledgerKey, headKey, outboxKey}
 
+	var debitA types.Money
 	applied, err = runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
+		// Recompute debitA and deficit on every CAS attempt against fresh Redis available balance.
+		bal, bErr := GetBalance(ctx, rs, accountID)
+		if bErr != nil {
+			return nil, bErr
+		}
+		curAvail, pErr := types.ParseMoney(string(bal.AvailablePiconero))
+		if pErr != nil {
+			return nil, pErr
+		}
+		debitA = depositD
+		if curAvail < depositD {
+			debitA = curAvail
+		}
+		deficit = depositD - debitA
+		postings := []store.Posting{
+			{Bucket: "cash.hot", DeltaPiconero: fmtSigned(-depositD)},
+			{Bucket: "user.available", AccountID: &accountID, DeltaPiconero: fmtSigned(debitA)},
+			{Bucket: "chain_loss_expense", DeltaPiconero: fmtSigned(deficit)},
+		}
+		postingsJSON, _ := json.Marshal(postings)
 		entry, eErr := newEntry(opID, "reorg_reversal", nil, nil, nil, refID, prevHead, now, postings)
 		if eErr != nil {
 			return nil, eErr

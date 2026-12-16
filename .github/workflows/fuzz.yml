@@ -27,7 +27,7 @@ jobs:
         run: |
           FUZZ_TIME="30s"
           if [ "${{ github.event_name }}" = "schedule" ]; then FUZZ_TIME="30m"; fi
-          (cd server && go test ./internal/... -run='^$' -fuzztime="$FUZZ_TIME") || true
+          (cd server && go test ./internal/ws/... -run='^$' -fuzz=FuzzDecodeEnvelopeStrict -fuzztime="$FUZZ_TIME")
           test -d contracts/fixtures
       - name: Build and fuzz Rust node protocol targets (fuzz/fuzz_targets)
         run: |

@@ -1,25 +1,68 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verify downloaded Cordova node release bundle against checksums and manifest.json.
-# Usage: verify-artifact.sh <release-dir> <archive-file> [minisign-or-ed25519-pubkey]
+# Verify downloaded Cordova node release bundle against signed checksums (fail-closed).
+# Usage: verify-artifact.sh <release-dir> <archive-file> [release-pubkey-pem]
 
-REL_DIR="${1:?usage: verify-artifact.sh <release-dir> <archive-file>}"
-ARCHIVE="${2:?usage: verify-artifact.sh <release-dir> <archive-file>}"
+REL_DIR="${1:?usage: verify-artifact.sh <release-dir> <archive-file> [release-pubkey-pem]}"
+ARCHIVE="${2:?usage: verify-artifact.sh <release-dir> <archive-file> [release-pubkey-pem]}"
+PUBKEY_ARG="${3:-}"
 CHECKSUMS="$REL_DIR/SHA256SUMS"
 SIG_FILE="$REL_DIR/SHA256SUMS.sig"
+TARGET_NAME="$(basename "$ARCHIVE")"
+TARGET_PATH="$ARCHIVE"
+if [ ! -f "$TARGET_PATH" ] && [ -f "$REL_DIR/$TARGET_NAME" ]; then
+  TARGET_PATH="$REL_DIR/$TARGET_NAME"
+fi
 
 if [ ! -f "$CHECKSUMS" ]; then
   echo "FAIL: missing $CHECKSUMS" >&2
   exit 1
 fi
-
-(cd "$REL_DIR" && sha256sum -c "$(basename "$CHECKSUMS")" --ignore-missing)
-
-if [ -f "$SIG_FILE" ] && command -v cosign >/dev/null 2>&1 && [ -n "${COSIGN_PUBKEY:-}" ]; then
-  cosign verify-blob --key "$COSIGN_PUBKEY" --signature "$SIG_FILE" "$CHECKSUMS"
-elif [ -f "$SIG_FILE" ] && command -v openssl >/dev/null 2>&1 && [ -n "${RELEASE_PUBKEY_PEM:-}" ]; then
-  openssl dgst -sha256 -verify "$RELEASE_PUBKEY_PEM" -signature "$SIG_FILE" "$CHECKSUMS"
+if [ ! -f "$TARGET_PATH" ]; then
+  echo "FAIL: missing archive $ARCHIVE" >&2
+  exit 1
+fi
+if [ ! -f "$SIG_FILE" ]; then
+  echo "FAIL: missing required signature $SIG_FILE" >&2
+  exit 1
 fi
 
-echo "PASS: verified SHA-256 for $(basename "$ARCHIVE")"
+PUBKEY_PEM="${PUBKEY_ARG:-${RELEASE_PUBKEY_PEM:-}}"
+if [ -n "${COSIGN_PUBKEY:-}" ] && command -v cosign >/dev/null 2>&1; then
+  cosign verify-blob --key "$COSIGN_PUBKEY" --signature "$SIG_FILE" "$CHECKSUMS" >/dev/null
+elif [ -n "$PUBKEY_PEM" ] && [ -f "$PUBKEY_PEM" ] && command -v openssl >/dev/null 2>&1; then
+  openssl dgst -sha256 -verify "$PUBKEY_PEM" -signature "$SIG_FILE" "$CHECKSUMS" >/dev/null
+else
+  echo "FAIL: valid signature verification key/tool required (COSIGN_PUBKEY+cosign or RELEASE_PUBKEY_PEM/arg+openssl)" >&2
+  exit 1
+fi
+
+EXPECTED_HASH="$(python3 - "$CHECKSUMS" "$TARGET_NAME" <<'PY'
+import re, sys
+sums_path, target = sys.argv[1], sys.argv[2]
+matched = []
+with open(sums_path, "r", encoding="utf-8") as f:
+    for line in f:
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if m and m.group(2) == target:
+            matched.append(m.group(1).lower())
+if len(matched) != 1:
+    sys.stderr.write(f"FAIL: expected exactly 1 entry for {target} in {sums_path}, found {len(matched)}\n")
+    sys.exit(1)
+print(matched[0])
+PY
+)"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_HASH="$(sha256sum "$TARGET_PATH" | awk '{print tolower($1)}')"
+else
+  ACTUAL_HASH="$(shasum -a 256 "$TARGET_PATH" | awk '{print tolower($1)}')"
+fi
+
+if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+  echo "FAIL: SHA-256 mismatch for $TARGET_NAME ($ACTUAL_HASH != $EXPECTED_HASH)" >&2
+  exit 1
+fi
+
+echo "PASS: verified signature and SHA-256 for $TARGET_NAME"

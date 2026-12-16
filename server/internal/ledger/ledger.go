@@ -16,11 +16,15 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/types"
 )
 
-const MaxMoney types.Money = 9_000_000_000_000_000_000
+const (
+	MaxMoney                    types.Money = 9_000_000_000_000_000_000
+	DefaultAccountDailySpendCap types.Money = 1_000_000_000_000
+)
 
 var (
 	ErrInsufficientFunds    = errors.New("insufficient_funds")
 	ErrSpendCapExceeded     = errors.New("spend_cap_exceeded")
+	ErrAccountFrozen        = errors.New("account_frozen")
 	ErrOverflow             = errors.New("arithmetic overflow")
 	ErrAlreadyTerminal      = errors.New("already_terminal")
 	ErrBillingCircuitClosed = errors.New("billing_circuit_closed")
@@ -108,6 +112,43 @@ func ComputeSettlement(inputTokens, outputTokens int, ri, ro types.Money, ownerS
 	return actualCost, ownerCredit, platformTake, nil
 }
 
+func verifyEntryHashAndPostings(entry store.LedgerEntry) error {
+	if len(entry.Postings) == 0 {
+		return fmt.Errorf("%w: entry %s has no postings", ErrCorruptLedger, entry.LedgerID)
+	}
+	sum := new(big.Int)
+	val := new(big.Int)
+	for _, p := range entry.Postings {
+		if _, ok := val.SetString(p.DeltaPiconero, 10); !ok {
+			return fmt.Errorf("%w: entry %s invalid posting delta %q", ErrCorruptLedger, entry.LedgerID, p.DeltaPiconero)
+		}
+		sum.Add(sum, val)
+	}
+	if sum.Sign() != 0 {
+		return fmt.Errorf("%w: entry %s postings unbalanced (sum=%s)", ErrCorruptLedger, entry.LedgerID, sum.String())
+	}
+	if entry.EntryHash == "" {
+		return fmt.Errorf("%w: entry %s has empty entry_hash", ErrCorruptLedger, entry.LedgerID)
+	}
+	expectedHash := entry.EntryHash
+	cp := entry
+	cp.EntryHash = ""
+	cp.CreatedAt = entry.CreatedAt.UTC()
+	if cp.PreviousHash == "" {
+		cp.PreviousHash = genesisHash
+	}
+	canonical, err := json.Marshal(cp)
+	if err != nil {
+		return err
+	}
+	h := sha256.Sum256(canonical)
+	gotHash := hex.EncodeToString(h[:])
+	if gotHash != expectedHash {
+		return fmt.Errorf("%w: entry %s hash mismatch (got=%s want=%s)", ErrCorruptLedger, entry.LedgerID, expectedHash, gotHash)
+	}
+	return nil
+}
+
 func newEntry(opID, kind string, reqID, attemptID, priceVer *string, refID, prevHash string, now time.Time, postings []store.Posting) (store.LedgerEntry, error) {
 	var sum int64
 	for _, p := range postings {
@@ -133,7 +174,7 @@ func newEntry(opID, kind string, reqID, attemptID, priceVer *string, refID, prev
 		RequestID:    reqID,
 		AttemptID:    attemptID,
 		PriceVersion: priceVer,
-		CreatedAt:    now,
+		CreatedAt:    now.UTC(),
 		Postings:     postings,
 		ReferenceID:  refID,
 		PreviousHash: prevHash,
@@ -223,6 +264,9 @@ func Reserve(tx *store.Tx, opID, accountID, apiKeyID, reqID, attemptID string, a
 	if !ok {
 		return false, store.ErrNotFound
 	}
+	if acc.Frozen {
+		return false, ErrAccountFrozen
+	}
 	newAvail, err := subMoney(acc.AvailablePiconero, amount)
 	if err != nil {
 		return false, ErrInsufficientFunds
@@ -231,9 +275,24 @@ func Reserve(tx *store.Tx, opID, accountID, apiKeyID, reqID, attemptID string, a
 	if err != nil {
 		return false, err
 	}
+	today := now.UTC().Format("2006-01-02")
+	acctCap := DefaultAccountDailySpendCap
+	if acc.DailySpendCapPiconero != nil {
+		acctCap = *acc.DailySpendCapPiconero
+	}
+	acctSpent := acc.DailySpentPiconero
+	if acc.DailySpentDate != today {
+		acctSpent = 0
+	}
+	newAcctSpent, err := addMoney(acctSpent, amount)
+	if err != nil {
+		return false, err
+	}
+	if newAcctSpent > acctCap {
+		return false, ErrSpendCapExceeded
+	}
 	var keyRec *store.APIKeyRecord
 	var newKeySpent types.Money
-	today := now.UTC().Format("2006-01-02")
 	if apiKeyID != "" {
 		if k, exists := tx.APIKeys[apiKeyID]; exists {
 			keyRec = k
@@ -260,6 +319,8 @@ func Reserve(tx *store.Tx, opID, accountID, apiKeyID, reqID, attemptID string, a
 	}
 	acc.AvailablePiconero = newAvail
 	acc.ReservedPiconero = newRes
+	acc.DailySpentDate = today
+	acc.DailySpentPiconero = newAcctSpent
 	acc.BalanceUpdatedAt = now
 	if keyRec != nil {
 		keyRec.DailySpentDate = today
@@ -312,12 +373,19 @@ func RefundWithKey(tx *store.Tx, opID, accountID, apiKeyID, spendDay, reqID, att
 	acc.ReservedPiconero = newRes
 	acc.AvailablePiconero = newAvail
 	acc.BalanceUpdatedAt = now
+	day := spendDay
+	if day == "" {
+		day = now.UTC().Format("2006-01-02")
+	}
+	if acc.DailySpentDate == day {
+		if acc.DailySpentPiconero >= amount {
+			acc.DailySpentPiconero -= amount
+		} else {
+			acc.DailySpentPiconero = 0
+		}
+	}
 	if apiKeyID != "" {
 		if k, exists := tx.APIKeys[apiKeyID]; exists {
-			day := spendDay
-			if day == "" {
-				day = now.UTC().Format("2006-01-02")
-			}
 			if k.DailySpentDate == day {
 				if k.DailySpentPiconero >= amount {
 					k.DailySpentPiconero -= amount
@@ -403,15 +471,29 @@ func SettleForDay(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, s
 	ownerAcc.BalanceUpdatedAt = now
 	tx.PlatformEquity = newEquity
 
+	day := spendDay
+	if day == "" {
+		day = now.UTC().Format("2006-01-02")
+	}
+	if userAcc.DailySpentDate == "" || userAcc.DailySpentDate < day {
+		userAcc.DailySpentDate = day
+		userAcc.DailySpentPiconero = actualCost
+	} else if userAcc.DailySpentDate == day {
+		if userAcc.DailySpentPiconero >= reserved {
+			userAcc.DailySpentPiconero -= reserved
+		} else {
+			userAcc.DailySpentPiconero = 0
+		}
+		if updated, err := addMoney(userAcc.DailySpentPiconero, actualCost); err == nil {
+			userAcc.DailySpentPiconero = updated
+		}
+	}
 	if apiKeyID != "" {
 		if k, exists := tx.APIKeys[apiKeyID]; exists {
-			if spendDay == "" {
-				spendDay = now.UTC().Format("2006-01-02")
-			}
-			if k.DailySpentDate != spendDay {
-				k.DailySpentDate = spendDay
+			if k.DailySpentDate == "" || k.DailySpentDate < day {
+				k.DailySpentDate = day
 				k.DailySpentPiconero = actualCost
-			} else {
+			} else if k.DailySpentDate == day {
 				if k.DailySpentPiconero >= reserved {
 					k.DailySpentPiconero -= reserved
 				} else {

@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use cordova_node::{auth, backend, config, ws};
 use cordova_node_credentials::{load_proxy_password, store_proxy_password};
-use cordova_node_model_manager::{DownloadPolicy, ModelManager};
+use cordova_node_model_manager::{parse_catalog_verifying_key, DownloadPolicy, ModelManager};
 use cordova_node_proxy::{build_http_client, parse_socks5h_url};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +51,28 @@ struct Cli {
     /// Log verbosity level (error, warn, info, debug)
     #[arg(long, env = "CORDOVA_LOG_LEVEL", global = true)]
     log_level: Option<String>,
+
+    /// Ed25519 hex public key for signed catalog verification
+    #[arg(long, env = "CORDOVA_CATALOG_PUBKEY_HEX", global = true)]
+    catalog_pubkey: Option<String>,
+
+    /// Comma-separated allowlist of model artifact CDN hostnames
+    #[arg(
+        long,
+        env = "CORDOVA_ALLOWED_MODEL_HOSTS",
+        global = true,
+        default_value = "models.cordova.invalid"
+    )]
+    allowed_model_hosts: String,
+
+    /// Allow unsigned catalogs / loopback HTTP downloads (development only)
+    #[arg(
+        long,
+        env = "CORDOVA_DEV_INSECURE_CATALOG",
+        global = true,
+        default_value_t = false
+    )]
+    dev_insecure_catalog: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -110,6 +132,7 @@ fn prepare_proxy_url(
     settings: &config::NodeSettings,
     cfg_path: &Path,
 ) -> Result<Option<String>> {
+    let from_explicit = explicit.is_some();
     let raw = match explicit.or(settings.proxy_url.as_deref()) {
         Some(s) if !s.trim().is_empty() => s.trim().to_string(),
         _ => return Ok(None),
@@ -118,8 +141,10 @@ fn prepare_proxy_url(
     let proxy_key = format!("{}:{}", parsed_cfg.host, parsed_cfg.port);
 
     if let Some(pw) = parsed_cfg.password.as_deref() {
-        store_proxy_password(&proxy_key, pw, cfg_path)?;
-        return Ok(Some(raw));
+        if from_explicit && pw != "REDACTED" {
+            store_proxy_password(&proxy_key, pw, cfg_path)?;
+            return Ok(Some(raw));
+        }
     }
     if let Some(user) = parsed_cfg.username.as_deref() {
         if let Some(pw) = load_proxy_password(&proxy_key, cfg_path) {
@@ -195,7 +220,7 @@ async fn main() -> Result<()> {
             install_service,
         } => {
             if let Some(px) = &proxy_url {
-                settings.proxy_url = Some(config::redact_proxy_url(px));
+                settings.proxy_url = Some(config::strip_proxy_password(px));
                 config::save_settings(&cfg_path, &settings)?;
             }
             let salt = config::generate_or_load_salt(&cfg_path);
@@ -256,11 +281,27 @@ async fn main() -> Result<()> {
                 .clone()
                 .unwrap_or_else(config::default_model_dir);
             let max_disk_bytes = settings.max_disk_gib.saturating_mul(1024 * 1024 * 1024);
+            let catalog_key = match cli.catalog_pubkey.as_deref() {
+                Some(hex_key) if !hex_key.trim().is_empty() => {
+                    Some(parse_catalog_verifying_key(hex_key)?)
+                }
+                _ => None,
+            };
+            let allowed_hosts: Vec<String> = cli
+                .allowed_model_hosts
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let dl_policy = DownloadPolicy {
+                allowed_hosts,
+                allow_loopback_http_for_tests: cli.dev_insecure_catalog,
+            };
             let model_mgr = Arc::new(ModelManager::new(
                 model_dir,
                 max_disk_bytes,
-                None,
-                DownloadPolicy::default(),
+                catalog_key,
+                dl_policy,
                 ca_cert.clone(),
                 proxy_url.clone(),
             ));
@@ -343,7 +384,7 @@ async fn main() -> Result<()> {
             if clear_proxy {
                 settings.proxy_url = None;
             } else if let Some(px) = &proxy_url {
-                settings.proxy_url = Some(config::redact_proxy_url(px));
+                settings.proxy_url = Some(config::strip_proxy_password(px));
             }
             if !show {
                 config::save_settings(&cfg_path, &settings)?;
@@ -458,6 +499,7 @@ mod tests {
                     out.push_str(&t);
                     chunks += 1;
                 }
+                backend::BackendChunk::TokenCount(_) => {}
                 backend::BackendChunk::Done { .. } => {
                     done = true;
                     break;
@@ -566,5 +608,52 @@ mod tests {
             .await
             .unwrap();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn test_prepare_proxy_url_preserves_password_across_runs() {
+        std::env::set_var("CORDOVA_FORCE_FILE_CREDENTIALS", "1");
+        let dir =
+            std::env::temp_dir().join(format!("cordova-proxy-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mut settings = config::NodeSettings::default();
+
+        // 1. Login with explicit proxy URL stores real password and strips password from settings.
+        let login_proxy = prepare_proxy_url(
+            Some("socks5h://alice:supersecret@127.0.0.1:9050"),
+            &settings,
+            &cfg_path,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(login_proxy, "socks5h://alice:supersecret@127.0.0.1:9050");
+        settings.proxy_url = Some(config::strip_proxy_password(&login_proxy));
+        config::save_settings(&cfg_path, &settings).unwrap();
+        assert!(!settings
+            .proxy_url
+            .as_deref()
+            .unwrap()
+            .contains("supersecret"));
+        assert!(!settings.proxy_url.as_deref().unwrap().contains("REDACTED"));
+
+        // 2. Subsequent `run` hydrates real password from storage instead of clobbering with REDACTED.
+        let reloaded = config::load_settings(&cfg_path);
+        let run_proxy = prepare_proxy_url(None, &reloaded, &cfg_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run_proxy, "socks5h://alice:supersecret@127.0.0.1:9050");
+
+        // 3. Even if an older config persisted REDACTED password, never overwrite stored password.
+        let legacy = config::NodeSettings {
+            proxy_url: Some("socks5h://alice:REDACTED@127.0.0.1:9050".into()),
+            ..Default::default()
+        };
+        let legacy_run = prepare_proxy_url(None, &legacy, &cfg_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_run, "socks5h://alice:supersecret@127.0.0.1:9050");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

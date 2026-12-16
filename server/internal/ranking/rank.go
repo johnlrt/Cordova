@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/storage/redis/lua"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
@@ -21,6 +22,16 @@ const (
 	ProvisionalRank  = 10
 	capacityCap24GiB = float64(24 << 30)
 )
+
+type AttemptSample struct {
+	At      time.Time `json:"at"`
+	Success bool      `json:"success"`
+}
+
+type LatencySample struct {
+	At time.Time `json:"at"`
+	MS int64     `json:"ms"`
+}
 
 // NodeMetrics captures the 24h C6 ranking inputs for a node.
 type NodeMetrics struct {
@@ -38,6 +49,89 @@ type NodeMetrics struct {
 	Quarantined         bool
 	Revoked             bool
 	LatenciesMS         []int64
+	WindowStart         time.Time       `json:"window_start,omitempty"`
+	HeartbeatSamples    []time.Time     `json:"heartbeat_samples,omitempty"`
+	AttemptSamples      []AttemptSample `json:"attempt_samples,omitempty"`
+	LatencySamples      []LatencySample `json:"latency_samples,omitempty"`
+}
+
+const rankingWindowDuration = 24 * time.Hour
+
+func (m *NodeMetrics) syncRolling24h(now time.Time, hbInterval time.Duration) {
+	if hbInterval <= 0 {
+		hbInterval = time.Duration(contracts.HeartbeatIntervalMS) * time.Millisecond
+		if hbInterval <= 0 {
+			hbInterval = 15 * time.Second
+		}
+	}
+	cutoff := now.Add(-rankingWindowDuration)
+	if m.WindowStart.IsZero() {
+		m.WindowStart = now
+	}
+	effStart := m.WindowStart
+	if effStart.Before(cutoff) {
+		effStart = cutoff
+	}
+
+	if m.HeartbeatSamples != nil {
+		kept := m.HeartbeatSamples[:0]
+		for _, ts := range m.HeartbeatSamples {
+			if !ts.Before(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		m.HeartbeatSamples = kept
+		m.ConnectedIntervals = len(kept)
+	}
+	if !effStart.After(now) {
+		expected := int(now.Sub(effStart)/hbInterval) + 1
+		if expected < m.ConnectedIntervals {
+			expected = m.ConnectedIntervals
+		}
+		if expected < 1 {
+			expected = 1
+		}
+		maxExpected := int(rankingWindowDuration/hbInterval) + 1
+		if m.ConnectedIntervals <= maxExpected && expected > maxExpected {
+			expected = maxExpected
+		}
+		m.ExpectedIntervals = expected
+	}
+
+	if m.AttemptSamples != nil {
+		kept := m.AttemptSamples[:0]
+		succ := 0
+		for _, a := range m.AttemptSamples {
+			if !a.At.Before(cutoff) {
+				kept = append(kept, a)
+				if a.Success {
+					succ++
+				}
+			}
+		}
+		m.AttemptSamples = kept
+		m.FinishedAttempts = len(kept)
+		m.SuccessfulAttempts = succ
+	}
+
+	if m.LatencySamples != nil {
+		kept := m.LatencySamples[:0]
+		for _, l := range m.LatencySamples {
+			if !l.At.Before(cutoff) {
+				kept = append(kept, l)
+			}
+		}
+		if len(kept) > 200 {
+			kept = kept[len(kept)-200:]
+		}
+		m.LatencySamples = kept
+		vals := make([]int64, len(kept))
+		for i, l := range kept {
+			vals[i] = l.MS
+		}
+		m.LatenciesMS = vals
+		m.P50LatencyMS = computeP50(vals)
+	}
 }
 
 func clamp01(v float64) float64 {
@@ -179,11 +273,54 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 	nodeID := *env.NodeID
 	sessID, _ := env.Payload["session_id"].(string)
 
+	var redisLoaded *NodeMetrics
+	if p.rs != nil {
+		if rawState, gErr := p.rs.Client().Get(ctx, p.rs.KeyPrefix()+"rank-state:"+nodeID).Result(); gErr == nil && rawState != "" {
+			var parsed NodeMetrics
+			if json.Unmarshal([]byte(rawState), &parsed) == nil {
+				redisLoaded = &parsed
+			}
+		}
+	}
+
 	p.mu.Lock()
 	m := p.state[nodeID]
 	if m == nil {
-		m = &NodeMetrics{NodeID: nodeID}
+		if redisLoaded != nil {
+			m = redisLoaded
+			m.NodeID = nodeID
+		} else {
+			m = &NodeMetrics{NodeID: nodeID}
+		}
 		p.state[nodeID] = m
+	}
+
+	// Sync quarantine/revoked flags and persisted ranking state from authoritative store if present.
+	if p.st != nil {
+		_ = p.st.WithReadLock(func(tx *store.Tx) error {
+			if rec, ok := tx.Nodes[nodeID]; ok {
+				if redisLoaded == nil && len(rec.RankStateJSON) > 0 && m.WindowStart.IsZero() && len(m.HeartbeatSamples) == 0 && len(m.AttemptSamples) == 0 {
+					var persisted NodeMetrics
+					if json.Unmarshal(rec.RankStateJSON, &persisted) == nil {
+						*m = persisted
+						m.NodeID = nodeID
+					}
+				}
+				if m.WindowStart.IsZero() && !rec.CreatedAt.IsZero() {
+					m.WindowStart = rec.CreatedAt.UTC()
+				}
+				m.Quarantined = rec.Status == "quarantined"
+				m.Revoked = rec.RevokedAt != nil
+				if rec.VerifiedCapacityBytes != nil && *rec.VerifiedCapacityBytes > m.TestedCapacityBytes {
+					m.TestedCapacityBytes = *rec.VerifiedCapacityBytes
+					m.Benchmarked = true
+				}
+				if rec.ThroughputTPS != nil && *rec.ThroughputTPS > m.MeasuredTPS {
+					m.MeasuredTPS = *rec.ThroughputTPS
+				}
+			}
+			return nil
+		})
 	}
 
 	// Reject out-of-order stale sequences for the same session.
@@ -203,41 +340,18 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 
 	var succInc, finInc, hbInc bool
 	var latSample int64 = -1
-
-	// Sync quarantine/revoked flags from authoritative store if present.
-	if p.st != nil {
-		_ = p.st.WithReadLock(func(tx *store.Tx) error {
-			if rec, ok := tx.Nodes[nodeID]; ok {
-				m.Quarantined = rec.Status == "quarantined"
-				m.Revoked = rec.RevokedAt != nil
-				if rec.VerifiedCapacityBytes != nil && *rec.VerifiedCapacityBytes > m.TestedCapacityBytes {
-					m.TestedCapacityBytes = *rec.VerifiedCapacityBytes
-					m.Benchmarked = true
-				}
-				if rec.ThroughputTPS != nil && *rec.ThroughputTPS > m.MeasuredTPS {
-					m.MeasuredTPS = *rec.ThroughputTPS
-				}
-			}
-			return nil
-		})
-	}
+	hbInterval := time.Duration(contracts.HeartbeatIntervalMS) * time.Millisecond
 
 	switch env.EventType {
 	case "node.join":
-		m.ExpectedIntervals++
-		m.ConnectedIntervals++
+		m.HeartbeatSamples = append(m.HeartbeatSamples, now)
 		hbInc = true
 	case "node.heartbeat":
-		m.ExpectedIntervals++
-		m.ConnectedIntervals++
+		m.HeartbeatSamples = append(m.HeartbeatSamples, now)
 		hbInc = true
 		if l, ok := asFloat(env.Payload["latency_ms"]); ok && l >= 0 {
 			latSample = int64(l)
-			m.LatenciesMS = append(m.LatenciesMS, latSample)
-			if len(m.LatenciesMS) > 200 {
-				m.LatenciesMS = m.LatenciesMS[len(m.LatenciesMS)-200:]
-			}
-			m.P50LatencyMS = computeP50(m.LatenciesMS)
+			m.LatencySamples = append(m.LatencySamples, LatencySample{At: now, MS: latSample})
 		}
 	case "node.benchmark":
 		passed, _ := env.Payload["passed"].(bool)
@@ -256,21 +370,16 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 		outcome, _ := env.Payload["outcome"].(string)
 		switch outcome {
 		case "success":
-			m.FinishedAttempts++
-			m.SuccessfulAttempts++
+			m.AttemptSamples = append(m.AttemptSamples, AttemptSample{At: now, Success: true})
 			finInc = true
 			succInc = true
 		case "failure":
-			m.FinishedAttempts++
+			m.AttemptSamples = append(m.AttemptSamples, AttemptSample{At: now, Success: false})
 			finInc = true
 		}
 		if ft, ok := asFloat(env.Payload["first_token_ms"]); ok && ft >= 0 {
 			latSample = int64(ft)
-			m.LatenciesMS = append(m.LatenciesMS, latSample)
-			if len(m.LatenciesMS) > 200 {
-				m.LatenciesMS = m.LatenciesMS[len(m.LatenciesMS)-200:]
-			}
-			m.P50LatencyMS = computeP50(m.LatenciesMS)
+			m.LatencySamples = append(m.LatencySamples, LatencySample{At: now, MS: latSample})
 		}
 		if claimDev, _ := env.Payload["claim_deviation"].(bool); claimDev {
 			m.Quarantined = true
@@ -281,8 +390,10 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 		// Preserve metrics on clean disconnect.
 	}
 
+	m.syncRolling24h(now, hbInterval)
 	rank := ComputeC6Rank(*m)
 	snap := *m
+	stateBytes, _ := json.Marshal(snap)
 	p.mu.Unlock()
 
 	nowISO := now.Format(time.RFC3339)
@@ -321,6 +432,7 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 				return false, rank, nil
 			}
 		}
+		_ = p.rs.Client().Set(ctx, p.rs.KeyPrefix()+"rank-state:"+nodeID, stateBytes, rankingWindowDuration).Err()
 	}
 
 	if p.st != nil {
@@ -331,6 +443,7 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 				t := now
 				rec.RankUpdatedAt = &t
 				rec.RankScore = float64(rank)
+				rec.RankStateJSON = stateBytes
 				if snap.Benchmarked && snap.TestedCapacityBytes > 0 {
 					capCopy := snap.TestedCapacityBytes
 					rec.VerifiedCapacityBytes = &capCopy

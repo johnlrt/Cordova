@@ -241,7 +241,7 @@ export class LiveConnection {
 				this.handleProtocolError();
 				return;
 			}
-			if (frame.seq <= this.inSeq) {
+			if (frame.seq !== this.inSeq + 1) {
 				this.handleProtocolError();
 				return;
 			}
@@ -250,6 +250,10 @@ export class LiveConnection {
 
 			if (frame.type === 'live.ready') {
 				const readyPayload = frame.payload as { session_id: string };
+				if (frame.session_id && frame.session_id !== readyPayload.session_id) {
+					this.handleProtocolError();
+					return;
+				}
 				this.sessionId = readyPayload.session_id;
 				this.attemptCount = 0;
 				this.stopPollFallback();
@@ -263,6 +267,11 @@ export class LiveConnection {
 					this.sessionId
 				);
 				this.startHeartbeat();
+				return;
+			}
+
+			if (frame.type !== 'error' && (!this.sessionId || frame.session_id !== this.sessionId)) {
+				this.handleProtocolError();
 				return;
 			}
 

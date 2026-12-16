@@ -196,11 +196,19 @@ fn write_restricted_file(path: &Path, contents: &str) -> Result<()> {
         }
     }
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, contents)?;
-    #[cfg(unix)]
+    let _ = fs::remove_file(&tmp);
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
     Ok(())
@@ -338,6 +346,16 @@ pub fn redact_proxy_url(raw: &str) -> String {
     }
 }
 
+pub fn strip_proxy_password(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut u) => {
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        Err(_) => "<invalid-proxy-url>".to_string(),
+    }
+}
+
 pub fn generate_or_load_salt(path: &Path) -> String {
     if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(c) = serde_json::from_str::<PersistedConfig>(&raw) {
@@ -443,6 +461,12 @@ mod tests {
         save_settings(&path, &s).unwrap();
         assert_eq!(load_settings(&path).max_disk_gib, 40);
         assert_eq!(load_settings(&path).max_concurrency, 2);
+        let stripped = strip_proxy_password("socks5h://alice:s3cr3t@127.0.0.1:9050");
+        assert!(
+            stripped.contains("alice")
+                && !stripped.contains("s3cr3t")
+                && !stripped.contains("REDACTED")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

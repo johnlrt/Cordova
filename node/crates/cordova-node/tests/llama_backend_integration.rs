@@ -244,6 +244,7 @@ async fn test_fake_llama_normal_json_response() {
     while let Some(c) = rx.recv().await {
         match c {
             BackendChunk::Delta(d) => text.push_str(&d),
+            BackendChunk::TokenCount(_) => {}
             BackendChunk::Done { finish_reason } => {
                 finish = Some(finish_reason);
                 break;
@@ -286,6 +287,7 @@ async fn test_fake_llama_streaming_chunks() {
     while let Some(c) = rx.recv().await {
         match c {
             BackendChunk::Delta(d) => deltas.push(d),
+            BackendChunk::TokenCount(_) => {}
             BackendChunk::Done { finish_reason } => {
                 finish = Some(finish_reason);
                 break;
@@ -584,6 +586,7 @@ async fn test_fake_llama_truncated_sse_stream_returns_error() {
     while let Some(c) = rx.recv().await {
         match c {
             BackendChunk::Delta(d) => deltas.push(d),
+            BackendChunk::TokenCount(_) => {}
             BackendChunk::Error(e) => {
                 err_msg = Some(e);
                 break;

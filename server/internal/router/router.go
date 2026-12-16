@@ -547,12 +547,13 @@ func (r *RedisLeaseStore) ReapExpired(ctx context.Context, limit int) ([]ReapedL
 // ---------- Router (C6 5-tier model-aware router) ----------
 
 type Router struct {
-	store                 store.Store
-	hub                   *ws.Hub
-	leases                LeaseStore
-	LoadTimeout           time.Duration
-	DownloadCooldown      time.Duration
-	DeterministicTieBreak bool
+	store                  store.Store
+	hub                    *ws.Hub
+	leases                 LeaseStore
+	LoadTimeout            time.Duration
+	DownloadCooldown       time.Duration
+	DeterministicTieBreak  bool
+	AllowLegacyEmptyModels bool
 
 	dlMu       sync.Mutex
 	lastDL     map[string]time.Time // nodeID + ":" + modelID
@@ -592,7 +593,7 @@ func (r *Router) onNodeStateChange(nodeID, sessionID, ownerID, status string, mo
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	if status == "offline" || status == "revoked" {
+	if status == "offline" || status == "revoked" || status == "quarantined" {
 		_ = r.leases.MarkNodeOffline(ctx, nodeID, sessionID)
 		return
 	}
@@ -772,7 +773,10 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 			}
 
 			if len(rec.Models) == 0 {
-				// Compatibility for legacy mock nodes sending hello without a model list
+				if !r.AllowLegacyEmptyModels {
+					continue
+				}
+				// Opt-in legacy mock compatibility only (disabled by default in production and tests).
 				c := base
 				c.tier = 1
 				c.implicitLegacy = true

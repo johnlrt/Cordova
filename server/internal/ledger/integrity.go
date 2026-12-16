@@ -2,18 +2,20 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
 	"github.com/redis/go-redis/v9"
 )
 
-// VerifyLedgerIntegrity checks (1) genesis-to-head hash chain continuity,
-// (2) non-negative canonical money strings across all account balances & platform equity,
-// and (3) exact accounting conservation (liabilities + equity == cash_hot + network_fee_expense).
+// VerifyLedgerIntegrity checks (1) genesis-to-head hash chain continuity plus recomputed canonical SHA-256 entry_hash
+// and zero-sum balanced postings per entry, (2) non-negative canonical money strings across all account balances &
+// platform equity, and (3) exact accounting conservation (liabilities + equity == cash_hot + network_fee_expense).
 func VerifyLedgerIntegrity(ctx context.Context, st store.Store) error {
 	rs, ok := st.(*store.RedisStore)
 	if !ok {
@@ -25,8 +27,8 @@ func VerifyLedgerIntegrity(ctx context.Context, st store.Store) error {
 					checkErr = fmt.Errorf("%w: broken memory ledger chain at index %d (got prev=%s want=%s)", ErrCorruptLedger, i, entry.PreviousHash, prev)
 					return nil
 				}
-				if entry.EntryHash == "" {
-					checkErr = fmt.Errorf("%w: empty entry hash at index %d", ErrCorruptLedger, i)
+				if err := verifyEntryHashAndPostings(entry); err != nil {
+					checkErr = fmt.Errorf("%w: memory ledger index %d: %v", ErrCorruptLedger, i, err)
 					return nil
 				}
 				prev = entry.EntryHash
@@ -61,8 +63,44 @@ func VerifyLedgerIntegrity(ctx context.Context, st store.Store) error {
 		if prev != expectedPrev {
 			return fmt.Errorf("%w: broken redis ledger chain at index %d (got prev=%s want=%s)", ErrCorruptLedger, i, prev, expectedPrev)
 		}
-		if curr == "" {
-			return fmt.Errorf("%w: empty entry_hash at index %d", ErrCorruptLedger, i)
+		ledgerID, _ := msg.Values["ledger_id"].(string)
+		opID, _ := msg.Values["op_id"].(string)
+		kind, _ := msg.Values["kind"].(string)
+		postingsRaw, _ := msg.Values["postings"].(string)
+		tsRaw, _ := msg.Values["ts"].(string)
+		var postings []store.Posting
+		if err := json.Unmarshal([]byte(postingsRaw), &postings); err != nil {
+			return fmt.Errorf("%w: invalid postings JSON at index %d: %v", ErrCorruptLedger, i, err)
+		}
+		ts, err := time.Parse(time.RFC3339Nano, tsRaw)
+		if err != nil {
+			return fmt.Errorf("%w: invalid timestamp at index %d: %v", ErrCorruptLedger, i, err)
+		}
+		var reqIDPtr, attIDPtr *string
+		if rStr, hasReq := msg.Values["req_id"].(string); hasReq {
+			reqIDPtr = &rStr
+		}
+		if aStr, hasAtt := msg.Values["attempt_id"].(string); hasAtt {
+			attIDPtr = &aStr
+		}
+		refID, hasRef := msg.Values["ref_id"].(string)
+		if !hasRef && reqIDPtr != nil {
+			refID = *reqIDPtr
+		}
+		reconstructed := store.LedgerEntry{
+			LedgerID:     ledgerID,
+			OperationID:  opID,
+			Kind:         kind,
+			RequestID:    reqIDPtr,
+			AttemptID:    attIDPtr,
+			CreatedAt:    ts.UTC(),
+			Postings:     postings,
+			ReferenceID:  refID,
+			PreviousHash: prev,
+			EntryHash:    curr,
+		}
+		if err := verifyEntryHashAndPostings(reconstructed); err != nil {
+			return fmt.Errorf("%w: redis ledger index %d: %v", ErrCorruptLedger, i, err)
 		}
 		expectedPrev = curr
 	}

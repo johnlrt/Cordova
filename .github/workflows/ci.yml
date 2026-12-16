@@ -45,7 +45,7 @@ jobs:
       - name: Run gosec static security analysis
         run: |
           go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
-          cd server && gosec -exclude=G104,G304 ./...
+          cd server && gosec ./...
       - run: make -C server test
       - run: make -C server build
       - run: make test-tokenizer-parity

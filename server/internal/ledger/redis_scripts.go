@@ -177,14 +177,14 @@ redis.call("XADD", outboxKey, "*", "op_id", opID, "kind", "deposit", "amount", a
 return {1, "ok"}
 `)
 
-// LuaReserveScript atomically checks control:billing, available balance + daily spend cap, moves available -> reserved.
-// KEYS: [1]=opKey, [2]=balKey, [3]=keySpendKey (may be dummy if apiKeyID==""), [4]=ledgerKey, [5]=headKey, [6]=outboxKey, [7]=ctlKey
-// ARGV: [1]=amount, [2]=opID, [3]=reqID, [4]=attemptID, [5]=now, [6]=expectedPrevHash, [7]=entryHash, [8]=ledgerID, [9]=postingsJSON, [10]=hasKeyCap ("1"/"0"), [11]=dailyCap, [12]=hasAPIKey ("1"/"0")
+// LuaReserveScript atomically checks control:billing, frozen state, available balance + key & account daily spend caps, moves available -> reserved.
+// KEYS: [1]=opKey, [2]=balKey, [3]=keySpendKey (may be dummy if apiKeyID==""), [4]=acctSpendKey, [5]=ledgerKey, [6]=headKey, [7]=outboxKey, [8]=ctlKey
+// ARGV: [1]=amount, [2]=opID, [3]=reqID, [4]=attemptID, [5]=now, [6]=expectedPrevHash, [7]=entryHash, [8]=ledgerID, [9]=postingsJSON, [10]=hasKeyCap ("1"/"0"), [11]=dailyCap, [12]=hasAPIKey ("1"/"0"), [13]=acctDailyCap
 var LuaReserveScript = redis.NewScript(luaDecimalHelpers + `
-local opKey, balKey, keySpendKey, ledgerKey, headKey, outboxKey, ctlKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7]
-local amount, opID, reqID, attemptID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON, hasKeyCap, dailyCap, hasAPIKey = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9], ARGV[10], ARGV[11], ARGV[12]
+local opKey, balKey, keySpendKey, acctSpendKey, ledgerKey, headKey, outboxKey, ctlKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7], KEYS[8]
+local amount, opID, reqID, attemptID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON, hasKeyCap, dailyCap, hasAPIKey, acctDailyCap = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9], ARGV[10], ARGV[11], ARGV[12], ARGV[13]
 
-if not check_key_type(opKey, "hash") or not check_key_type(balKey, "hash") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(outboxKey, "stream") or not check_key_type(ctlKey, "string") then
+if not check_key_type(opKey, "hash") or not check_key_type(balKey, "hash") or not check_key_type(acctSpendKey, "string") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(outboxKey, "stream") or not check_key_type(ctlKey, "string") then
   return {-3, "wrong_key_type"}
 end
 if hasAPIKey == "1" and not check_key_type(keySpendKey, "string") then
@@ -197,7 +197,10 @@ local ctl = redis.call("GET", ctlKey)
 if ctl and string.sub(ctl, 1, 6) == "closed" then
   return {-4, "billing_circuit_closed"}
 end
-if not is_valid_money(amount) then
+if redis.call("HGET", balKey, "frozen") == "1" then
+  return {-1, "account_frozen"}
+end
+if not is_valid_money(amount) or not is_valid_money(acctDailyCap) then
   return {-1, "invalid_amount"}
 end
 if hasKeyCap == "1" and not is_valid_money(dailyCap) then
@@ -220,6 +223,15 @@ local newAvail, err1 = dec_sub(curAvail, amount)
 local newRes, err2 = dec_add(curRes, amount)
 if err1 or err2 then return {-1, "overflow"} end
 
+local curAcctSpend = redis.call("GET", acctSpendKey)
+if not curAcctSpend then curAcctSpend = "0" end
+if not is_valid_money(curAcctSpend) then return {-3, "corrupt_balance"} end
+local newAcctSpend, errAcct = dec_add(curAcctSpend, amount)
+if errAcct then return {-1, "overflow"} end
+if dec_cmp(newAcctSpend, acctDailyCap) > 0 then
+  return {-1, "spend_cap_exceeded"}
+end
+
 local newKeySpend = "0"
 if hasAPIKey == "1" then
   local curSpend = redis.call("GET", keySpendKey)
@@ -235,6 +247,7 @@ end
 
 local balRev = bump_rev(balKey)
 redis.call("HSET", balKey, "available", newAvail, "reserved", newRes, "revision", balRev, "updated_at", now)
+redis.call("SET", acctSpendKey, newAcctSpend, "EX", 2764800)
 if hasAPIKey == "1" then
   redis.call("SET", keySpendKey, newKeySpend, "EX", 2764800)
 end
@@ -245,14 +258,14 @@ redis.call("XADD", outboxKey, "*", "op_id", opID, "kind", "reserve", "req_id", r
 return {1, "ok"}
 `)
 
-// LuaRefundScript atomically moves reserved -> available and releases key-spend if applicable.
-// KEYS: [1]=opKey, [2]=balKey, [3]=keySpendKey, [4]=ledgerKey, [5]=headKey, [6]=outboxKey, [7]=reqTermKey
+// LuaRefundScript atomically moves reserved -> available and releases key-spend and account-spend if applicable.
+// KEYS: [1]=opKey, [2]=balKey, [3]=keySpendKey, [4]=acctSpendKey, [5]=ledgerKey, [6]=headKey, [7]=outboxKey, [8]=reqTermKey
 // ARGV: [1]=amount, [2]=opID, [3]=reqID, [4]=attemptID, [5]=now, [6]=expectedPrevHash, [7]=entryHash, [8]=ledgerID, [9]=postingsJSON, [10]=hasAPIKey ("1"/"0")
 var LuaRefundScript = redis.NewScript(luaDecimalHelpers + `
-local opKey, balKey, keySpendKey, ledgerKey, headKey, outboxKey, reqTermKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7]
+local opKey, balKey, keySpendKey, acctSpendKey, ledgerKey, headKey, outboxKey, reqTermKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7], KEYS[8]
 local amount, opID, reqID, attemptID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON, hasAPIKey = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9], ARGV[10]
 
-if not check_key_type(opKey, "hash") or not check_key_type(balKey, "hash") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(outboxKey, "stream") or not check_key_type(reqTermKey, "string") then
+if not check_key_type(opKey, "hash") or not check_key_type(balKey, "hash") or not check_key_type(acctSpendKey, "string") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(outboxKey, "stream") or not check_key_type(reqTermKey, "string") then
   return {-3, "wrong_key_type"}
 end
 if hasAPIKey == "1" and not check_key_type(keySpendKey, "string") then
@@ -287,6 +300,16 @@ local newRes, err1 = dec_sub(curRes, amount)
 local newAvail, err2 = dec_add(curAvail, amount)
 if err1 or err2 then return {-1, "overflow"} end
 
+local newAcctSpend = nil
+local curAcctSpend = redis.call("GET", acctSpendKey)
+if curAcctSpend and is_valid_money(curAcctSpend) then
+  if dec_cmp(curAcctSpend, amount) >= 0 then
+    newAcctSpend = dec_sub(curAcctSpend, amount)
+  else
+    newAcctSpend = "0"
+  end
+end
+
 local newKeySpend = nil
 if hasAPIKey == "1" then
   local curSpend = redis.call("GET", keySpendKey)
@@ -301,6 +324,9 @@ end
 
 local balRev = bump_rev(balKey)
 redis.call("HSET", balKey, "reserved", newRes, "available", newAvail, "revision", balRev, "updated_at", now)
+if newAcctSpend ~= nil then
+  redis.call("SET", acctSpendKey, newAcctSpend, "EX", 2764800)
+end
 if newKeySpend ~= nil then
   redis.call("SET", keySpendKey, newKeySpend, "EX", 2764800)
 end
@@ -315,13 +341,13 @@ return {1, "ok"}
 `)
 
 // LuaSettleScript atomically settles reservation -> user refund + owner pending + platform equity.
-// KEYS: [1]=opKey, [2]=userBalKey, [3]=ownerBalKey, [4]=platKey, [5]=keySpendKey, [6]=ledgerKey, [7]=headKey, [8]=userAccLedgerKey, [9]=ownerAccLedgerKey, [10]=outboxKey, [11]=reqTermKey
+// KEYS: [1]=opKey, [2]=userBalKey, [3]=ownerBalKey, [4]=platKey, [5]=keySpendKey, [6]=acctSpendKey, [7]=ledgerKey, [8]=headKey, [9]=userAccLedgerKey, [10]=ownerAccLedgerKey, [11]=outboxKey, [12]=reqTermKey
 // ARGV: [1]=reserved, [2]=actual, [3]=ownerCredit, [4]=opID, [5]=reqID, [6]=attemptID, [7]=now, [8]=expectedPrevHash, [9]=entryHash, [10]=ledgerID, [11]=postingsJSON, [12]=userRowJSON, [13]=ownerRowJSON, [14]=hasAPIKey, [15]=sameAccount ("1"/"0")
 var LuaSettleScript = redis.NewScript(luaDecimalHelpers + `
-local opKey, userBalKey, ownerBalKey, platKey, keySpendKey, ledgerKey, headKey, userAccLedgerKey, ownerAccLedgerKey, outboxKey, reqTermKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7], KEYS[8], KEYS[9], KEYS[10], KEYS[11]
+local opKey, userBalKey, ownerBalKey, platKey, keySpendKey, acctSpendKey, ledgerKey, headKey, userAccLedgerKey, ownerAccLedgerKey, outboxKey, reqTermKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7], KEYS[8], KEYS[9], KEYS[10], KEYS[11], KEYS[12]
 local reserved, actual, ownerCredit, opID, reqID, attemptID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON, userRowJSON, ownerRowJSON, hasAPIKey, sameAccount = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9], ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14], ARGV[15]
 
-if not check_key_type(opKey, "hash") or not check_key_type(userBalKey, "hash") or not check_key_type(ownerBalKey, "hash") or not check_key_type(platKey, "hash") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(userAccLedgerKey, "list") or not check_key_type(ownerAccLedgerKey, "list") or not check_key_type(outboxKey, "stream") or not check_key_type(reqTermKey, "string") then
+if not check_key_type(opKey, "hash") or not check_key_type(userBalKey, "hash") or not check_key_type(ownerBalKey, "hash") or not check_key_type(platKey, "hash") or not check_key_type(acctSpendKey, "string") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(userAccLedgerKey, "list") or not check_key_type(ownerAccLedgerKey, "list") or not check_key_type(outboxKey, "stream") or not check_key_type(reqTermKey, "string") then
   return {-3, "wrong_key_type"}
 end
 if hasAPIKey == "1" and not check_key_type(keySpendKey, "string") then
@@ -366,6 +392,16 @@ local newOwnerPending, err3 = dec_add(curOwnerPending, ownerCredit)
 local newEquity, err4 = dec_add(curEquity, platformTake)
 if err1 or err2 or err3 or err4 then return {-1, "overflow"} end
 
+local curAcctSpend = redis.call("GET", acctSpendKey)
+if not curAcctSpend then curAcctSpend = "0" end
+if not is_valid_money(curAcctSpend) then return {-3, "corrupt_balance"} end
+local baseAcctSpend = "0"
+if dec_cmp(curAcctSpend, reserved) >= 0 then
+  baseAcctSpend = dec_sub(curAcctSpend, reserved)
+end
+local newAcctSpend, errAcct = dec_add(baseAcctSpend, actual)
+if errAcct then return {-1, "overflow"} end
+
 local newKeySpend = nil
 if hasAPIKey == "1" then
   local curSpend = redis.call("GET", keySpendKey)
@@ -390,6 +426,7 @@ else
 end
 local pRev = bump_rev(platKey)
 redis.call("HSET", platKey, "equity", newEquity, "revision", pRev, "updated_at", now)
+redis.call("SET", acctSpendKey, newAcctSpend, "EX", 2764800)
 if newKeySpend ~= nil then
   redis.call("SET", keySpendKey, newKeySpend, "EX", 2764800)
 end
@@ -712,7 +749,11 @@ if err1 or err2 or err3 then return {-1, "overflow"} end
 
 local balRev = bump_rev(balKey)
 local platRev = bump_rev(platKey)
-redis.call("HSET", balKey, "available", newAvail, "revision", balRev, "updated_at", now)
+if dec_cmp(deficitLoss, "0") > 0 then
+  redis.call("HSET", balKey, "available", newAvail, "frozen", "1", "revision", balRev, "updated_at", now)
+else
+  redis.call("HSET", balKey, "available", newAvail, "revision", balRev, "updated_at", now)
+end
 redis.call("HSET", platKey, "cash_hot", newCash, "chain_loss_expense", newLoss, "revision", platRev, "updated_at", now)
 redis.call("SET", headKey, entryHash)
 redis.call("XADD", ledgerKey, "*", "ledger_id", ledgerID, "op_id", opID, "kind", "reorg_reversal", "ref_id", refID, "postings", postingsJSON, "prev_hash", expectedPrevHash, "entry_hash", entryHash, "ts", now)

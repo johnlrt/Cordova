@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,12 +18,65 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
 	"github.com/johnlrt/deliciouscow/server/internal/wallet"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
 	defaultConfirmationsRequired = 10
 	defaultMinimumPayoutPiconero = types.Money(10_000_000_000)
 )
+
+func paginateSlice[T any](w http.ResponseWriter, r *http.Request, items []T, idOf func(T) string) (types.Page[T], bool) {
+	limit := 50
+	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+		n, err := strconv.Atoi(rawLim)
+		if err != nil || n < 1 || n > 100 {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "limit must be an integer between 1 and 100", types.ErrPtr("limit"))
+			return types.Page[T]{}, false
+		}
+		limit = n
+	}
+	start := 0
+	if rawCur := r.URL.Query().Get("cursor"); rawCur != "" {
+		if len(rawCur) > 512 {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "cursor too long", types.ErrPtr("cursor"))
+			return types.Page[T]{}, false
+		}
+		dec, err := base64.RawURLEncoding.DecodeString(rawCur)
+		if err != nil || !strings.HasPrefix(string(dec), "id:") {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid cursor", types.ErrPtr("cursor"))
+			return types.Page[T]{}, false
+		}
+		afterID := strings.TrimPrefix(string(dec), "id:")
+		foundIdx := -1
+		for i, it := range items {
+			if idOf(it) == afterID {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx < 0 {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "cursor not found", types.ErrPtr("cursor"))
+			return types.Page[T]{}, false
+		}
+		start = foundIdx + 1
+	}
+	if start >= len(items) {
+		return types.Page[T]{Data: []T{}, NextCursor: nil}, true
+	}
+	end := start + limit
+	var nextCursor *string
+	if end < len(items) {
+		lastID := idOf(items[end-1])
+		tok := base64.RawURLEncoding.EncodeToString([]byte("id:" + lastID))
+		nextCursor = &tok
+	} else {
+		end = len(items)
+	}
+	page := make([]T, end-start)
+	copy(page, items[start:end])
+	return types.Page[T]{Data: page, NextCursor: nextCursor}, true
+}
 
 func (s *Server) moneroNetwork() string {
 	if s.Network != "" {
@@ -175,10 +232,11 @@ func (s *Server) handleBillingDeposits(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
 	}
-	if out == nil {
-		out = []types.Deposit{}
+	page, ok := paginateSlice(w, r, out, func(d types.Deposit) string { return d.ID })
+	if !ok {
+		return
 	}
-	writeJSON(w, http.StatusOK, types.Page[types.Deposit]{Data: out, NextCursor: nil})
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) handleBillingHistory(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +262,11 @@ func (s *Server) handleBillingHistory(w http.ResponseWriter, r *http.Request) {
 			ReferenceID:          row.ReferenceID,
 		})
 	}
-	writeJSON(w, http.StatusOK, types.Page[types.LedgerView]{Data: out, NextCursor: nil})
+	page, ok := paginateSlice(w, r, out, func(l types.LedgerView) string { return l.ID })
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) handleGetPayoutSettings(w http.ResponseWriter, r *http.Request) {
@@ -259,13 +321,17 @@ func (s *Server) handlePutPayoutSettings(w http.ResponseWriter, r *http.Request)
 	now := s.Store.Now()
 	th := auth.SHA256Hex(req.StepUpToken)
 	var ps types.PayoutSettings
+	errAccountMissing := errors.New("account missing")
 	err := s.Store.WithLock(func(tx *store.Tx) error {
 		sut, ok := tx.StepUpTokens[th]
 		if !ok || sut.Used || sut.SessionID != ses.ID || sut.AccountID != ses.AccountID || now.After(sut.ExpiresAt) {
 			return store.ErrNotFound
 		}
-		sut.Used = true
 		acc := tx.Accounts[ses.AccountID]
+		if acc == nil {
+			return errAccountMissing
+		}
+		sut.Used = true
 		addr := req.Address
 		elig := now.Add(24 * time.Hour)
 		acc.PayoutAddress = &addr
@@ -281,6 +347,10 @@ func (s *Server) handlePutPayoutSettings(w http.ResponseWriter, r *http.Request)
 		}
 		return nil
 	})
+	if errors.Is(err, errAccountMissing) {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "account not found", nil)
+		return
+	}
 	if err != nil {
 		writeErr(w, r, contracts.ErrCodeVerificationRequired, "invalid or expired step_up_token", nil)
 		return
@@ -320,10 +390,11 @@ func (s *Server) handleBillingPayouts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
 	}
-	if out == nil {
-		out = []types.Payout{}
+	page, ok := paginateSlice(w, r, out, func(p types.Payout) string { return p.ID })
+	if !ok {
+		return
 	}
-	writeJSON(w, http.StatusOK, types.Page[types.Payout]{Data: out, NextCursor: nil})
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) handleDevDeposit(w http.ResponseWriter, r *http.Request) {
@@ -419,10 +490,11 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
 	}
-	if out == nil {
-		out = []types.UsageRow{}
+	page, ok := paginateSlice(w, r, out, func(u types.UsageRow) string { return u.RequestID })
+	if !ok {
+		return
 	}
-	writeJSON(w, http.StatusOK, types.Page[types.UsageRow]{Data: out, NextCursor: nil})
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request) {
@@ -496,8 +568,8 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "from must be before to", types.ErrPtr("from"))
 		return
 	}
-	if to.Sub(from) > 90*24*time.Hour {
-		writeErr(w, r, contracts.ErrCodeInvalidRequest, "analytics span cannot exceed 90 days", nil)
+	if to.Sub(from) > 30*24*time.Hour {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "analytics span cannot exceed 30 days", nil)
 		return
 	}
 	modelFilter := r.URL.Query().Get("model_id")
@@ -519,44 +591,105 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		latencies    []int64
 	}
 	m := make(map[string]*accBucket)
-	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
-		for _, u := range tx.Usage {
-			if u.AccountID != ses.AccountID || u.CreatedAt.Before(from) || u.CreatedAt.After(to) {
-				continue
+	loadedFromProjection := false
+	if modelFilter == "" {
+		if rs, ok := s.Store.(*store.RedisStore); ok && rs != nil {
+			startHr := from.UTC().Truncate(time.Hour)
+			endHr := to.UTC().Truncate(time.Hour)
+			type hrCmd struct {
+				hr  time.Time
+				cmd *redis.MapStringStringCmd
 			}
-			if modelFilter != "" && u.ModelID != modelFilter {
-				continue
-			}
-			var key string
-			if bucket == "hour" {
-				key = u.CreatedAt.UTC().Truncate(time.Hour).Format(time.RFC3339)
-			} else {
-				key = u.CreatedAt.UTC().Truncate(24 * time.Hour).Format(time.RFC3339)
-			}
-			b, ok := m[key]
-			if !ok {
-				b = &accBucket{Start: key}
-				m[key] = b
-			}
-			b.Requests++
-			b.InputTokens += int64(u.InputTokens)
-			b.OutputTokens += int64(u.OutputTokens)
-			if u.ChargedPiconero != nil {
-				b.Spend += *u.ChargedPiconero
-			}
-			if u.Status == "settled" {
-				b.Successes++
-			} else if u.Status == "refunded" || u.Status == "cancelled" {
-				b.Failures++
-			}
-			if u.LatencyMS != nil {
-				b.latencies = append(b.latencies, *u.LatencyMS)
+			var cmds []hrCmd
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			_, pipeErr := rs.Client().Pipelined(ctx, func(pipe redis.Pipeliner) error {
+				for h := startHr; !h.After(endHr); h = h.Add(time.Hour) {
+					key := fmt.Sprintf("%sanalytics:%s:%s", rs.KeyPrefix(), ses.AccountID, h.Format("2006010215"))
+					cmds = append(cmds, hrCmd{hr: h, cmd: pipe.HGetAll(ctx, key)})
+				}
+				return nil
+			})
+			cancel()
+			if pipeErr == nil {
+				for _, item := range cmds {
+					vals := item.cmd.Val()
+					if len(vals) == 0 {
+						continue
+					}
+					loadedFromProjection = true
+					var key string
+					if bucket == "hour" {
+						key = item.hr.UTC().Format(time.RFC3339)
+					} else {
+						key = item.hr.UTC().Truncate(24 * time.Hour).Format(time.RFC3339)
+					}
+					b, ok := m[key]
+					if !ok {
+						b = &accBucket{Start: key}
+						m[key] = b
+					}
+					reqs, _ := strconv.Atoi(vals["requests"])
+					succ, _ := strconv.Atoi(vals["successes"])
+					fail, _ := strconv.Atoi(vals["failures"])
+					inTok, _ := strconv.ParseInt(vals["input_tokens"], 10, 64)
+					outTok, _ := strconv.ParseInt(vals["output_tokens"], 10, 64)
+					spend, _ := types.ParseMoney(vals["spend_piconero"])
+					latSum, _ := strconv.ParseInt(vals["latency_sum_ms"], 10, 64)
+					latCnt, _ := strconv.ParseInt(vals["latency_count"], 10, 64)
+					b.Requests += reqs
+					b.Successes += succ
+					b.Failures += fail
+					b.InputTokens += inTok
+					b.OutputTokens += outTok
+					b.Spend += spend
+					if latCnt > 0 && latSum >= 0 {
+						avg := latSum / latCnt
+						b.latencies = append(b.latencies, avg)
+					}
+				}
 			}
 		}
-		return nil
-	}); err != nil {
-		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
-		return
+	}
+	if !loadedFromProjection {
+		if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+			for _, u := range tx.Usage {
+				if u.AccountID != ses.AccountID || u.CreatedAt.Before(from) || u.CreatedAt.After(to) {
+					continue
+				}
+				if modelFilter != "" && u.ModelID != modelFilter {
+					continue
+				}
+				var key string
+				if bucket == "hour" {
+					key = u.CreatedAt.UTC().Truncate(time.Hour).Format(time.RFC3339)
+				} else {
+					key = u.CreatedAt.UTC().Truncate(24 * time.Hour).Format(time.RFC3339)
+				}
+				b, ok := m[key]
+				if !ok {
+					b = &accBucket{Start: key}
+					m[key] = b
+				}
+				b.Requests++
+				b.InputTokens += int64(u.InputTokens)
+				b.OutputTokens += int64(u.OutputTokens)
+				if u.ChargedPiconero != nil {
+					b.Spend += *u.ChargedPiconero
+				}
+				if u.Status == "settled" {
+					b.Successes++
+				} else if u.Status == "refunded" || u.Status == "cancelled" {
+					b.Failures++
+				}
+				if u.LatencyMS != nil {
+					b.latencies = append(b.latencies, *u.LatencyMS)
+				}
+			}
+			return nil
+		}); err != nil {
+			writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+			return
+		}
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {

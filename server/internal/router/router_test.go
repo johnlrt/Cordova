@@ -669,3 +669,15 @@ func jsonStringField(raw json.RawMessage, field string) (string, bool) {
 	v, ok := m[field].(string)
 	return v, ok
 }
+
+func TestEmptyModelNodeRejectedByDefault(t *testing.T) {
+	st, _, rtr, ts, authCfg := setupRouterHarness(t, "", nil)
+	_ = seedAndConnectNode(t, st, authCfg, ts, uuid.NewString(), 99, 10, nil, nil)
+	if _, err := rtr.RouteAndClaim(context.Background(), router.RouteRequest{
+		ModelID:   "cordova-chat-small-v1",
+		RequestID: uuid.NewString(),
+		LeaseTTL:  time.Minute,
+	}); !errors.Is(err, router.ErrNoCapacity) {
+		t.Fatalf("expected empty-model node to be rejected with ErrNoCapacity by default, got %v", err)
+	}
+}

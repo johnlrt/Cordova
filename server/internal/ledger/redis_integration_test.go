@@ -276,7 +276,8 @@ func TestRedisConcurrentOverspendAbove2Pow53(t *testing.T) {
 	// Wait: MaxMoney is 9e18! (5 * 2_000_000_000_000_001) + 7 = 10_000_000_000_000_012 << 9e18 AND each chunk is > 2^50 (or > 2^53: spend chunk 1_801_439_850_948_199 * 5 > 2^53 total)!
 	// Even cleaner: deposit 5 * 1_000_000_000_000_000_000 = 5e18, race 20 reserves of 1e18 (Wait: 1e18 > 2^53 = 9.007e15!!).
 	_ = s1.WithLock(func(tx *store.Tx) error {
-		tx.Accounts["whale2"] = &store.Account{ID: "whale2", Username: "whale2", BalanceUpdatedAt: now}
+		whaleCap := ledger.MaxMoney
+		tx.Accounts["whale2"] = &store.Account{ID: "whale2", Username: "whale2", DailySpendCapPiconero: &whaleCap, BalanceUpdatedAt: now}
 		return nil
 	})
 	fiveChunks := types.Money(5_000_000_000_000_000_005) // 5 * (1e18 + 1), both balance and chunk > 2^53!

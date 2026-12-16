@@ -97,7 +97,18 @@ pub fn effective_ca_cert_path(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub fn build_http_client(ca_cert: Option<&Path>, proxy_url: Option<&str>) -> Result<Client> {
+    build_http_client_pinned(ca_cert, proxy_url, None)
+}
+
+pub fn build_http_client_pinned(
+    ca_cert: Option<&Path>,
+    proxy_url: Option<&str>,
+    pinned_resolve: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<Client> {
     let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addrs)) = pinned_resolve {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
     if let Some(px) = proxy_url {
         let cfg = parse_socks5h_url(px)?;
         let mut p = reqwest::Proxy::all(px)

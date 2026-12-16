@@ -6,13 +6,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
+	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/wallet"
 	"github.com/johnlrt/deliciouscow/server/internal/worker"
@@ -33,9 +36,19 @@ func main() {
 	}
 	defer func() { _ = writerLock.Release() }()
 
+	devMode := os.Getenv("DEV_MODE") == "1"
+	redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
+	if !devMode && redisAddr == "" {
+		log.Fatal("REDIS_ADDR is required when DEV_MODE=0")
+	}
+	redisPassword, err := auth.ReadSecretEnv("REDIS_PASSWORD")
+	if err != nil {
+		log.Fatalf("read REDIS_PASSWORD: %v", err)
+	}
+
 	var st store.Store
-	if redisAddr := os.Getenv("REDIS_ADDR"); redisAddr != "" {
-		rs, err := store.NewRedisStore(redisAddr, os.Getenv("REDIS_PASSWORD"), 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
+	if redisAddr != "" {
+		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}
@@ -57,21 +70,29 @@ func main() {
 	if netName == "" {
 		netName = "stagenet"
 	}
+	if devMode && strings.EqualFold(netName, "mainnet") {
+		log.Fatal("DEV_MODE=1 cannot be combined with MONERO_NETWORK=mainnet")
+	}
 	rpcUser := os.Getenv("MONERO_WALLET_RPC_USER")
-	rpcPass := strings.TrimSpace(os.Getenv("MONERO_WALLET_RPC_PASS"))
-	if rpcPass == "" {
-		if rpcPass, err = auth.ReadSecretEnv("MONERO_WALLET_RPC_PASS"); err != nil {
-			log.Fatalf("read MONERO_WALLET_RPC_PASS_FILE: %v", err)
-		}
+	rpcPass, err := auth.ReadSecretEnv("MONERO_WALLET_RPC_PASS")
+	if err != nil {
+		log.Fatalf("read MONERO_WALLET_RPC_PASS: %v", err)
 	}
 
+	rpcURL := strings.TrimSpace(os.Getenv("MONERO_WALLET_RPC"))
+	if !devMode && rpcURL == "" {
+		log.Fatal("MONERO_WALLET_RPC is required when DEV_MODE=0")
+	}
 	var wal wallet.Wallet = wallet.NewMockWallet(netName)
-	if rpcURL := os.Getenv("MONERO_WALLET_RPC"); rpcURL != "" {
+	if rpcURL != "" {
 		wal = wallet.NewMoneroRPCWalletWithAuth(rpcURL, netName, rpcUser, rpcPass)
 	}
 
 	var metaKey []byte
-	metaKeyHex := strings.TrimSpace(os.Getenv("PAYMENTS_METADATA_KEY_HEX"))
+	metaKeyHex, err := auth.ReadSecretEnv("PAYMENTS_METADATA_KEY_HEX")
+	if err != nil {
+		log.Fatalf("read PAYMENTS_METADATA_KEY_HEX: %v", err)
+	}
 	if metaKeyHex == "" {
 		if metaKeyHex, err = auth.ReadSecretEnv("PAYMENTS_METADATA_KEY"); err != nil {
 			log.Fatalf("read PAYMENTS_METADATA_KEY_FILE: %v", err)
@@ -83,6 +104,9 @@ func main() {
 			log.Fatalf("PAYMENTS_METADATA_KEY_HEX must decode to 32 bytes")
 		}
 		metaKey = decoded
+	}
+	if !devMode && len(metaKey) != 32 {
+		log.Fatal("32-byte PAYMENTS_METADATA_KEY_HEX or PAYMENTS_METADATA_KEY_FILE is required when DEV_MODE=0")
 	}
 
 	var reconf worker.ReconcileConfig
@@ -97,6 +121,7 @@ func main() {
 			log.Fatalf("parse COLD_ATTESTATION_FILE: %v", uErr)
 		}
 		reconf.ColdAttestation = &att
+		reconf.ColdAttestationPath = cleanAtt
 		reconf.RequireColdAttestation = true
 	}
 	if pkHex := strings.TrimSpace(os.Getenv("COLD_ATTESTATION_PUBKEY_HEX")); pkHex != "" {
@@ -107,16 +132,42 @@ func main() {
 		reconf.ColdPubKey = ed25519.PublicKey(pk)
 	}
 
+	metrics := &observability.Metrics{}
 	cfg := worker.Config{
 		TxMetadataKey:     metaKey,
 		TxMetadataKeyID:   strings.TrimSpace(os.Getenv("PAYMENTS_METADATA_KEY_ID")),
 		Reconcile:         reconf,
-		StrictC8:          os.Getenv("MONERO_WALLET_RPC") != "" && len(metaKey) == 32,
+		StrictC8:          !devMode || (rpcURL != "" && len(metaKey) == 32),
 		ReconcileInterval: worker.DefaultReconcileInterval,
+		Metrics:           metrics,
 	}
+
+	metricsAddr := strings.TrimSpace(os.Getenv("METRICS_ADDR"))
+	if metricsAddr == "" {
+		metricsAddr = ":9091"
+	}
+	mmux := http.NewServeMux()
+	mmux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		metrics.RefreshFromStore(r.Context(), st)
+		metrics.Handler().ServeHTTP(w, r)
+	})
+	metricsSrv := &http.Server{
+		Addr:              metricsAddr,
+		Handler:           mmux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Printf("payments metrics listening on %s", sanitizeLogVal(metricsAddr)) // #nosec G706 -- operator startup env config sanitized
+		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("payments metrics server stopped: %v", err)
+		}
+	}()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	log.Printf("cordova-payments single-writer worker started (network=%s lock=%s strict_c8=%v)", sanitizeLogVal(netName), sanitizeLogVal(lockPath), cfg.StrictC8) // #nosec G706 -- operator startup env config sanitized
 	worker.RunWithConfig(ctx, st, wal, worker.DefaultWorkerInterval, cfg)
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer shutCancel()
+	_ = metricsSrv.Shutdown(shutCtx)
 }

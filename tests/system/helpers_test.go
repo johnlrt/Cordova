@@ -188,6 +188,7 @@ func (u *apiUserClient) postJSON(t *testing.T, path string, body any, wantCode i
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequest(http.MethodPost, u.baseURL+path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", u.baseURL)
 	if u.csrf != "" {
 		req.Header.Set("X-CSRF-Token", u.csrf)
 	}

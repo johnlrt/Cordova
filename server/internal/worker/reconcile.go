@@ -8,10 +8,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -168,6 +171,7 @@ func DecryptTxMetadata(key []byte, stored string) (keyID, plainHex string, err e
 
 type ReconcileConfig struct {
 	ColdAttestation            *ColdAttestation
+	ColdAttestationPath        string
 	ColdPubKey                 ed25519.PublicKey
 	UncreditedInFlightPiconero types.Money
 	NextBatchPiconero          types.Money
@@ -208,18 +212,35 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 	rep.LedgerCashHotPiconero = pb.CashHot
 	rep.LedgerCashColdPiconero = pb.CashCold
 
-	if cfg.RequireColdAttestation || pb.CashCold > 0 || pb.CashInTransit > 0 || cfg.ColdAttestation != nil {
+	att := cfg.ColdAttestation
+	if p := strings.TrimSpace(cfg.ColdAttestationPath); p != "" {
+		raw, rErr := os.ReadFile(filepath.Clean(p)) // #nosec G304 G703 -- operator-configured COLD_ATTESTATION_FILE path
+		if rErr != nil {
+			_ = store.SetControl(ctx, st, "payouts", "closed:stale_cold_attestation")
+			rep.FailureReason = "stale_cold_attestation"
+			return rep, fmt.Errorf("%w: read %s: %v", ErrStaleColdAttestation, p, rErr)
+		}
+		var parsed ColdAttestation
+		if uErr := json.Unmarshal(raw, &parsed); uErr != nil {
+			_ = store.SetControl(ctx, st, "payouts", "closed:stale_cold_attestation")
+			rep.FailureReason = "stale_cold_attestation"
+			return rep, fmt.Errorf("%w: parse %s: %v", ErrStaleColdAttestation, p, uErr)
+		}
+		att = &parsed
+	}
+
+	if cfg.RequireColdAttestation || pb.CashCold > 0 || pb.CashInTransit > 0 || att != nil {
 		maxAge := cfg.MaxAttestationAge
 		if maxAge <= 0 {
 			maxAge = DefaultMaxColdAttestationAge
 		}
-		if err := VerifyColdAttestation(cfg.ColdAttestation, cfg.ColdPubKey, rpc.Network(), now, maxAge); err != nil {
+		if err := VerifyColdAttestation(att, cfg.ColdPubKey, rpc.Network(), now, maxAge); err != nil {
 			_ = store.SetControl(ctx, st, "payouts", "closed:stale_cold_attestation")
 			rep.FailureReason = "stale_cold_attestation"
 			return rep, err
 		}
-		attCold, _ := types.ParseMoney(cfg.ColdAttestation.CashColdPiconero)
-		attTransit, _ := types.ParseMoney(cfg.ColdAttestation.CashInTransitPiconero)
+		attCold, _ := types.ParseMoney(att.CashColdPiconero)
+		attTransit, _ := types.ParseMoney(att.CashInTransitPiconero)
 		if attCold != pb.CashCold || attTransit != pb.CashInTransit {
 			_ = store.SetControl(ctx, st, "payouts", "closed:cold_attestation_mismatch")
 			rep.FailureReason = "cold_attestation_mismatch"

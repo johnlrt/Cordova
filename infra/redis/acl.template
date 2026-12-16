@@ -2,14 +2,14 @@
 # Disable unauthenticated default user in production
 user default off
 
-# Control plane + router + limits + SSE/WS hub
-user cordova-server on >${REDIS_PASSWORD_SERVER} ~cv:v1:* ~* -@dangerous +@read +@write +@scripting +@stream +@hash +@set +@sortedset +@list +@transaction +ping +info +wait +waitaof +evalsha +eval +script
+# Control plane + router + limits + SSE/WS hub (least-privilege keyspace; no ~*)
+user cordova-server on >${REDIS_PASSWORD_SERVER} ~cv:v1:account:* ~cv:v1:accounts:idx ~cv:v1:session:* ~cv:v1:sessions:idx ~cv:v1:stepup:* ~cv:v1:stepups:idx ~cv:v1:live-ticket:* ~cv:v1:live-tickets:idx ~cv:v1:key:* ~cv:v1:keys:idx ~cv:v1:enrollment:* ~cv:v1:enrollments:idx ~cv:v1:node:* ~cv:v1:nodes:idx ~cv:v1:nonce:* ~cv:v1:nonces:idx ~cv:v1:request:* ~cv:v1:requests:idx ~cv:v1:idem:* ~cv:v1:idems:idx ~cv:v1:hold:* ~cv:v1:holds:idx ~cv:v1:earning-lot:* ~cv:v1:earning-lots:idx ~cv:v1:live-cache:* ~cv:v1:active-requests ~cv:v1:usage-by-req ~cv:v1:usage-by-key ~cv:v1:balance:* ~cv:v1:platform-balance ~cv:v1:operation:* ~cv:v1:key-spend:* ~cv:v1:spend:* ~cv:v1:req-terminal:* ~cv:v1:account-ledger:* ~cv:v1:ledger ~cv:v1:ledger-head ~cv:v1:outbox:financial ~cv:v1:control:* ~cv:v1:meta ~cv:v1:rl:* ~cv:v1:proj:* ~cv:v1:rank:* ~cv:v1:deposit:* ~cv:v1:deposits:idx ~cv:v1:payout:* ~cv:v1:payouts:idx -@dangerous +@read +@write +@scripting +@stream +@hash +@set +@sortedset +@list +@transaction +ping +info +wait +waitaof +evalsha +eval +script
 
 # Isolated single-writer Monero payment & reconciliation daemon
-user cordova-payments on >${REDIS_PASSWORD_PAYMENTS} ~cv:v1:* ~* -@dangerous +@read +@write +@scripting +@stream +@hash +@set +@list +ping +info +wait +waitaof +evalsha +eval +script
+user cordova-payments on >${REDIS_PASSWORD_PAYMENTS} ~cv:v1:account:* ~cv:v1:accounts:idx ~cv:v1:deposit:* ~cv:v1:deposits:idx ~cv:v1:payout:* ~cv:v1:payouts:idx ~cv:v1:earning-lot:* ~cv:v1:earning-lots:idx ~cv:v1:hold:* ~cv:v1:holds:idx ~cv:v1:balance:* ~cv:v1:platform-balance ~cv:v1:operation:* ~cv:v1:ledger ~cv:v1:ledger-head ~cv:v1:outbox:financial ~cv:v1:control:* ~cv:v1:meta -@dangerous +@read +@write +@scripting +@stream +@hash +@set +@list +ping +info +wait +waitaof +evalsha +eval +script
 
 # Kafka outbox publisher, ranker, and usage/live projections
-user cordova-workers on >${REDIS_PASSWORD_WORKERS} ~cv:v1:* ~* -@dangerous +@read +@write +@scripting +@stream +@hash +@list +ping +info +evalsha +eval +script
+user cordova-workers on >${REDIS_PASSWORD_WORKERS} ~cv:v1:outbox:financial ~cv:v1:rank:* ~cv:v1:proj:* ~cv:v1:node:* ~cv:v1:nodes:idx ~cv:v1:request:* ~cv:v1:requests:idx ~cv:v1:usage-by-req ~cv:v1:usage-by-key ~cv:v1:deposit:* ~cv:v1:payout:* ~cv:v1:ledger ~cv:v1:control:* ~cv:v1:meta -@dangerous +@read +@write +@scripting +@stream +@hash +@list +ping +info +evalsha +eval +script
 
 # Off-host backup & replica synchronization
 user cordova-replica on >${REDIS_PASSWORD_REPLICA} +psync +replconf +ping

@@ -114,7 +114,7 @@ func QuarantineAndHoldNode(
 					}
 				}
 				for _, lot := range tx.EarningLots {
-					if lot.OwnerAccountID == ownerID && lot.NodeID == nodeID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
+					if lot.OwnerAccountID == ownerID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
 						lot.Status = "available"
 						lot.PayoutID = ""
 					}
@@ -242,6 +242,7 @@ func ReleaseNodeHold(ctx context.Context, st store.Store, bus events.Bus, nodeID
 			if lot.NodeID == nodeID && (lot.Status == "held" || lot.HoldUntil != nil) {
 				if lot.Status == "held" {
 					lot.Status = "pending"
+					lot.HoldGeneration++
 				}
 				lot.MaturesAt = now
 				lot.HoldUntil = nil

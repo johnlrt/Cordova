@@ -107,7 +107,8 @@ func TestLedgerAbove2Pow53AndOverflow(t *testing.T) {
 	ctx := context.Background()
 
 	_ = st.WithLock(func(tx *store.Tx) error {
-		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "whale", BalanceUpdatedAt: now}
+		whaleCap := ledger.MaxMoney
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "whale", DailySpendCapPiconero: &whaleCap, BalanceUpdatedAt: now}
 		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "owner", BalanceUpdatedAt: now}
 		return nil
 	})
@@ -313,4 +314,122 @@ func TestFailureAndRecoveryLifecycle(t *testing.T) {
 	if err != nil || !balanced {
 		t.Fatalf("reconcile failed: l=%d c=%d balanced=%v err=%v", l, c, balanced, err)
 	}
+}
+
+func TestAccountDailySpendCapAndFrozenAccount(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+
+	keyCap := types.Money(700_000_000_000)
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "alice", BalanceUpdatedAt: now}
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "owner", BalanceUpdatedAt: now}
+		tx.APIKeys["k1"] = &store.APIKeyRecord{ID: "k1", AccountID: "u1", DailySpendCapPiconero: &keyCap}
+		tx.APIKeys["k2"] = &store.APIKeyRecord{ID: "k2", AccountID: "u1", DailySpendCapPiconero: &keyCap}
+		return nil
+	})
+	if _, err := ledger.ExecDeposit(ctx, st, "dep-cap", "u1", "txc", 5_000_000_000_000, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// k1 spends 600B (< keyCap 700B, < default account cap 1e12).
+	if _, err := ledger.ExecReserve(ctx, st, "res-k1", "u1", "k1", "req-k1", "att1", 600_000_000_000, now); err != nil {
+		t.Fatalf("k1 reserve failed: %v", err)
+	}
+	// k2 tries 500B (< keyCap 700B, but total 1.1e12 > DefaultAccountDailySpendCap 1e12) -> must fail.
+	if _, err := ledger.ExecReserve(ctx, st, "res-k2-over", "u1", "k2", "req-k2", "att1", 500_000_000_000, now); !errors.Is(err, ledger.ErrSpendCapExceeded) {
+		t.Fatalf("expected ErrSpendCapExceeded across multiple keys hitting account cap, got %v", err)
+	}
+	// Refunding 200B from k1 restores account cap headroom, allowing k2 500B (600B - 200B + 500B = 900B <= 1e12).
+	if _, err := ledger.ExecRefund(ctx, st, "ref-k1", "u1", "k1", "2026-12-15", "req-k1", "att1", 200_000_000_000, now); err != nil {
+		t.Fatalf("refund failed: %v", err)
+	}
+	if _, err := ledger.ExecReserve(ctx, st, "res-k2-ok", "u1", "k2", "req-k2b", "att1", 500_000_000_000, now); err != nil {
+		t.Fatalf("expected k2 reserve to succeed after refund restored account headroom, got %v", err)
+	}
+
+	// Freezing account u1 must block new reserves even when available balance & cap remain.
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"].Frozen = true
+		return nil
+	})
+	if _, err := ledger.ExecReserve(ctx, st, "res-frozen", "u1", "k2", "req-f", "att1", 1000, now); !errors.Is(err, ledger.ErrAccountFrozen) {
+		t.Fatalf("expected ErrAccountFrozen for frozen account, got %v", err)
+	}
+}
+
+func TestVerifyLedgerIntegrityDetectsTamperingAndReorgSplit(t *testing.T) {
+	// Use non-UTC local clock to verify canonical hash normalization matches UTC RFC3339Nano.
+	loc := time.FixedZone("UTC+4", 4*3600)
+	now := time.Date(2026, 12, 15, 16, 0, 0, 123456789, loc)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "alice", BalanceUpdatedAt: now}
+		return nil
+	})
+	if _, err := ledger.ExecDeposit(ctx, st, "dep-int-1", "u1", "tx1", 10_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.ExecReserve(ctx, st, "res-int-1", "u1", "", "req-1", "att1", 4_000, now); err != nil {
+		t.Fatal(err)
+	}
+	applied, deficit, err := ledger.ExecReorgReversal(ctx, st, "reorg-1", "u1", "tx1", 10_000, now)
+	if err != nil || !applied || deficit != 4_000 {
+		t.Fatalf("expected reorg deficit 4000 (available 6000), got applied=%v deficit=%d err=%v", applied, deficit, err)
+	}
+	if err := ledger.VerifyLedgerIntegrity(ctx, st); err != nil {
+		t.Fatalf("valid ledger must pass VerifyLedgerIntegrity: %v", err)
+	}
+
+	// Mutating posting amount while keeping prev_hash/entry_hash intact must be caught!
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Ledger[0].Postings[0].DeltaPiconero = "99999"
+		return nil
+	})
+	if err := ledger.VerifyLedgerIntegrity(ctx, st); !errors.Is(err, ledger.ErrCorruptLedger) {
+		t.Fatalf("expected ErrCorruptLedger after tampering posting delta, got %v", err)
+	}
+}
+
+func TestSettleForDayDoesNotClobberNextDaySpend(t *testing.T) {
+	day1 := time.Date(2026, 12, 15, 23, 59, 55, 0, time.UTC)
+	day2 := day1.Add(15 * time.Second)
+	st, _ := store.NewMemoryStore("", func() time.Time { return day2 })
+	ctx := context.Background()
+
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "alice", BalanceUpdatedAt: day1}
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "owner", BalanceUpdatedAt: day1}
+		tx.APIKeys["k1"] = &store.APIKeyRecord{ID: "k1", AccountID: "u1", CreatedAt: day1}
+		return nil
+	})
+	if _, err := ledger.ExecDeposit(ctx, st, "dep-mid", "u1", "tx1", 100_000, day1); err != nil {
+		t.Fatal(err)
+	}
+	// Reserve on Day 1
+	if _, err := ledger.ExecReserve(ctx, st, "res-d1", "u1", "k1", "req-d1", "att1", 10_000, day1); err != nil {
+		t.Fatal(err)
+	}
+	// Reserve on Day 2 (advances key & account DailySpentDate to 2026-12-16)
+	if _, err := ledger.ExecReserve(ctx, st, "res-d2", "u1", "k1", "req-d2", "att1", 5_000, day2); err != nil {
+		t.Fatal(err)
+	}
+	// Late settle of Day 1 request during Day 2 MUST NOT clobber Day 2's 5000 spend or DailySpentDate.
+	if _, err := ledger.ExecSettle(ctx, st, "set-d1", "u1", "o1", "k1", "2026-12-15", "req-d1", "att1", 10_000, 4_000, 3_200, day2); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		k := tx.APIKeys["k1"]
+		if k.DailySpentDate != "2026-12-16" || k.DailySpentPiconero != 5_000 {
+			t.Fatalf("Day 1 settle clobbered Day 2 key spend: date=%q spent=%d", k.DailySpentDate, k.DailySpentPiconero)
+		}
+		acc := tx.Accounts["u1"]
+		if acc.DailySpentDate != "2026-12-16" || acc.DailySpentPiconero != 5_000 {
+			t.Fatalf("Day 1 settle clobbered Day 2 account spend: date=%q spent=%d", acc.DailySpentDate, acc.DailySpentPiconero)
+		}
+		return nil
+	})
 }

@@ -3,10 +3,14 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/johnlrt/deliciouscow/server/internal/types"
@@ -33,12 +37,54 @@ type RedisStore struct {
 	clock     func() time.Time
 }
 
-func NewRedisStore(addr, password string, db int, requireReplica bool, clock func() time.Time) (*RedisStore, error) {
-	rdb := redis.NewClient(&redis.Options{
+// BuildRedisOptions constructs redis.Options with optional ACL username (`REDIS_USERNAME`)
+// and mutual/server TLS (`REDIS_TLS_ENABLED`, `REDIS_TLS_CA`, `REDIS_TLS_CERT`, `REDIS_TLS_KEY`).
+func BuildRedisOptions(addr, password string, db int) (*redis.Options, error) {
+	opts := &redis.Options{
 		Addr:     addr,
+		Username: strings.TrimSpace(os.Getenv("REDIS_USERNAME")),
 		Password: password,
 		DB:       db,
-	})
+	}
+	tlsFlag := strings.ToLower(strings.TrimSpace(os.Getenv("REDIS_TLS_ENABLED")))
+	if tlsFlag == "1" || tlsFlag == "true" {
+		tlsCfg := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+		if caPath := strings.TrimSpace(os.Getenv("REDIS_TLS_CA")); caPath != "" {
+			pemBytes, err := os.ReadFile(caPath) // #nosec G304 -- operator-configured CA path
+			if err != nil {
+				return nil, fmt.Errorf("read REDIS_TLS_CA: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				return nil, errors.New("invalid PEM certificate in REDIS_TLS_CA")
+			}
+			tlsCfg.RootCAs = pool
+		}
+		certPath := strings.TrimSpace(os.Getenv("REDIS_TLS_CERT"))
+		keyPath := strings.TrimSpace(os.Getenv("REDIS_TLS_KEY"))
+		if (certPath == "") != (keyPath == "") {
+			return nil, errors.New("REDIS_TLS_CERT and REDIS_TLS_KEY must both be set")
+		}
+		if certPath != "" && keyPath != "" {
+			cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+			if err != nil {
+				return nil, fmt.Errorf("load REDIS_TLS client cert/key: %w", err)
+			}
+			tlsCfg.Certificates = []tls.Certificate{cert}
+		}
+		opts.TLSConfig = tlsCfg
+	}
+	return opts, nil
+}
+
+func NewRedisStore(addr, password string, db int, requireReplica bool, clock func() time.Time) (*RedisStore, error) {
+	opts, err := BuildRedisOptions(addr, password, db)
+	if err != nil {
+		return nil, err
+	}
+	rdb := redis.NewClient(opts)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := rdb.Ping(ctx).Err(); err != nil {
@@ -137,6 +183,9 @@ func overlayBalanceFields(acc *Account, fields map[string]string) {
 	if v, ok := fields["payout_reserved"]; ok {
 		acc.PayoutReservedPiconero = parseRedisMoney(v)
 	}
+	if v, ok := fields["frozen"]; ok {
+		acc.Frozen = v == "1"
+	}
 	if v, ok := fields["updated_at"]; ok && v != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
 			acc.BalanceUpdatedAt = ts
@@ -164,6 +213,7 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		ucodeCmd     *redis.MapStringStringCmd
 		dcodeCmd     *redis.MapStringStringCmd
 		nodeIdxCmd   *redis.StringSliceCmd
+		holdIdxCmd   *redis.StringSliceCmd
 		nonceIdxCmd  *redis.StringSliceCmd
 		jtiCmd       *redis.MapStringStringCmd
 		reqIdxCmd    *redis.StringSliceCmd
@@ -175,7 +225,6 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		liveIdxCmd   *redis.StringSliceCmd
 		resRevCmd    *redis.MapStringStringCmd
 		platCmd      *redis.MapStringStringCmd
-		ledgerCmd    *redis.XMessageSliceCmd
 	)
 
 	_, err := cmdable.Pipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -196,6 +245,7 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		ucodeCmd = pipe.HGetAll(ctx, r.k("user-codes"))
 		dcodeCmd = pipe.HGetAll(ctx, r.k("device-codes"))
 		nodeIdxCmd = pipe.SMembers(ctx, r.k("nodes:idx"))
+		holdIdxCmd = pipe.SMembers(ctx, r.k("holds:idx"))
 		nonceIdxCmd = pipe.SMembers(ctx, r.k("nonces:idx"))
 		jtiCmd = pipe.HGetAll(ctx, r.k("jtis"))
 		reqIdxCmd = pipe.LRange(ctx, r.k("requests:idx"), 0, -1)
@@ -207,7 +257,6 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		liveIdxCmd = pipe.SMembers(ctx, r.k("live-cache:accounts"))
 		resRevCmd = pipe.HGetAll(ctx, r.k("resource-rev"))
 		platCmd = pipe.HGetAll(ctx, r.k("platform-balance"))
-		ledgerCmd = pipe.XRange(ctx, r.k("ledger"), "-", "+")
 		return nil
 	})
 	if err != nil && !errors.Is(err, redis.Nil) {
@@ -265,44 +314,6 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		t.VerificationExpense = parseRedisMoney(platFields["verification_expense"])
 		t.ChainLossExpense = parseRedisMoney(platFields["chain_loss_expense"])
 	}
-	for _, msg := range ledgerCmd.Val() {
-		var entry LedgerEntry
-		if s, ok := msg.Values["ledger_id"].(string); ok {
-			entry.LedgerID = s
-		}
-		if s, ok := msg.Values["op_id"].(string); ok {
-			entry.OperationID = s
-		}
-		if s, ok := msg.Values["kind"].(string); ok {
-			entry.Kind = s
-		}
-		if s, ok := msg.Values["req_id"].(string); ok && s != "" {
-			cp := s
-			entry.RequestID = &cp
-		}
-		if s, ok := msg.Values["attempt_id"].(string); ok && s != "" {
-			cp := s
-			entry.AttemptID = &cp
-		}
-		if s, ok := msg.Values["ref_id"].(string); ok {
-			entry.ReferenceID = s
-		}
-		if s, ok := msg.Values["prev_hash"].(string); ok {
-			entry.PreviousHash = s
-		}
-		if s, ok := msg.Values["entry_hash"].(string); ok {
-			entry.EntryHash = s
-		}
-		if s, ok := msg.Values["postings"].(string); ok && s != "" {
-			_ = json.Unmarshal([]byte(s), &entry.Postings)
-		}
-		if s, ok := msg.Values["ts"].(string); ok && s != "" {
-			if ts, perr := time.Parse(time.RFC3339Nano, s); perr == nil {
-				entry.CreatedAt = ts
-			}
-		}
-		t.Ledger = append(t.Ledger, entry)
-	}
 
 	// Build second pipelined batch for entity JSON values + live account balance hashes
 	accIDs := accIdxCmd.Val()
@@ -312,6 +323,7 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 	keyIDs := keyIdxCmd.Val()
 	enrIDs := enrIdxCmd.Val()
 	nodeIDs := nodeIdxCmd.Val()
+	holdIDs := holdIdxCmd.Val()
 	nonceIDs := nonceIdxCmd.Val()
 	reqIDs := reqIdxCmd.Val()
 	idemIDs := idemIdxCmd.Val()
@@ -377,6 +389,12 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		var nr NodeRecord
 		if json.Unmarshal([]byte(raw), &nr) == nil {
 			t.Nodes[id] = &nr
+		}
+	})
+	appendKeys(holdIDs, "hold:", func(id, raw string) {
+		var hr HoldRecord
+		if json.Unmarshal([]byte(raw), &hr) == nil {
+			t.Holds[id] = &hr
 		}
 	})
 	appendKeys(nonceIDs, "nonce:", func(id, raw string) {
@@ -468,6 +486,7 @@ type txSerializedSnapshot struct {
 	apiKeys        map[string][]byte
 	enrollments    map[string][]byte
 	nodes          map[string][]byte
+	holds          map[string][]byte
 	nodeChallenges map[string][]byte
 	idems          map[string][]byte
 	earningLots    map[string][]byte
@@ -518,6 +537,7 @@ func captureSnapshot(t *Tx) *txSerializedSnapshot {
 		apiKeys:        serializeMap(t.APIKeys),
 		enrollments:    serializeMap(t.Enrollments),
 		nodes:          serializeMap(t.Nodes),
+		holds:          serializeMap(t.Holds),
 		nodeChallenges: serializeMap(t.NodeChallenges),
 		idems:          serializeMap(t.Idempotency),
 		earningLots:    serializeMap(t.EarningLots),
@@ -645,18 +665,27 @@ func diffOrderedList(ctx context.Context, pipe redis.Pipeliner, listKey, itemPre
 }
 
 func (r *RedisStore) diffPersistTx(ctx context.Context, pipe redis.Pipeliner, before *txSerializedSnapshot, afterState *Tx, after *txSerializedSnapshot) {
-	// Seed balance hash lazily only for brand-new accounts if tests pre-seeded non-zero fields without ExecDeposit
-	for id := range after.accounts {
-		if _, existed := before.accounts[id]; !existed {
-			acc := afterState.Accounts[id]
-			if acc != nil && (acc.AvailablePiconero > 0 || acc.ReservedPiconero > 0 || acc.EarningsPendingPiconero > 0 || acc.EarningsAvailablePiconero > 0 || acc.PayoutReservedPiconero > 0) {
-				bKey := r.k("balance:" + id)
-				pipe.HSetNX(ctx, bKey, "available", acc.AvailablePiconero.String())
-				pipe.HSetNX(ctx, bKey, "reserved", acc.ReservedPiconero.String())
-				pipe.HSetNX(ctx, bKey, "earnings_pending", acc.EarningsPendingPiconero.String())
-				pipe.HSetNX(ctx, bKey, "earnings_available", acc.EarningsAvailablePiconero.String())
-				pipe.HSetNX(ctx, bKey, "payout_reserved", acc.PayoutReservedPiconero.String())
+	// Seed balance hash lazily for brand-new accounts with non-zero balances, and keep frozen flag synchronized.
+	for id, rawAfter := range after.accounts {
+		acc := afterState.Accounts[id]
+		if acc == nil {
+			continue
+		}
+		rawBefore, existed := before.accounts[id]
+		if !existed && (acc.AvailablePiconero > 0 || acc.ReservedPiconero > 0 || acc.EarningsPendingPiconero > 0 || acc.EarningsAvailablePiconero > 0 || acc.PayoutReservedPiconero > 0) {
+			bKey := r.k("balance:" + id)
+			pipe.HSetNX(ctx, bKey, "available", acc.AvailablePiconero.String())
+			pipe.HSetNX(ctx, bKey, "reserved", acc.ReservedPiconero.String())
+			pipe.HSetNX(ctx, bKey, "earnings_pending", acc.EarningsPendingPiconero.String())
+			pipe.HSetNX(ctx, bKey, "earnings_available", acc.EarningsAvailablePiconero.String())
+			pipe.HSetNX(ctx, bKey, "payout_reserved", acc.PayoutReservedPiconero.String())
+		}
+		if (!existed && acc.Frozen) || (existed && !bytes.Equal(rawBefore, rawAfter)) {
+			frozenVal := "0"
+			if acc.Frozen {
+				frozenVal = "1"
 			}
+			pipe.HSet(ctx, r.k("balance:"+id), "frozen", frozenVal)
 		}
 	}
 
@@ -667,6 +696,7 @@ func (r *RedisStore) diffPersistTx(ctx context.Context, pipe redis.Pipeliner, be
 	diffEntityCollection(ctx, pipe, r.k("keys:idx"), r.k("key:"), before.apiKeys, after.apiKeys)
 	diffEntityCollection(ctx, pipe, r.k("enrollments:idx"), r.k("enrollment:"), before.enrollments, after.enrollments)
 	diffEntityCollection(ctx, pipe, r.k("nodes:idx"), r.k("node:"), before.nodes, after.nodes)
+	diffEntityCollection(ctx, pipe, r.k("holds:idx"), r.k("hold:"), before.holds, after.holds)
 	diffEntityCollection(ctx, pipe, r.k("nonces:idx"), r.k("nonce:"), before.nodeChallenges, after.nodeChallenges)
 	diffEntityCollection(ctx, pipe, r.k("idems:idx"), r.k("idem:"), before.idems, after.idems)
 	diffEntityCollection(ctx, pipe, r.k("earning-lots:idx"), r.k("earning-lot:"), before.earningLots, after.earningLots)

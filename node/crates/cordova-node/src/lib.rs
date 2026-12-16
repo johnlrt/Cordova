@@ -22,7 +22,7 @@ pub mod config {
     pub use cordova_node_credentials::{
         default_config_path, default_model_dir, delete_config, generate_or_load_salt, load_config,
         load_settings, redact_proxy_url, save_config, save_config_with_keyring, save_settings,
-        NodeConfig, NodeSettings,
+        strip_proxy_password, NodeConfig, NodeSettings,
     };
 
     pub fn compute_hwid_hash(salt: &str) -> String {

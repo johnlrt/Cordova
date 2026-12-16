@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -121,16 +123,45 @@ func (s *Server) cancelKeyRequests(keyID string) {
 	}
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
-	if _, err := contracts.ParseID(reqID); err != nil {
-		reqID = uuid.NewString()
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
+}
+
+func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := sr.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("hijack unsupported")
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Always mint an authoritative server-side UUIDv4; never trust client X-Request-ID.
+	reqID := uuid.NewString()
 	w.Header().Set("X-Request-ID", reqID)
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	s.mux.ServeHTTP(w, r)
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	s.mux.ServeHTTP(rec, r)
+	if s.Metrics != nil && rec.status >= 500 {
+		s.Metrics.Requests5xx.Add(1)
+	}
 }
 
 func (s *Server) routes() {
@@ -165,9 +196,23 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/node/auth/token", s.handleNodeAuthToken)
 	s.mux.HandleFunc("GET /api/node/ws", s.Hub.ServeNodeWS)
 
-	// Live Dashboard WS (C4 ticketed handshake)
+	// Live Dashboard WS (C4 cookie-authenticated + Origin-verified + ticketed handshake)
 	s.mux.HandleFunc("GET /api/live", func(w http.ResponseWriter, r *http.Request) {
-		s.Hub.ServeLiveWS(w, r)
+		if r.URL.Query().Has("token") || r.URL.Query().Has("ticket") || r.URL.Query().Has("auth") {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "query token authentication is forbidden; use live.auth ticket", nil)
+			return
+		}
+		ses, err := s.resolveSession(r)
+		if err != nil {
+			writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
+			return
+		}
+		originHost, msg, ok := s.validateOrigin(r, true)
+		if !ok {
+			writeErr(w, r, contracts.ErrCodeCSRFFailed, msg, nil)
+			return
+		}
+		s.Hub.ServeLiveWSWithSession(w, r, ses.ID, ses.AccountID, originHost)
 	})
 
 	// Billing
@@ -354,23 +399,41 @@ func (s *Server) resolveSession(r *http.Request) (*store.Session, error) {
 	return out, err
 }
 
-func (s *Server) requireSessionCSRF(w http.ResponseWriter, r *http.Request) (*store.Session, bool) {
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		parsed, err := url.Parse(origin)
-		if err != nil || parsed.Host == "" {
-			writeErr(w, r, contracts.ErrCodeCSRFFailed, "invalid Origin header", nil)
-			return nil, false
+func (s *Server) validateOrigin(r *http.Request, requireHeader bool) (string, string, bool) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		if requireHeader {
+			return "", "Origin header required", false
 		}
-		expectedHost := r.Host
-		if s.PublicOrigin != "" {
-			if pubURL, err := url.Parse(s.PublicOrigin); err == nil && pubURL.Host != "" {
-				expectedHost = pubURL.Host
+		return "", "", true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", "invalid Origin header", false
+	}
+	expectedHost := r.Host
+	expectedScheme := "http"
+	if r.TLS != nil {
+		expectedScheme = "https"
+	}
+	if s.PublicOrigin != "" {
+		if pubURL, err := url.Parse(s.PublicOrigin); err == nil && pubURL.Host != "" {
+			expectedHost = pubURL.Host
+			if pubURL.Scheme != "" {
+				expectedScheme = pubURL.Scheme
 			}
 		}
-		if !strings.EqualFold(parsed.Host, expectedHost) {
-			writeErr(w, r, contracts.ErrCodeCSRFFailed, "cross-origin request blocked", nil)
-			return nil, false
-		}
+	}
+	if !strings.EqualFold(parsed.Scheme, expectedScheme) || !strings.EqualFold(parsed.Host, expectedHost) {
+		return "", "cross-origin request blocked", false
+	}
+	return parsed.Host, "", true
+}
+
+func (s *Server) requireSessionCSRF(w http.ResponseWriter, r *http.Request) (*store.Session, bool) {
+	if _, msg, ok := s.validateOrigin(r, true); !ok {
+		writeErr(w, r, contracts.ErrCodeCSRFFailed, msg, nil)
+		return nil, false
 	}
 	ses, err := s.resolveSession(r)
 	if err != nil {

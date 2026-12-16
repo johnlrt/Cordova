@@ -2,6 +2,7 @@ package limits
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -93,31 +94,96 @@ func (l *Limiter) now() time.Time {
 	return time.Now().UTC()
 }
 
-// EphemeralSourceHash hashes remote client IP with an ephemeral salt/pepper without storing raw IPs (Security 2 / C2).
+var (
+	trustedProxyMu    sync.RWMutex
+	trustedProxyCIDRs []*net.IPNet
+)
+
+// ParseTrustedProxies parses a comma-separated list of IP CIDRs (or single IPs).
+func ParseTrustedProxies(csv string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, part := range strings.Split(csv, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if _, cidr, err := net.ParseCIDR(p); err == nil {
+			out = append(out, cidr)
+			continue
+		}
+		if ip := net.ParseIP(p); ip != nil {
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return out
+}
+
+// SetTrustedProxies configures CIDRs permitted to supply X-Real-IP / X-Forwarded-For headers.
+func SetTrustedProxies(cidrs []*net.IPNet) {
+	trustedProxyMu.Lock()
+	defer trustedProxyMu.Unlock()
+	trustedProxyCIDRs = append([]*net.IPNet(nil), cidrs...)
+}
+
+func isTrustedProxyIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	trustedProxyMu.RLock()
+	defer trustedProxyMu.RUnlock()
+	for _, cidr := range trustedProxyCIDRs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// EphemeralSourceHash hashes remote client IP with a 24h-rotating keyed HMAC without storing raw IPs (Security 2 / C2).
 func EphemeralSourceHash(r *http.Request, pepper []byte) string {
-	ip := strings.TrimSpace(r.Header.Get("X-Real-IP"))
-	if ip == "" {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if idx := strings.IndexByte(xff, ','); idx >= 0 {
-				ip = strings.TrimSpace(xff[:idx])
-			} else {
-				ip = xff
+	return EphemeralSourceHashAt(r, pepper, time.Now().UTC())
+}
+
+// EphemeralSourceHashAt hashes the validated client IP using a UTC-day-rotated HMAC key.
+// Forwarded headers are honored only when r.RemoteAddr belongs to a configured trusted proxy CIDR.
+func EphemeralSourceHashAt(r *http.Request, pepper []byte, now time.Time) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	peerIP := net.ParseIP(remote)
+	ip := remote
+
+	if peerIP != nil && isTrustedProxyIP(peerIP) {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if parsed := net.ParseIP(xri); parsed != nil {
+				ip = parsed.String()
+			}
+		} else if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if parsed := net.ParseIP(cand); parsed != nil {
+					ip = parsed.String()
+					if !isTrustedProxyIP(parsed) {
+						break
+					}
+				}
 			}
 		}
 	}
-	if ip == "" {
-		host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-		if err == nil {
-			ip = host
-		} else {
-			ip = strings.TrimSpace(r.RemoteAddr)
-		}
-	}
-	h := sha256.New()
-	h.Write(pepper)
-	h.Write([]byte("|src|"))
-	h.Write([]byte(ip))
-	return hex.EncodeToString(h.Sum(nil))[:32]
+
+	day := now.UTC().Format("2006-01-02")
+	mac := hmac.New(sha256.New, pepper)
+	mac.Write([]byte("src|"))
+	mac.Write([]byte(day))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(ip))
+	return hex.EncodeToString(mac.Sum(nil))[:32]
 }
 
 var fixedWindowScript = redis.NewScript(`
@@ -319,6 +385,75 @@ func (l *Limiter) CheckAuthRate(ctx context.Context, sourceHash string) error {
 	}
 	bucket := l.now().Format("200601021504")
 	return l.incFixedWindow(ctx, fmt.Sprintf("auth:%s:%s", sourceHash, bucket), l.cfg.AuthPerMin, time.Minute)
+}
+
+// CheckAuthAttemptRate atomically bounds auth attempts per source and username before expensive Argon2id work.
+func (l *Limiter) CheckAuthAttemptRate(ctx context.Context, sourceHash, usernameHash string) error {
+	if l == nil {
+		return nil
+	}
+	lim := l.cfg.AuthPerMin * 2
+	if lim < 10 {
+		lim = 10
+	}
+	bucket := l.now().Format("200601021504")
+	if sourceHash != "" {
+		if err := l.incFixedWindow(ctx, fmt.Sprintf("authatt:src:%s:%s", sourceHash, bucket), lim, time.Minute); err != nil {
+			return err
+		}
+	}
+	if usernameHash != "" {
+		if err := l.incFixedWindow(ctx, fmt.Sprintf("authatt:usr:%s:%s", usernameHash, bucket), lim, time.Minute); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckTOTPActionRate atomically limits TOTP setup, TOTP confirmation, and step-up verification attempts.
+func (l *Limiter) CheckTOTPActionRate(ctx context.Context, action, sourceHash, accountID string) error {
+	if l == nil {
+		return nil
+	}
+	lim := l.cfg.AuthPerMin
+	if lim <= 0 {
+		lim = 5
+	}
+	srcLim := lim * 2
+	if srcLim < 10 {
+		srcLim = 10
+	}
+	bucket := l.now().Format("200601021504")
+	if accountID != "" {
+		if err := l.incFixedWindow(ctx, fmt.Sprintf("%s:acct:%s:%s", action, accountID, bucket), lim, time.Minute); err != nil {
+			return err
+		}
+	}
+	if sourceHash != "" {
+		if err := l.incFixedWindow(ctx, fmt.Sprintf("%s:src:%s:%s", action, sourceHash, bucket), srcLim, time.Minute); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckNodeAuthRate atomically limits node challenge and token exchange requests per node and source.
+func (l *Limiter) CheckNodeAuthRate(ctx context.Context, action, sourceHash, nodeID string) error {
+	if l == nil {
+		return nil
+	}
+	bucket := l.now().Format("200601021504")
+	if nodeID != "" {
+		if err := l.incFixedWindow(ctx, fmt.Sprintf("%s:node:%s:%s", action, nodeID, bucket), 20, time.Minute); err != nil {
+			return err
+		}
+	}
+	if sourceHash != "" {
+		if err := l.incFixedWindow(ctx, fmt.Sprintf("%s:src:%s:%s", action, sourceHash, bucket), 60, time.Minute); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (l *Limiter) CheckEnrollmentCreateRate(ctx context.Context, sourceHash string) error {

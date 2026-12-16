@@ -182,3 +182,67 @@ func TestProcessorOutOfOrderAndReplayWithRedis(t *testing.T) {
 		t.Fatal("expected invalid JSON event routed to DLQ")
 	}
 }
+
+func TestRankerUptimeWallClockAndStateSurvivesRestart(t *testing.T) {
+	cur := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	ms, err := store.NewMemoryStore("", func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ms.WithLock(func(tx *store.Tx) error {
+		tx.Nodes["n-off"] = &store.NodeRecord{ID: "n-off", OwnerAccountID: "o1", Status: "online", CreatedAt: cur}
+		return nil
+	})
+	bus := events.NewMemoryBus()
+	proc1 := ranking.NewProcessor(ms, bus, "ranker-v1")
+	ctx := context.Background()
+	nid := "n-off"
+	mk := func(seq int64, et string, payload map[string]any) []byte {
+		b, _ := json.Marshal(events.EventEnvelope{
+			V: 1, EventID: uuid.NewString(), EventType: et,
+			OccurredAt: cur.Format(time.RFC3339), ObservedAt: cur.Format(time.RFC3339),
+			NodeID: &nid, Sequence: seq, Payload: payload,
+		})
+		return b
+	}
+
+	_, _, _ = proc1.HandleRawEvent(ctx, events.TopicNodeEvents, 0, 1, mk(1, "node.join", map[string]any{"session_id": "s1"}))
+	_, _, _ = proc1.HandleRawEvent(ctx, events.TopicNodeEvents, 0, 2, mk(2, "node.benchmark", map[string]any{
+		"session_id": "s1", "benchmark_id": "b1", "model_id": "m1",
+		"tested_capacity_bytes": float64(24 << 30), "verified_output_tokens": 200.0, "elapsed_ms": 2000.0, "passed": true,
+	}))
+	for i := 0; i < 10; i++ {
+		_, _, _ = proc1.HandleRawEvent(ctx, events.TopicNodeEvents, 0, int64(3+i), mk(int64(3+i), "node.request_outcome", map[string]any{
+			"session_id": "s1", "model_id": "m1", "outcome": "success", "first_token_ms": 100,
+		}))
+	}
+
+	// Simulate 23h downtime + fresh Processor instance (restarted ranker process).
+	cur = cur.Add(23 * time.Hour)
+	proc2 := ranking.NewProcessor(ms, bus, "ranker-v1")
+	applied, _, err := proc2.HandleRawEvent(ctx, events.TopicNodeEvents, 0, 20, mk(1, "node.heartbeat", map[string]any{
+		"session_id": "s2", "latency_ms": 100,
+	}))
+	if err != nil || !applied {
+		t.Fatalf("expected heartbeat applied after restart, applied=%v err=%v", applied, err)
+	}
+
+	var uptime float64
+	var rank int
+	_ = ms.WithReadLock(func(tx *store.Tx) error {
+		n := tx.Nodes["n-off"]
+		if n.UptimeRatio != nil {
+			uptime = *n.UptimeRatio
+		}
+		if n.Rank != nil {
+			rank = *n.Rank
+		}
+		return nil
+	})
+	if uptime >= 0.01 {
+		t.Fatalf("expected offline node uptime ratio << 1.0 after 23h absence, got %v", uptime)
+	}
+	if rank <= ranking.ProvisionalRank {
+		t.Fatalf("expected 10 previous attempt outcomes to survive restart and calibrate rank > %d, got %d", ranking.ProvisionalRank, rank)
+	}
+}

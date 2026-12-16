@@ -87,6 +87,7 @@ func TestStartupRecoveryAndReadinessGate(t *testing.T) {
 			}
 			tx.Usage = append(tx.Usage,
 				store.UsageRecord{RequestID: "req-orphan", AccountID: "u1", APIKeyID: "k1", ModelID: "m1", Status: "running", CreatedAt: now},
+				store.UsageRecord{RequestID: "req-accepted", AccountID: "u1", APIKeyID: "k1", ModelID: "m1", Status: "accepted", CreatedAt: now},
 				store.UsageRecord{RequestID: "req-settled", AccountID: "u1", APIKeyID: "k1", ModelID: "m1", Status: "recovering", CreatedAt: now},
 				store.UsageRecord{RequestID: "req-unres", AccountID: "u1", APIKeyID: "k1", ModelID: "m1", Status: "running", CreatedAt: now},
 			)
@@ -131,12 +132,16 @@ func TestStartupRecoveryAndReadinessGate(t *testing.T) {
 			RequestID: "req-unres", AttemptID: "att1", AccountID: "u1", APIKeyID: "k1", SpendDay: day,
 			ReservedPiconero: 5_000, ReserveOpID: "reserve:req-unres:1", NodeID: "n1", LeaseID: "lease-u", CreatedAt: now,
 		})
+		_ = store.TrackActiveRequest(ctx, st, &store.ActiveRequest{
+			RequestID: "req-accepted", AttemptID: "att1", AccountID: "u1", APIKeyID: "k1", SpendDay: day,
+			ReservedPiconero: 5_000, ReserveOpID: "reserve:req-accepted:1", NodeID: "n1", LeaseID: "lease-a", CreatedAt: now,
+		})
 
 		rep, err := recovery.RunStartupRecovery(ctx, st, srv.Router)
 		if err != nil {
 			t.Fatalf("store[%d] RunStartupRecovery failed: %v", idx, err)
 		}
-		if rep.NodesFenced != 1 || rep.OrphansRefunded != 1 || rep.AlreadySettled != 1 || rep.UnreservedCleared != 1 {
+		if rep.NodesFenced != 1 || rep.OrphansRefunded != 1 || rep.AlreadySettled != 1 || rep.UnreservedCleared != 2 {
 			t.Fatalf("store[%d] unexpected recovery report: %+v", idx, rep)
 		}
 
@@ -171,7 +176,7 @@ func TestStartupRecoveryAndReadinessGate(t *testing.T) {
 		if nodeStatus != "offline" {
 			t.Fatalf("store[%d] expected n1 status offline, got %q", idx, nodeStatus)
 		}
-		if usageStatus["req-orphan"] != "refunded" || usageStatus["req-settled"] != "settled" || usageStatus["req-unres"] != "refunded" {
+		if usageStatus["req-orphan"] != "refunded" || usageStatus["req-accepted"] != "refunded" || usageStatus["req-settled"] != "settled" || usageStatus["req-unres"] != "refunded" {
 			t.Fatalf("store[%d] unexpected usage statuses: %v", idx, usageStatus)
 		}
 
@@ -205,4 +210,34 @@ func TestStartupRecoveryAndReadinessGate(t *testing.T) {
 			t.Fatalf("store[%d] expected /readyz 503 after failed recovery, got %d", idx, rec3.Code)
 		}
 	}
+}
+
+func TestStartupRecoveryPreservesQuarantinedNode(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now()
+	if err := st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "owner1", BalanceUpdatedAt: now}
+		tx.Nodes["nq"] = &store.NodeRecord{
+			ID:             "nq",
+			OwnerAccountID: "o1",
+			Status:         "quarantined",
+			CreatedAt:      now,
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recovery.RunStartupRecovery(ctx, st, nil); err != nil {
+		t.Fatalf("RunStartupRecovery failed: %v", err)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if tx.Nodes["nq"].Status != "quarantined" {
+			t.Fatalf("expected quarantined node to remain quarantined, got %q", tx.Nodes["nq"].Status)
+		}
+		return nil
+	})
 }

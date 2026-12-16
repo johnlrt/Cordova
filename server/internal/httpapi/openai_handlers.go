@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -234,10 +235,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	requestID := w.Header().Get("X-Request-ID")
-	if _, err := contracts.ParseID(requestID); err != nil {
-		requestID = uuid.NewString()
-	}
+	// Authoritative server-generated request ID; never derive ledger operation_id from client headers.
+	requestID := uuid.NewString()
+	w.Header().Set("X-Request-ID", requestID)
 	if ctrl, cErr := store.GetControl(r.Context(), s.Store, "inference"); cErr != nil {
 		w.Header().Set("Retry-After", "5")
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage unavailable", nil)
@@ -382,9 +382,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Idempotency-Key check
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	now := s.Store.Now()
+	reserveNow := s.Store.Now()
+	now := reserveNow
 	createdUnix := now.Unix()
-	spendDay := now.UTC().Format("2006-01-02")
+	spendDay := reserveNow.UTC().Format("2006-01-02")
+	releaseIdem := false
 	if idemKey != "" {
 		if len(idemKey) > 128 {
 			writeErr(w, r, contracts.ErrCodeInvalidRequest, "Idempotency-Key exceeds 128 characters", nil)
@@ -431,7 +433,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() {
 			_ = s.Store.WithLock(func(tx *store.Tx) error {
-				if rec, exists := tx.Idempotency[scopeKey]; exists {
+				if releaseIdem {
+					delete(tx.Idempotency, scopeKey)
+				} else if rec, exists := tx.Idempotency[scopeKey]; exists {
 					rec.Terminal = true
 				}
 				return nil
@@ -439,7 +443,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	if s.Metrics != nil {
+		s.Metrics.TokenizerQueueDepth.Add(1)
+	}
+	tokStart := time.Now()
 	prep, err := tokenizer.PrepareInput(s.Tok, model.ID, msgs)
+	if s.Metrics != nil {
+		s.Metrics.TokenizerQueueDepth.Add(-1)
+		s.Metrics.TokenizerLatencyMS.Store(time.Since(tokStart).Milliseconds())
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, tokenizer.ErrContextExceeded):
@@ -449,6 +461,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, tokenizer.ErrModelNotFound):
 			writeErr(w, r, contracts.ErrCodeModelNotFound, "unknown model", types.ErrPtr("model"))
 		default:
+			releaseIdem = true
 			w.Header().Set("Retry-After", "1")
 			writeErr(w, r, contracts.ErrCodeTokenizerUnavailable, "failed to tokenize input", nil)
 		}
@@ -519,24 +532,89 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Try up to 2 nodes if failure happens before first accepted content chunk.
 	tried := make(map[string]bool)
+	triedOwners := make(map[string]bool)
 	for attemptNum := 1; attemptNum <= 2; attemptNum++ {
+		finalText.Reset()
+		finishReason = "stop"
+		var firstTokenMS *int64
+
 		attemptID := uuid.NewString()
 		leaseID := uuid.NewString()
+		reserveOp := fmt.Sprintf("reserve:%s:%d", requestID, attemptNum)
+
+		refundAttempt := func() {
+			if !billable {
+				return
+			}
+			finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if _, rErr := ledger.ExecRefund(finCtx, s.Store, fmt.Sprintf("refund:%s:%d", requestID, attemptNum), key.AccountID, key.ID, spendDay, requestID, attemptID, reservation, s.Store.Now()); rErr == nil {
+				_ = store.ClearActiveRequest(finCtx, s.Store, requestID)
+			}
+			finCancel()
+		}
+
+		// Reserve balance and validate spend caps BEFORE claiming node leases or triggering model loads.
+		if billable {
+			_ = store.TrackActiveRequest(reqCtx, s.Store, &store.ActiveRequest{
+				RequestID:        requestID,
+				AttemptID:        attemptID,
+				AccountID:        key.AccountID,
+				APIKeyID:         key.ID,
+				SpendDay:         spendDay,
+				ReservedPiconero: reservation,
+				ReserveOpID:      reserveOp,
+				CreatedAt:        s.Store.Now(),
+			})
+			reserveApplied, rErr := ledger.ExecReserve(reqCtx, s.Store, reserveOp, key.AccountID, key.ID, requestID, attemptID, reservation, reserveNow)
+			if rErr != nil {
+				_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
+				if errors.Is(rErr, ledger.ErrAccountFrozen) {
+					writeErr(w, r, contracts.ErrCodeForbidden, "account is frozen", nil)
+					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
+					return
+				}
+				if errors.Is(rErr, ledger.ErrInsufficientFunds) {
+					writeErr(w, r, contracts.ErrCodeInsufficientFunds, "insufficient available balance", nil)
+					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
+					return
+				}
+				if errors.Is(rErr, ledger.ErrSpendCapExceeded) {
+					writeErr(w, r, contracts.ErrCodeSpendCapExceeded, "daily spend cap exceeded", nil)
+					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
+					return
+				}
+				releaseIdem = true
+				w.Header().Set("Retry-After", "5")
+				writeErr(w, r, contracts.ErrCodeStorageUnavailable, "reservation failed", nil)
+				s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
+				return
+			}
+			if !reserveApplied {
+				_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
+				writeErr(w, r, contracts.ErrCodeConflict, "duplicate reservation rejected", nil)
+				s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
+				return
+			}
+		}
+
 		var chosenNode string
 		var ownerAccountID string
 		var claimedLeaseID string
 
 		if s.Router != nil {
 			claimed, routeErr := s.Router.RouteAndClaim(reqCtx, router.RouteRequest{
-				ModelID:      model.ID,
-				RequestID:    requestID,
-				AttemptID:    attemptID,
-				LeaseID:      leaseID,
-				LeaseTTL:     130 * time.Second,
-				ExcludeNodes: tried,
+				ModelID:       model.ID,
+				RequestID:     requestID,
+				AttemptID:     attemptID,
+				LeaseID:       leaseID,
+				LeaseTTL:      130 * time.Second,
+				ExcludeNodes:  tried,
+				ExcludeOwners: triedOwners,
 			})
 			if routeErr != nil {
+				refundAttempt()
 				if attemptNum == 1 {
+					releaseIdem = true
 					if errors.Is(routeErr, router.ErrModelWarming) {
 						w.Header().Set("Retry-After", "10")
 						writeErr(w, r, contracts.ErrCodeModelWarming, "model warming in progress", nil)
@@ -553,26 +631,34 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			claimedLeaseID = claimed.LeaseID
 		} else {
 			candidates := s.Hub.CandidateNodesForModel(model.ID)
-			for _, nid := range candidates {
-				if !tried[nid] {
+			_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+				for _, nid := range candidates {
+					if tried[nid] {
+						continue
+					}
+					var owner string
+					if n, ok := tx.Nodes[nid]; ok {
+						owner = n.OwnerAccountID
+					}
+					if owner != "" && triedOwners[owner] {
+						continue
+					}
 					chosenNode = nid
+					ownerAccountID = owner
 					break
 				}
-			}
+				return nil
+			})
 			if chosenNode == "" {
+				refundAttempt()
 				if attemptNum == 1 {
+					releaseIdem = true
 					w.Header().Set("Retry-After", "2")
 					writeErr(w, r, contracts.ErrCodeNoCapacity, "no nodes available for model", nil)
 					return
 				}
 				break
 			}
-			_ = s.Store.WithReadLock(func(tx *store.Tx) error {
-				if n, ok := tx.Nodes[chosenNode]; ok {
-					ownerAccountID = n.OwnerAccountID
-				}
-				return nil
-			})
 		}
 
 		releaseLease := func() {
@@ -587,13 +673,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		if !ensureUsageRecorded() {
 			releaseLease()
+			refundAttempt()
+			releaseIdem = true
 			writeErr(w, r, contracts.ErrCodeStorageUnavailable, "failed to persist request state", nil)
 			return
 		}
 		tried[chosenNode] = true
+		if ownerAccountID != "" {
+			triedOwners[ownerAccountID] = true
+		}
 
 		if billable {
-			reserveOp := fmt.Sprintf("reserve:%s:%d", requestID, attemptNum)
 			_ = store.TrackActiveRequest(reqCtx, s.Store, &store.ActiveRequest{
 				RequestID:        requestID,
 				AttemptID:        attemptID,
@@ -606,25 +696,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				LeaseID:          leaseID,
 				CreatedAt:        s.Store.Now(),
 			})
-			_, err = ledger.ExecReserve(reqCtx, s.Store, reserveOp, key.AccountID, key.ID, requestID, attemptID, reservation, s.Store.Now())
-			if err != nil {
-				_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
-				releaseLease()
-				if errors.Is(err, ledger.ErrInsufficientFunds) {
-					writeErr(w, r, contracts.ErrCodeInsufficientFunds, "insufficient available balance", nil)
-					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
-					return
-				}
-				if errors.Is(err, ledger.ErrSpendCapExceeded) {
-					writeErr(w, r, contracts.ErrCodeSpendCapExceeded, "api key daily spend cap exceeded", nil)
-					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
-					return
-				}
-				w.Header().Set("Retry-After", "5")
-				writeErr(w, r, contracts.ErrCodeStorageUnavailable, "reservation failed", nil)
-				s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
-				return
-			}
 		}
 
 		evCh, cancelNode, err := s.Hub.StartAttempt(reqCtx, chosenNode, ws.InferenceStartReq{
@@ -668,7 +739,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			flusher, _ = w.(http.Flusher)
 		}
 
-		idleTimer := time.NewTimer(5 * time.Second) // C5 accept timeout (5s)
+		idleTimer := time.NewTimer(2 * time.Second) // C5 accept timeout (2s)
 		hbTicker := time.NewTicker(15 * time.Second)
 		finalizeComplete := false
 		claimedOutTok := 0
@@ -684,10 +755,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			case <-idleTimer.C:
 				if !accepted {
 					lastErrCode = contracts.ErrCodeTimeout
-					lastErrMsg = "node did not accept request within 5s"
+					lastErrMsg = "node did not accept request within 2s"
 				} else {
 					lastErrCode = contracts.ErrCodeTimeout
-					lastErrMsg = "node stream stalled (15s)"
+					lastErrMsg = "node stream stalled"
 				}
 				cancelNode("timeout")
 				if finalText.Len() == 0 {
@@ -721,9 +792,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 						default:
 						}
 					}
-					idleTimer.Reset(15 * time.Second) // C5 first-token timeout (15s)
+					idleTimer.Reset(30 * time.Second) // C5 first-token timeout (30s)
 				case "delta":
 					accepted = true
+					if firstTokenMS == nil {
+						v := time.Since(startTime).Milliseconds()
+						firstTokenMS = &v
+					}
 					if !idleTimer.Stop() {
 						select {
 						case <-idleTimer.C:
@@ -744,8 +819,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					candidateText := finalText.String() + ev.Text
 					if len(candidateText) > contracts.MaxBodyBytes {
 						cancelNode("limit_exceeded")
-						finishReason = "length"
-						finalizeComplete = true
+						lastErrCode = contracts.ErrCodeNodeFailed
+						lastErrMsg = "node exceeded output byte limit"
+						if finalText.Len() == 0 {
+							attemptFailedBeforeContent = true
+						}
 						break loop
 					}
 					cumTok, tokErr := s.Tok.CountOutput(model.ID, candidateText)
@@ -761,8 +839,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					if cumTok > maxTok {
 						cancelNode("limit_exceeded")
-						finishReason = "length"
-						finalizeComplete = true
+						lastErrCode = contracts.ErrCodeNodeFailed
+						lastErrMsg = "node exceeded max_tokens output limit"
+						if finalText.Len() == 0 {
+							attemptFailedBeforeContent = true
+						}
 						break loop
 					}
 
@@ -790,8 +871,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				case "complete":
-					if ev.FinishReason != "" {
+					if ev.FinishReason == "stop" || ev.FinishReason == "length" {
 						finishReason = ev.FinishReason
+					} else {
+						finishReason = "stop"
 					}
 					if ev.ClaimedOutputTokens > 0 || ev.ClaimedInputTokens > 0 {
 						claimedOutTok = ev.ClaimedOutputTokens
@@ -844,6 +927,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			var actualCost types.Money
 			var settledOwnerCredit types.Money
+			var settleApplied bool
 			if billable {
 				var ownerCredit types.Money
 				var settleCalcErr error
@@ -869,7 +953,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					actualCost = reservation
 				}
 				finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, settleErr := ledger.ExecSettle(finCtx, s.Store, "settle:"+requestID, key.AccountID, ownerAccountID, key.ID, spendDay, requestID, attemptID, reservation, actualCost, ownerCredit, s.Store.Now())
+				var settleErr error
+				settleApplied, settleErr = ledger.ExecSettle(finCtx, s.Store, "settle:"+requestID, key.AccountID, ownerAccountID, key.ID, spendDay, requestID, attemptID, reservation, actualCost, ownerCredit, s.Store.Now())
 				finCancel()
 				if settleErr != nil {
 					releaseLease()
@@ -887,10 +972,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			releaseLease()
 			settled = true
+			if s.Metrics != nil {
+				s.Metrics.TokensInputTotal.Add(int64(inputTokens))
+				s.Metrics.TokensOutputTotal.Add(int64(outTok))
+			}
 			s.markUsageTerminal(requestID, "settled", outTok, actualCost, startTime)
 			settleNow := s.Store.Now()
-			if billable && settledOwnerCredit > 0 {
-				_ = store.RecordEarningLot(context.Background(), s.Store, &store.EarningLot{
+			if billable && settleApplied && settledOwnerCredit > 0 {
+				if rErr := store.RecordEarningLot(context.Background(), s.Store, &store.EarningLot{
 					ID:             requestID,
 					SettlementID:   requestID,
 					NodeID:         chosenNode,
@@ -899,7 +988,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					Status:         "pending",
 					MaturesAt:      settleNow.Add(24 * time.Hour),
 					CreatedAt:      settleNow,
-				})
+				}); rErr != nil {
+					log.Printf("RecordEarningLot failed for %s: %v", requestID, rErr)
+				}
 			}
 			claimDev := hasClaimedOut && antifraud.CheckClaimDeviation(claimedOutTok, outTok)
 			elapsedMS := time.Since(startTime).Milliseconds()
@@ -923,7 +1014,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					"model_id":               model.ID,
 					"outcome":                "success",
 					"elapsed_ms":             elapsedMS,
-					"first_token_ms":         nil,
+					"first_token_ms":         firstTokenMS,
 					"verified_output_tokens": outTok,
 					"claim_deviation":        claimDev,
 				},
@@ -1036,11 +1127,26 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 						if actualCost > reservation {
 							actualCost = reservation
 						}
-						_, settleErr := ledger.ExecSettle(finCtx, s.Store, "settle:"+requestID, key.AccountID, ownerAccountID, key.ID, spendDay, requestID, attemptID, reservation, actualCost, ownerCredit, s.Store.Now())
+						settleApplied, settleErr := ledger.ExecSettle(finCtx, s.Store, "settle:"+requestID, key.AccountID, ownerAccountID, key.ID, spendDay, requestID, attemptID, reservation, actualCost, ownerCredit, s.Store.Now())
 						if settleErr != nil {
 							s.markUsageTerminal(requestID, "recovering", outTok, actualCost, startTime)
 						} else {
 							s.markUsageTerminal(requestID, "cancelled", outTok, actualCost, startTime)
+							if settleApplied && ownerCredit > 0 {
+								settleNow := s.Store.Now()
+								if rErr := store.RecordEarningLot(context.Background(), s.Store, &store.EarningLot{
+									ID:             requestID,
+									SettlementID:   requestID,
+									NodeID:         chosenNode,
+									OwnerAccountID: ownerAccountID,
+									AmountPiconero: ownerCredit,
+									Status:         "pending",
+									MaturesAt:      settleNow.Add(24 * time.Hour),
+									CreatedAt:      settleNow,
+								}); rErr != nil {
+									log.Printf("RecordEarningLot failed for cancelled %s: %v", requestID, rErr)
+								}
+							}
 						}
 					}
 				}
@@ -1071,7 +1177,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 	if stream && headersSent {
 		_ = writeSSEError(w, requestID, lastErrCode, lastErrMsg)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
 		return
+	}
+	if status, _ := types.SafeErrorCodeStatus(lastErrCode); status == http.StatusServiceUnavailable {
+		releaseIdem = true
 	}
 	if lastErrCode == contracts.ErrCodeNoCapacity {
 		w.Header().Set("Retry-After", "2")
@@ -1087,6 +1199,9 @@ func (s *Server) markUsageTerminal(requestID, status string, outTokens int, char
 			s.Metrics.RequestsSettled.Add(1)
 		} else {
 			s.Metrics.RequestsFailed.Add(1)
+			if status == "recovering" {
+				s.Metrics.UncertainWritesTotal.Add(1)
+			}
 		}
 	}
 	if status != "recovering" {

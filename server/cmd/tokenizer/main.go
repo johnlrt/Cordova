@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
 )
 
@@ -23,9 +25,15 @@ func getenv(k, def string) string {
 
 func main() {
 	addr := getenv("ADDR", ":8090")
-	secret := os.Getenv("TOKENIZER_SECRET")
+	secret, err := auth.ReadSecretEnv("TOKENIZER_SECRET")
+	if err != nil {
+		log.Fatalf("read TOKENIZER_SECRET: %v", err)
+	}
 	devMode := os.Getenv("DEV_MODE") == "1"
 	catalogVer := getenv("CATALOG_VERSION", "00000000-0000-4000-8000-000000000001")
+	if u, perr := uuid.Parse(strings.TrimSpace(catalogVer)); perr != nil || u.Version() != 4 {
+		log.Fatalf("CATALOG_VERSION must be a valid UUIDv4, got %q", catalogVer)
+	}
 
 	if !devMode && secret == "" {
 		log.Fatal("TOKENIZER_SECRET is required outside DEV_MODE=1")

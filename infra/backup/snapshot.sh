@@ -110,6 +110,20 @@ tar -C "$BUNDLE_DIR" -czf "$ARCHIVE_PLAIN" .
 
 RESTIC_IMAGE="${RESTIC_IMAGE:-restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a}"
 
+resolve_backup_passphrase() {
+  local pf="${BACKUP_PASSPHRASE_FILE:-${RESTIC_PASSWORD_FILE:-}}"
+  if [ -n "$pf" ] && [ -f "$pf" ]; then
+    tr -d '\r\n' < "$pf"
+    return 0
+  fi
+  local p="${BACKUP_ENC_PASSPHRASE:-${RESTIC_PASSWORD:-}}"
+  if [ -z "$p" ]; then
+    echo "FAIL: BACKUP_ENC_PASSPHRASE, RESTIC_PASSWORD, or *_FILE is required (no hardcoded fallback)" >&2
+    exit 1
+  fi
+  printf '%s' "$p"
+}
+
 run_restic_snapshot() {
   if command -v restic >/dev/null 2>&1; then
     restic "$@"
@@ -135,7 +149,9 @@ run_restic_snapshot() {
     pass_abs="$(cd "$(dirname "$RESTIC_PASSWORD_FILE")" && pwd)/$(basename "$RESTIC_PASSWORD_FILE")"
     docker_args+=(-v "$pass_abs:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
   else
-    docker_args+=(-e "RESTIC_PASSWORD=${RESTIC_PASSWORD:-${BACKUP_ENC_PASSPHRASE:-cordova-drill-dev-passphrase}}")
+    local rp
+    rp="$(resolve_backup_passphrase)"
+    docker_args+=(-e "RESTIC_PASSWORD=$rp")
   fi
   for env_key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REST_USERNAME RESTIC_REST_PASSWORD; do
     if [ -n "${!env_key:-}" ]; then
@@ -164,11 +180,28 @@ if [ -n "${RESTIC_REPOSITORY:-}" ] && { command -v restic >/dev/null 2>&1 || com
   exit 0
 fi
 
-ENC_PASS="${BACKUP_ENC_PASSPHRASE:-${RESTIC_PASSWORD:-cordova-drill-dev-passphrase}}"
+ENC_PASS="$(resolve_backup_passphrase)"
 ENC_OUT="$OUT_DIR/cordova-snapshot-${TS}.tar.gz.enc"
 printf '%s' "$ENC_PASS" > "$WORK_DIR/pass"
+chmod 600 "$WORK_DIR/pass"
 openssl enc -aes-256-cbc -pbkdf2 -salt -pass "file:$WORK_DIR/pass" -in "$ARCHIVE_PLAIN" -out "$ENC_OUT"
-sha256sum "$ENC_OUT" > "${ENC_OUT}.sha256"
+python3 - "$WORK_DIR/pass" "$ENC_OUT" "${ENC_OUT}.hmac" <<'PY'
+import hashlib, hmac, sys
+pass_path, ct_path, hmac_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(pass_path, "rb") as f:
+    pw = f.read()
+mac_key = hashlib.sha256(b"cordova-backup-mac-v1:" + pw).digest()
+with open(ct_path, "rb") as f:
+    ct = f.read()
+tag = hmac.new(mac_key, ct, hashlib.sha256).hexdigest()
+with open(hmac_path, "w") as f:
+    f.write(tag + "\n")
+PY
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$(dirname "$ENC_OUT")" && sha256sum "$(basename "$ENC_OUT")" > "$(basename "$ENC_OUT").sha256")
+else
+  (cd "$(dirname "$ENC_OUT")" && shasum -a 256 "$(basename "$ENC_OUT")" > "$(basename "$ENC_OUT").sha256")
+fi
 cp "$BUNDLE_DIR/manifest.json" "$OUT_DIR/cordova-snapshot-${TS}.manifest.json"
 
 echo "PASS: encrypted coherent snapshot written to $ENC_OUT (manifest ledger_entries=${LEDGER_COUNT:-0} head=${LEDGER_HEAD:-genesis})"

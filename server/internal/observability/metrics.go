@@ -1,9 +1,16 @@
 package observability
 
 import (
-	"fmt"
+	"context"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
+	"time"
+
+	"github.com/johnlrt/deliciouscow/server/internal/store"
 )
 
 // Metrics holds content-free operational counters and gauges exposed in Prometheus text format (B10 / I7).
@@ -36,32 +43,141 @@ type Metrics struct {
 	CircuitInferenceClosed     atomic.Int64
 }
 
+func appendPromLine(sb *strings.Builder, typ, name string, val int64) {
+	sb.WriteString("# TYPE ")
+	sb.WriteString(name)
+	sb.WriteByte(' ')
+	sb.WriteString(typ)
+	sb.WriteByte('\n')
+	sb.WriteString(name)
+	sb.WriteByte(' ')
+	sb.WriteString(strconv.FormatInt(val, 10))
+	sb.WriteByte('\n')
+}
+
+// RefreshFromStore samples live store gauges (circuits, active reservations, leases,
+// ledger count, payout states, outbox lag, and optional backup stamp age).
+func (m *Metrics) RefreshFromStore(ctx context.Context, st store.Store) {
+	if m == nil || st == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	setCircuit := func(dom string, target *atomic.Int64) {
+		if v, err := store.GetControl(ctx, st, dom); err == nil && store.IsControlClosed(v) {
+			target.Store(1)
+		} else {
+			target.Store(0)
+		}
+	}
+	setCircuit("billing", &m.CircuitBillingClosed)
+	setCircuit("payouts", &m.CircuitPayoutsClosed)
+	setCircuit("inference", &m.CircuitInferenceClosed)
+
+	if reqs, err := store.ListActiveRequests(ctx, st); err == nil {
+		m.ReservationsActive.Store(int64(len(reqs)))
+	}
+
+	var onlineNodes, activeLeases, queued, prepared, unknown, ledgerCount int64
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		for _, n := range tx.Nodes {
+			if n == nil || n.RevokedAt != nil {
+				continue
+			}
+			if n.Status == "online" {
+				onlineNodes++
+			}
+			activeLeases += int64(n.ActiveSlots)
+		}
+		for _, p := range tx.Payouts {
+			switch p.Status {
+			case "queued":
+				queued++
+			case "prepared":
+				prepared++
+			case "unknown", "uncertain":
+				unknown++
+			}
+		}
+		ledgerCount = int64(len(tx.Ledger))
+		return nil
+	})
+	m.ActiveNodes.Store(onlineNodes)
+	m.LeasesActive.Store(activeLeases)
+	m.PayoutsQueued.Store(queued)
+	m.PayoutsPrepared.Store(prepared)
+	m.PayoutsUnknown.Store(unknown)
+
+	if rs, ok := st.(*store.RedisStore); ok && rs != nil {
+		rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if n, err := rs.Client().XLen(rCtx, rs.KeyPrefix()+"ledger").Result(); err == nil {
+			m.LedgerEntries.Store(n)
+		}
+		var outboxTotal int64
+		for _, s := range []string{"outbox:node", "outbox:usage", "outbox:financial"} {
+			if n, err := rs.Client().XLen(rCtx, rs.KeyPrefix()+s).Result(); err == nil {
+				outboxTotal += n
+			}
+		}
+		m.OutboxLag.Store(outboxTotal)
+		if tsStr, err := rs.Client().Get(rCtx, rs.KeyPrefix()+"backup:last_ok_unix").Result(); err == nil {
+			if ts, pErr := strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64); pErr == nil && ts > 0 {
+				if age := st.Now().Unix() - ts; age >= 0 {
+					m.BackupAgeSeconds.Store(age)
+				}
+			}
+		}
+	} else {
+		m.LedgerEntries.Store(ledgerCount)
+	}
+
+	if stampFile := strings.TrimSpace(os.Getenv("BACKUP_STAMP_FILE")); stampFile != "" {
+		if stInfo, err := os.Stat(filepath.Clean(stampFile)); err == nil { // #nosec G304 G703 -- operator-configured stamp path
+			if age := int64(st.Now().Sub(stInfo.ModTime()).Seconds()); age >= 0 {
+				m.BackupAgeSeconds.Store(age)
+			}
+		}
+	}
+}
+
 func (m *Metrics) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		fmt.Fprintf(w, "# TYPE cordova_requests_total counter\ncordova_requests_total %d\n", m.RequestsTotal.Load())
-		fmt.Fprintf(w, "# TYPE cordova_requests_settled_total counter\ncordova_requests_settled_total %d\n", m.RequestsSettled.Load())
-		fmt.Fprintf(w, "# TYPE cordova_requests_failed_total counter\ncordova_requests_failed_total %d\n", m.RequestsFailed.Load())
-		fmt.Fprintf(w, "# TYPE cordova_requests_5xx_total counter\ncordova_requests_5xx_total %d\n", m.Requests5xx.Load())
-		fmt.Fprintf(w, "# TYPE cordova_tokens_input_total counter\ncordova_tokens_input_total %d\n", m.TokensInputTotal.Load())
-		fmt.Fprintf(w, "# TYPE cordova_tokens_output_total counter\ncordova_tokens_output_total %d\n", m.TokensOutputTotal.Load())
-		fmt.Fprintf(w, "# TYPE cordova_reservations_active gauge\ncordova_reservations_active %d\n", m.ReservationsActive.Load())
-		fmt.Fprintf(w, "# TYPE cordova_uncertain_writes_total counter\ncordova_uncertain_writes_total %d\n", m.UncertainWritesTotal.Load())
-		fmt.Fprintf(w, "# TYPE cordova_leases_active gauge\ncordova_leases_active %d\n", m.LeasesActive.Load())
-		fmt.Fprintf(w, "# TYPE cordova_active_nodes gauge\ncordova_active_nodes %d\n", m.ActiveNodes.Load())
-		fmt.Fprintf(w, "# TYPE cordova_ledger_entries_total gauge\ncordova_ledger_entries_total %d\n", m.LedgerEntries.Load())
-		fmt.Fprintf(w, "# TYPE cordova_tokenizer_latency_ms gauge\ncordova_tokenizer_latency_ms %d\n", m.TokenizerLatencyMS.Load())
-		fmt.Fprintf(w, "# TYPE cordova_tokenizer_queue_depth gauge\ncordova_tokenizer_queue_depth %d\n", m.TokenizerQueueDepth.Load())
-		fmt.Fprintf(w, "# TYPE cordova_canary_failures_total counter\ncordova_canary_failures_total %d\n", m.CanaryFailuresTotal.Load())
-		fmt.Fprintf(w, "# TYPE cordova_shadow_samples_total counter\ncordova_shadow_samples_total %d\n", m.ShadowSamplesTotal.Load())
-		fmt.Fprintf(w, "# TYPE cordova_outbox_lag gauge\ncordova_outbox_lag %d\n", m.OutboxLag.Load())
-		fmt.Fprintf(w, "# TYPE cordova_deposit_lag_blocks gauge\ncordova_deposit_lag_blocks %d\n", m.DepositLagBlocks.Load())
-		fmt.Fprintf(w, "# TYPE cordova_payouts_queued gauge\ncordova_payouts_queued %d\n", m.PayoutsQueued.Load())
-		fmt.Fprintf(w, "# TYPE cordova_payouts_prepared gauge\ncordova_payouts_prepared %d\n", m.PayoutsPrepared.Load())
-		fmt.Fprintf(w, "# TYPE cordova_payouts_unknown gauge\ncordova_payouts_unknown %d\n", m.PayoutsUnknown.Load())
-		fmt.Fprintf(w, "# TYPE cordova_reconciliation_diff_piconero gauge\ncordova_reconciliation_diff_piconero %d\n", m.ReconciliationDiffPiconero.Load())
-		fmt.Fprintf(w, "# TYPE cordova_backup_age_seconds gauge\ncordova_backup_age_seconds %d\n", m.BackupAgeSeconds.Load())
-		fmt.Fprintf(w, "# TYPE cordova_circuit_closed gauge\ncordova_circuit_closed{circuit=\"billing\"} %d\ncordova_circuit_closed{circuit=\"payouts\"} %d\ncordova_circuit_closed{circuit=\"inference\"} %d\n",
-			m.CircuitBillingClosed.Load(), m.CircuitPayoutsClosed.Load(), m.CircuitInferenceClosed.Load())
+		var sb strings.Builder
+		appendPromLine(&sb, "counter", "cordova_requests_total", m.RequestsTotal.Load())
+		appendPromLine(&sb, "counter", "cordova_requests_settled_total", m.RequestsSettled.Load())
+		appendPromLine(&sb, "counter", "cordova_requests_failed_total", m.RequestsFailed.Load())
+		appendPromLine(&sb, "counter", "cordova_requests_5xx_total", m.Requests5xx.Load())
+		appendPromLine(&sb, "counter", "cordova_tokens_input_total", m.TokensInputTotal.Load())
+		appendPromLine(&sb, "counter", "cordova_tokens_output_total", m.TokensOutputTotal.Load())
+		appendPromLine(&sb, "gauge", "cordova_reservations_active", m.ReservationsActive.Load())
+		appendPromLine(&sb, "counter", "cordova_uncertain_writes_total", m.UncertainWritesTotal.Load())
+		appendPromLine(&sb, "gauge", "cordova_leases_active", m.LeasesActive.Load())
+		appendPromLine(&sb, "gauge", "cordova_active_nodes", m.ActiveNodes.Load())
+		appendPromLine(&sb, "gauge", "cordova_ledger_entries_total", m.LedgerEntries.Load())
+		appendPromLine(&sb, "gauge", "cordova_tokenizer_latency_ms", m.TokenizerLatencyMS.Load())
+		appendPromLine(&sb, "gauge", "cordova_tokenizer_queue_depth", m.TokenizerQueueDepth.Load())
+		appendPromLine(&sb, "counter", "cordova_canary_failures_total", m.CanaryFailuresTotal.Load())
+		appendPromLine(&sb, "counter", "cordova_shadow_samples_total", m.ShadowSamplesTotal.Load())
+		appendPromLine(&sb, "gauge", "cordova_outbox_lag", m.OutboxLag.Load())
+		appendPromLine(&sb, "gauge", "cordova_deposit_lag_blocks", m.DepositLagBlocks.Load())
+		appendPromLine(&sb, "gauge", "cordova_payouts_queued", m.PayoutsQueued.Load())
+		appendPromLine(&sb, "gauge", "cordova_payouts_prepared", m.PayoutsPrepared.Load())
+		appendPromLine(&sb, "gauge", "cordova_payouts_unknown", m.PayoutsUnknown.Load())
+		appendPromLine(&sb, "gauge", "cordova_reconciliation_diff_piconero", m.ReconciliationDiffPiconero.Load())
+		appendPromLine(&sb, "gauge", "cordova_backup_age_seconds", m.BackupAgeSeconds.Load())
+		sb.WriteString("# TYPE cordova_circuit_closed gauge\n")
+		sb.WriteString("cordova_circuit_closed{circuit=\"billing\"} ")
+		sb.WriteString(strconv.FormatInt(m.CircuitBillingClosed.Load(), 10))
+		sb.WriteString("\ncordova_circuit_closed{circuit=\"payouts\"} ")
+		sb.WriteString(strconv.FormatInt(m.CircuitPayoutsClosed.Load(), 10))
+		sb.WriteString("\ncordova_circuit_closed{circuit=\"inference\"} ")
+		sb.WriteString(strconv.FormatInt(m.CircuitInferenceClosed.Load(), 10))
+		sb.WriteByte('\n')
+		if _, err := w.Write([]byte(sb.String())); err != nil {
+			return
+		}
 	})
 }

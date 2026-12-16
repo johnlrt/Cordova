@@ -123,23 +123,28 @@ func SaveHold(ctx context.Context, st Store, hold *HoldRecord) error {
 	if hold == nil || hold.NodeID == "" {
 		return nil
 	}
-	if err := st.WithLock(func(tx *Tx) error {
-		cp := *hold
-		tx.Holds[hold.NodeID] = &cp
-		return nil
-	}); err != nil {
-		return err
-	}
 	if rs, ok := st.(*RedisStore); ok && rs != nil {
-		b, _ := json.Marshal(hold)
+		b, err := json.Marshal(hold)
+		if err != nil {
+			return err
+		}
 		conn := rs.Client().Conn()
 		defer conn.Close()
-		if err := conn.Set(ctx, rs.KeyPrefix()+"hold:"+hold.NodeID, string(b), 0).Err(); err != nil {
+		if _, err := conn.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.SAdd(ctx, rs.KeyPrefix()+"holds:idx", hold.NodeID)
+			pipe.Set(ctx, rs.KeyPrefix()+"hold:"+hold.NodeID, string(b), 0)
+			pipe.HIncrBy(ctx, rs.KeyPrefix()+"meta", "seq", 1)
+			return nil
+		}); err != nil {
 			return err
 		}
 		return rs.waitAOFOnConn(ctx, conn)
 	}
-	return nil
+	return st.WithLock(func(tx *Tx) error {
+		cp := *hold
+		tx.Holds[hold.NodeID] = &cp
+		return nil
+	})
 }
 
 func GetHold(ctx context.Context, st Store, nodeID string) (*HoldRecord, error) {

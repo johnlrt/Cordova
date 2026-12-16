@@ -10,8 +10,14 @@ TARGET_DIR="${2:-.local/restore}"
 # Legacy JSON path compatibility
 if [[ "$SNAP_INPUT" == *.json ]]; then
   DEST="${SNAP_PATH:-.local/state.json}"
-  if [ -f "${SNAP_INPUT}.sha256" ]; then
-    sha256sum -c "${SNAP_INPUT}.sha256"
+  if [ ! -f "${SNAP_INPUT}.sha256" ]; then
+    echo "FAIL: missing required checksum file ${SNAP_INPUT}.sha256" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$(dirname "$SNAP_INPUT")" && sha256sum -c "$(basename "$SNAP_INPUT").sha256" >/dev/null)
+  else
+    (cd "$(dirname "$SNAP_INPUT")" && shasum -a 256 -c "$(basename "$SNAP_INPUT").sha256" >/dev/null)
   fi
   mkdir -p "$(dirname "$DEST")"
   cp "$SNAP_INPUT" "${DEST}.tmp"
@@ -20,13 +26,35 @@ if [[ "$SNAP_INPUT" == *.json ]]; then
   exit 0
 fi
 
-if [ -f "${SNAP_INPUT}.sha256" ]; then
-  sha256sum -c "${SNAP_INPUT}.sha256" >/dev/null
+if [[ "$SNAP_INPUT" != restic:* ]]; then
+  if [ ! -f "${SNAP_INPUT}.sha256" ]; then
+    echo "FAIL: missing required checksum file ${SNAP_INPUT}.sha256" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$(dirname "$SNAP_INPUT")" && sha256sum -c "$(basename "$SNAP_INPUT").sha256" >/dev/null)
+  else
+    (cd "$(dirname "$SNAP_INPUT")" && shasum -a 256 -c "$(basename "$SNAP_INPUT").sha256" >/dev/null)
+  fi
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cordova-restore-XXXXXX")"
 cleanup() { rm -rf "$WORK_DIR"; }
 trap cleanup EXIT
+
+resolve_backup_passphrase() {
+  local pf="${BACKUP_PASSPHRASE_FILE:-${RESTIC_PASSWORD_FILE:-}}"
+  if [ -n "$pf" ] && [ -f "$pf" ]; then
+    tr -d '\r\n' < "$pf"
+    return 0
+  fi
+  local p="${BACKUP_ENC_PASSPHRASE:-${RESTIC_PASSWORD:-}}"
+  if [ -z "$p" ]; then
+    echo "FAIL: BACKUP_ENC_PASSPHRASE, RESTIC_PASSWORD, or *_FILE is required (no hardcoded fallback)" >&2
+    exit 1
+  fi
+  printf '%s' "$p"
+}
 
 mkdir -p "$TARGET_DIR"
 
@@ -58,7 +86,9 @@ run_restic_restore() {
     pass_abs="$(cd "$(dirname "$RESTIC_PASSWORD_FILE")" && pwd)/$(basename "$RESTIC_PASSWORD_FILE")"
     docker_args+=(-v "$pass_abs:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
   else
-    docker_args+=(-e "RESTIC_PASSWORD=${RESTIC_PASSWORD:-${BACKUP_ENC_PASSPHRASE:-cordova-drill-dev-passphrase}}")
+    local rp
+    rp="$(resolve_backup_passphrase)"
+    docker_args+=(-e "RESTIC_PASSWORD=$rp")
   fi
   for env_key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REST_USERNAME RESTIC_REST_PASSWORD; do
     if [ -n "${!env_key:-}" ]; then
@@ -92,8 +122,29 @@ if [[ "$SNAP_INPUT" == restic:* ]]; then
   fi
   cp -a "$(dirname "$MANIFEST_PATH")/." "$TARGET_DIR/"
 else
-  ENC_PASS="${BACKUP_ENC_PASSPHRASE:-${RESTIC_PASSWORD:-cordova-drill-dev-passphrase}}"
+  ENC_PASS="$(resolve_backup_passphrase)"
+  HMAC_FILE="${SNAP_INPUT}.hmac"
+  if [ ! -f "$HMAC_FILE" ]; then
+    echo "FAIL: missing required authentication tag $HMAC_FILE" >&2
+    exit 1
+  fi
   printf '%s' "$ENC_PASS" > "$WORK_DIR/pass"
+  chmod 600 "$WORK_DIR/pass"
+  python3 - "$WORK_DIR/pass" "$SNAP_INPUT" "$HMAC_FILE" <<'PY'
+import hashlib, hmac, sys
+pass_path, ct_path, hmac_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(pass_path, "rb") as f:
+    pw = f.read()
+mac_key = hashlib.sha256(b"cordova-backup-mac-v1:" + pw).digest()
+with open(ct_path, "rb") as f:
+    ct = f.read()
+with open(hmac_path, "r") as f:
+    expected = f.read().strip().lower()
+got = hmac.new(mac_key, ct, hashlib.sha256).hexdigest()
+if not hmac.compare_digest(got, expected):
+    print("FAIL: backup ciphertext HMAC verification failed", file=sys.stderr)
+    sys.exit(1)
+PY
   openssl enc -d -aes-256-cbc -pbkdf2 -pass "file:$WORK_DIR/pass" -in "$SNAP_INPUT" -out "$WORK_DIR/bundle.tar.gz"
   tar -xzf "$WORK_DIR/bundle.tar.gz" -C "$TARGET_DIR"
 fi

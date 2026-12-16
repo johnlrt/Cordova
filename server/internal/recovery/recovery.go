@@ -34,7 +34,7 @@ func markRecoveredUsage(st store.Store, requestID, status string, zeroCharge boo
 			if u.RequestID != requestID {
 				continue
 			}
-			if u.Status == "" || u.Status == "running" || u.Status == "recovering" {
+			if u.Status == "" || u.Status == "accepted" || u.Status == "running" || u.Status == "recovering" {
 				u.Status = status
 				if zeroCharge {
 					z := types.Money(0)
@@ -65,7 +65,7 @@ func RunStartupRecovery(ctx context.Context, st store.Store, rtr *router.Router)
 	if err := st.WithLock(func(tx *store.Tx) error {
 		for id, n := range tx.Nodes {
 			allNodeIDs = append(allNodeIDs, id)
-			if n.Status != "offline" && n.Status != "revoked" {
+			if n.Status != "offline" && n.Status != "revoked" && n.Status != "quarantined" {
 				n.Status = "offline"
 				n.ActiveSlots = 0
 				rep.NodesFenced++

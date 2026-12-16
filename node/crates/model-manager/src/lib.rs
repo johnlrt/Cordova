@@ -6,7 +6,7 @@ use cordova_node_protocol::{
     is_valid_uuid_v4, CatalogManifest, Hash, ModelAcceptedPayload, ModelProgressPayload,
     ModelReadyPayload, ModelRejectPayload, ModelStatePayload, NodeModel, NodeModelState,
 };
-use cordova_node_proxy::build_http_client;
+use cordova_node_proxy::build_http_client_pinned;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -60,6 +60,14 @@ pub fn manifest_signing_message(m: &CatalogManifest) -> Vec<u8> {
         m.add_bos
     )
     .into_bytes()
+}
+
+pub fn parse_catalog_verifying_key(hex_str: &str) -> Result<VerifyingKey> {
+    let raw = hex::decode(hex_str.trim()).context("decode catalog verifying key hex")?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("catalog verifying key must be 32 bytes"))?;
+    VerifyingKey::from_bytes(&arr).context("invalid Ed25519 catalog verifying key")
 }
 
 pub fn verify_manifest_signature(m: &CatalogManifest, verifying_key: &VerifyingKey) -> Result<()> {
@@ -109,6 +117,9 @@ pub fn validate_download_url(raw: &str, policy: &DownloadPolicy) -> Result<Url> 
     let host = u
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("artifact URL missing host"))?;
+    if !policy.allow_loopback_http_for_tests && policy.allowed_hosts.is_empty() {
+        bail!("artifact download host allowlist must not be empty");
+    }
     if !policy.allowed_hosts.is_empty() && !policy.allowed_hosts.iter().any(|h| h == host) {
         bail!("artifact host {} not in signed catalog allowlist", host);
     }
@@ -123,6 +134,42 @@ pub fn validate_download_url(raw: &str, policy: &DownloadPolicy) -> Result<Url> 
         }
     }
     Ok(u)
+}
+
+/// Resolves host DNS records and validates every returned address against SSRF rules before connecting.
+pub async fn resolve_and_validate_url(
+    url: &Url,
+    policy: &DownloadPolicy,
+) -> Result<Vec<SocketAddr>> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("artifact URL missing host"))?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !policy.allow_loopback_http_for_tests && is_forbidden_ip(ip) {
+            bail!("SSRF guard: private/loopback IP {} forbidden", ip);
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("DNS lookup failed for {}", host))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("DNS lookup returned no addresses for {}", host);
+    }
+    if !policy.allow_loopback_http_for_tests {
+        for addr in &addrs {
+            if is_forbidden_ip(addr.ip()) {
+                bail!(
+                    "SSRF guard: host {} resolved to forbidden IP {}",
+                    host,
+                    addr.ip()
+                );
+            }
+        }
+    }
+    Ok(addrs)
 }
 
 pub fn validate_slug(s: &str) -> Result<()> {
@@ -219,8 +266,11 @@ impl ModelManager {
         version: &str,
         manifests: Vec<CatalogManifest>,
     ) -> Result<()> {
-        if !is_valid_uuid_v4(version) && version.is_empty() {
+        if version.is_empty() || !is_valid_uuid_v4(version) {
             bail!("invalid catalog version");
+        }
+        if !self.policy.allow_loopback_http_for_tests && self.catalog_key.is_none() {
+            bail!("catalog signature verification key required outside dev/test mode");
         }
         for m in &manifests {
             validate_slug(&m.model.id)?;
@@ -554,12 +604,18 @@ impl ModelManager {
     {
         let part_path = dest.with_extension("gguf.part");
         let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        let client = build_http_client(self.ca_cert.as_deref(), self.proxy_url.as_deref())?;
 
-        // Manual redirect loop validating EVERY hop against SSRF / allowlist rules.
+        // Manual redirect loop validating EVERY hop against SSRF / allowlist / DNS-pinning rules.
         let mut current_url = validate_download_url(&manifest.artifact_url, &self.policy)?;
         let mut resp = None;
         for _hop in 0..5 {
+            let client = if self.proxy_url.is_none() {
+                let addrs = resolve_and_validate_url(&current_url, &self.policy).await?;
+                let host = current_url.host_str().unwrap_or_default();
+                build_http_client_pinned(self.ca_cert.as_deref(), None, Some((host, &addrs)))?
+            } else {
+                build_http_client_pinned(self.ca_cert.as_deref(), self.proxy_url.as_deref(), None)?
+            };
             let mut req = client.get(current_url.clone());
             if existing_len > 0 && existing_len < manifest.artifact_size_bytes {
                 req = req.header(reqwest::header::RANGE, format!("bytes={}-", existing_len));
@@ -742,6 +798,11 @@ mod tests {
         assert!(validate_download_url("https://127.0.0.1/m.gguf", &prod_policy).is_err());
         assert!(validate_download_url("https://169.254.169.254/latest", &prod_policy).is_err());
         assert!(validate_download_url("https://evil.example/m.gguf", &prod_policy).is_err());
+        assert!(validate_download_url(
+            "https://models.cordova.invalid/m.gguf",
+            &DownloadPolicy::default()
+        )
+        .is_err());
         assert!(
             validate_download_url("https://models.cordova.invalid/m.gguf", &prod_policy).is_ok()
         );
@@ -848,6 +909,39 @@ mod tests {
         assert_eq!(rej.code, "download_failed");
 
         srv.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_unsigned_catalog_invalid_version_and_dns_ssrf_rejected() {
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let dir = unique_test_dir("cordova-mm-sec");
+        fs::create_dir_all(&dir).unwrap();
+        let m = sample_manifest("https://models.cordova.invalid/small.gguf", b"data", &sk);
+        let prod_policy = DownloadPolicy {
+            allowed_hosts: vec!["models.cordova.invalid".into()],
+            allow_loopback_http_for_tests: false,
+        };
+        let mm_unsigned =
+            ModelManager::new(dir.clone(), 1024, None, prod_policy.clone(), None, None);
+        assert!(mm_unsigned
+            .apply_catalog_snapshot("00000000-0000-4000-8000-000000000001", vec![m.clone()])
+            .await
+            .is_err());
+
+        let vk = sk.verifying_key();
+        let mm_signed =
+            ModelManager::new(dir.clone(), 1024, Some(vk), prod_policy.clone(), None, None);
+        assert!(mm_signed
+            .apply_catalog_snapshot("not-a-uuid", vec![m])
+            .await
+            .is_err());
+
+        let local_url = Url::parse("https://localhost/m.gguf").unwrap();
+        assert!(resolve_and_validate_url(&local_url, &prod_policy)
+            .await
+            .is_err());
+
         let _ = fs::remove_dir_all(dir);
     }
 }

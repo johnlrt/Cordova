@@ -54,6 +54,7 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 	// T05: Cross-account IDOR checks (Alice cannot read/mutate Bob's keys or nodes, nor mutate without CSRF)
 	reqIDOR, _ := http.NewRequest(http.MethodDelete, baseURL+"/api/keys/"+key2ID, nil)
 	reqIDOR.Header.Set("X-CSRF-Token", u1.csrf)
+	reqIDOR.Header.Set("Origin", baseURL)
 	if resp, err := u1.http.Do(reqIDOR); err != nil || (resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden) {
 		t.Fatalf("T05 cross-account key delete must fail 403/404, got %d err=%v", resp.StatusCode, err)
 	}
@@ -106,16 +107,31 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 	}
 
 	wsLiveURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/api/live"
-	wsLive, _, err := websocket.Dial(context.Background(), wsLiveURL, nil)
+	wsLive, liveResp, err := websocket.Dial(context.Background(), wsLiveURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{baseURL}},
+	})
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = wsLive.Write(ctx, websocket.MessageText, []byte(`{"v":1,"type":"live.auth","message_id":"m1","seq":1,"sent_at":"2026-12-14T12:00:00Z","payload":{"ticket":"invalid-forged-ticket"}}`))
-		_, msg, _ := wsLive.Read(ctx)
-		cancel()
 		_ = wsLive.Close(websocket.StatusNormalClosure, "")
-		if !strings.Contains(string(msg), "unauthenticated") {
-			t.Fatalf("expected C4 unauthenticated error on invalid live ticket, got %s", string(msg))
-		}
+		t.Fatal("T06 unauthenticated /api/live handshake must be rejected with 401")
+	}
+	if liveResp == nil || liveResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("T06 expected 401 on unauthenticated /api/live, got resp=%v err=%v", liveResp, err)
+	}
+	// Even with a valid authenticated dashboard session + Origin, an invalid/forged live.auth ticket must fail unauthenticated.
+	wsAuthLive, _, err := websocket.Dial(context.Background(), wsLiveURL, &websocket.DialOptions{
+		HTTPClient: u1.http,
+		HTTPHeader: http.Header{"Origin": []string{baseURL}},
+	})
+	if err != nil {
+		t.Fatalf("expected authenticated /api/live dial to succeed before live.auth, got %v", err)
+	}
+	ctxLive, cancelLive := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = wsAuthLive.Write(ctxLive, websocket.MessageText, []byte(`{"v":1,"type":"live.auth","message_id":"m1","seq":1,"sent_at":"2026-12-14T12:00:00Z","payload":{"ticket":"invalid-forged-ticket"}}`))
+	_, msg, _ := wsAuthLive.Read(ctxLive)
+	cancelLive()
+	_ = wsAuthLive.Close(websocket.StatusNormalClosure, "")
+	if !strings.Contains(string(msg), "unauthenticated") {
+		t.Fatalf("expected C4 unauthenticated error on invalid live ticket, got %s", string(msg))
 	}
 
 	// T01: Adversarial node claim inflation triggers T01 quarantine cleanly on completion
@@ -177,6 +193,7 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 	kRevID, kRevSecret := u1.createKey(t, "to-revoke")
 	delReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/api/keys/"+kRevID, nil)
 	delReq.Header.Set("X-CSRF-Token", u1.csrf)
+	delReq.Header.Set("Origin", baseURL)
 	delResp, _ := u1.http.Do(delReq)
 	_ = delResp.Body.Close()
 	revCode, _, _ := doChatCompletion(t, baseURL, kRevSecret, false, "after revoke")

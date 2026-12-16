@@ -9,15 +9,25 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/ranking"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 )
 
 func main() {
+	devMode := os.Getenv("DEV_MODE") == "1"
+	redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
+	if !devMode && redisAddr == "" {
+		log.Fatal("REDIS_ADDR is required when DEV_MODE=0")
+	}
+	redisPassword, err := auth.ReadSecretEnv("REDIS_PASSWORD")
+	if err != nil {
+		log.Fatalf("read REDIS_PASSWORD: %v", err)
+	}
 	var st store.Store
-	if redisAddr := os.Getenv("REDIS_ADDR"); redisAddr != "" {
-		rs, err := store.NewRedisStore(redisAddr, os.Getenv("REDIS_PASSWORD"), 0, false, nil)
+	if redisAddr != "" {
+		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, false, nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}
@@ -37,7 +47,11 @@ func main() {
 
 	var bus events.Bus = events.NoopBus{}
 	var brokers []string
-	if bEnv := strings.TrimSpace(os.Getenv("KAFKA_BROKERS")); bEnv != "" {
+	bEnv := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
+	if !devMode && bEnv == "" {
+		log.Fatal("KAFKA_BROKERS is required when DEV_MODE=0")
+	}
+	if bEnv != "" {
 		brokers = strings.Split(bEnv, ",")
 		kb, err := events.NewKafkaBus(brokers)
 		if err != nil {

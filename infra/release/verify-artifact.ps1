@@ -1,23 +1,38 @@
 param(
   [Parameter(Mandatory=$true)][string]$ReleaseDir,
-  [Parameter(Mandatory=$true)][string]$ArchiveFile
+  [Parameter(Mandatory=$true)][string]$ArchiveFile,
+  [string]$PublicKeyPath = ""
 )
 $ErrorActionPreference = "Stop"
 $SumsPath = Join-Path $ReleaseDir "SHA256SUMS"
+$SigPath = Join-Path $ReleaseDir "SHA256SUMS.sig"
 if (-not (Test-Path $SumsPath)) { throw "Missing SHA256SUMS in $ReleaseDir" }
+if (-not (Test-Path $SigPath)) { throw "Missing required signature SHA256SUMS.sig in $ReleaseDir" }
+
+$CosignKey = $env:COSIGN_PUBKEY
+$PemKey = if ($PublicKeyPath) { $PublicKeyPath } else { $env:RELEASE_PUBKEY_PEM }
+if ($CosignKey -and (Get-Command cosign -ErrorAction SilentlyContinue)) {
+  & cosign verify-blob --key $CosignKey --signature $SigPath $SumsPath
+  if ($LASTEXITCODE -ne 0) { throw "cosign signature verification failed for $SumsPath" }
+} elseif ($PemKey -and (Test-Path $PemKey) -and (Get-Command openssl -ErrorAction SilentlyContinue)) {
+  & openssl dgst -sha256 -verify $PemKey -signature $SigPath $SumsPath
+  if ($LASTEXITCODE -ne 0) { throw "openssl signature verification failed for $SumsPath" }
+} else {
+  throw "Signature verification required (provide COSIGN_PUBKEY+cosign or -PublicKeyPath/RELEASE_PUBKEY_PEM+openssl)"
+}
 
 $TargetName = Split-Path $ArchiveFile -Leaf
 $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ArchiveFile).Hash.ToLowerInvariant()
-$Matched = $false
+$MatchesFound = 0
 foreach ($line in Get-Content $SumsPath) {
   if ($line -match "^([0-9a-fA-F]{64})\s+\*?(.+)$") {
     $h = $Matches[1].ToLowerInvariant()
     $f = $Matches[2].Trim()
     if ($f -eq $TargetName) {
       if ($h -ne $ActualHash) { throw "SHA256 mismatch for $TargetName ($ActualHash != $h)" }
-      $Matched = $true
+      $MatchesFound++
     }
   }
 }
-if (-not $Matched) { throw "Archive $TargetName not listed in SHA256SUMS" }
-Write-Host "PASS: verified SHA-256 for $TargetName"
+if ($MatchesFound -ne 1) { throw "Expected exactly 1 entry for $TargetName in SHA256SUMS, found $MatchesFound" }
+Write-Host "PASS: verified signature and SHA-256 for $TargetName"

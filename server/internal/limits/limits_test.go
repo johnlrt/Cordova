@@ -231,3 +231,87 @@ func TestRedisConcurrencyParallelRace(t *testing.T) {
 		t.Fatalf("expected exactly 2 admitted for shared key under 20 racers, got %d", admitted.Load())
 	}
 }
+
+func TestEphemeralSourceHashTrustedProxyAndRotation(t *testing.T) {
+	t.Cleanup(func() { limits.SetTrustedProxies(nil) })
+	limits.SetTrustedProxies(limits.ParseTrustedProxies("172.16.0.0/12"))
+
+	pepper := []byte("0123456789abcdef0123456789abcdef")
+	day1 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+
+	// Untrusted peer spoofing X-Real-IP / X-Forwarded-For must be ignored.
+	r1 := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	r1.RemoteAddr = "198.51.100.10:4444"
+	r1.Header.Set("X-Real-IP", "10.0.0.1")
+	r1.Header.Set("X-Forwarded-For", "10.0.0.2")
+
+	r2 := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	r2.RemoteAddr = "198.51.100.10:5555"
+	r2.Header.Set("X-Real-IP", "10.99.99.99")
+
+	h1 := limits.EphemeralSourceHashAt(r1, pepper, day1)
+	h2 := limits.EphemeralSourceHashAt(r2, pepper, day1)
+	if h1 != h2 {
+		t.Fatalf("untrusted peer must not spoof source hash via headers: %s != %s", h1, h2)
+	}
+
+	// Trusted proxy peer must honor X-Real-IP.
+	rp1 := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	rp1.RemoteAddr = "172.18.0.5:1234"
+	rp1.Header.Set("X-Real-IP", "203.0.113.50")
+
+	rp2 := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	rp2.RemoteAddr = "172.18.0.5:1234"
+	rp2.Header.Set("X-Real-IP", "203.0.113.51")
+
+	hp1 := limits.EphemeralSourceHashAt(rp1, pepper, day1)
+	hp2 := limits.EphemeralSourceHashAt(rp2, pepper, day1)
+	if hp1 == hp2 {
+		t.Fatalf("trusted proxy X-Real-IP must distinguish clients: both %s", hp1)
+	}
+
+	// 24h UTC rollover must rotate the hash.
+	hp1Day2 := limits.EphemeralSourceHashAt(rp1, pepper, day2)
+	if hp1Day2 == hp1 {
+		t.Fatalf("source hash must rotate across UTC day boundary: %s == %s", hp1, hp1Day2)
+	}
+}
+
+func TestTOTPNodeAuthAndAtomicAttemptLimits(t *testing.T) {
+	clk := &fixedClock{t: time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)}
+	for idx, st := range testLimitStores(t, clk) {
+		lim := limits.New(st)
+		ctx := context.Background()
+
+		// Atomic auth attempt limit (2 * AuthPerMin = 10 attempts) prevents peek race.
+		for i := 0; i < 10; i++ {
+			if err := lim.CheckAuthAttemptRate(ctx, "src-a", "usr-a"); err != nil {
+				t.Fatalf("store[%d] auth attempt %d: %v", idx, i, err)
+			}
+		}
+		if err := lim.CheckAuthAttemptRate(ctx, "src-a", "usr-other"); err != limits.ErrRateLimited {
+			t.Fatalf("store[%d] expected source auth attempt limit at 11, got %v", idx, err)
+		}
+
+		// TOTP setup/confirm/step-up limit (5/min per account)
+		for i := 0; i < 5; i++ {
+			if err := lim.CheckTOTPActionRate(ctx, "step-up", "src-t", "acct-1"); err != nil {
+				t.Fatalf("store[%d] totp step-up %d: %v", idx, i, err)
+			}
+		}
+		if err := lim.CheckTOTPActionRate(ctx, "step-up", "src-t2", "acct-1"); err != limits.ErrRateLimited {
+			t.Fatalf("store[%d] expected TOTP account rate limit at 6, got %v", idx, err)
+		}
+
+		// Node challenge/token limit (20/min per node)
+		for i := 0; i < 20; i++ {
+			if err := lim.CheckNodeAuthRate(ctx, "node-chal", "src-n", "node-1"); err != nil {
+				t.Fatalf("store[%d] node challenge %d: %v", idx, i, err)
+			}
+		}
+		if err := lim.CheckNodeAuthRate(ctx, "node-chal", "src-n2", "node-1"); err != limits.ErrRateLimited {
+			t.Fatalf("store[%d] expected node challenge rate limit at 21, got %v", idx, err)
+		}
+	}
+}

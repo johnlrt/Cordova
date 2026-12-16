@@ -82,6 +82,24 @@ pub fn compute_proof(node_secret: &str, node_id: &str, nonce: &str) -> Result<St
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
+fn parse_lease_duration(deadline_str: Option<&str>, sent_str: Option<&str>) -> Option<Duration> {
+    let Some(dl_s) = deadline_str else {
+        return Some(Duration::from_secs(120));
+    };
+    let Ok(dl) = chrono::DateTime::parse_from_rfc3339(dl_s) else {
+        return Some(Duration::from_secs(120));
+    };
+    let origin = sent_str
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now);
+    let delta = dl.with_timezone(&Utc).signed_duration_since(origin);
+    if delta <= chrono::Duration::zero() {
+        return None;
+    }
+    Some(delta.to_std().unwrap_or_else(|_| Duration::from_secs(120)))
+}
+
 pub async fn start_enrollment(
     client: &Client,
     server: &str,
@@ -608,23 +626,25 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             continue;
                         }
 
-                        if let Some(dl_str) = env.payload.get("deadline_at").and_then(|v| v.as_str()) {
-                            if let Ok(dl) = chrono::DateTime::parse_from_rfc3339(dl_str) {
-                                if dl.with_timezone(&Utc) <= Utc::now() {
-                                    let _ = out_tx.send(("error".to_string(), env.request_id.clone(), serde_json::json!({
-                                        "operation_type": "inference.start",
-                                        "attempt_id": attempt_id,
-                                        "lease_id": lease_id,
-                                        "command_id": Value::Null,
-                                    }), Some(EnvelopeError {
-                                        code: "timeout".to_string(),
-                                        message: "request deadline already expired".to_string(),
-                                        retryable: true,
-                                    }))).await;
-                                    continue;
-                                }
+                        let deadline_instant = match parse_lease_duration(
+                            env.payload.get("deadline_at").and_then(|v| v.as_str()),
+                            Some(env.sent_at.as_str()),
+                        ) {
+                            Some(dur) => tokio::time::Instant::now() + dur,
+                            None => {
+                                let _ = out_tx.send(("error".to_string(), env.request_id.clone(), serde_json::json!({
+                                    "operation_type": "inference.start",
+                                    "attempt_id": attempt_id,
+                                    "lease_id": lease_id,
+                                    "command_id": Value::Null,
+                                }), Some(EnvelopeError {
+                                    code: "timeout".to_string(),
+                                    message: "request deadline already expired".to_string(),
+                                    retryable: true,
+                                }))).await;
+                                continue;
                             }
-                        }
+                        };
 
                         let tokenization_verified = match env
                             .payload
@@ -683,17 +703,43 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 top_p,
                                 stop,
                             };
-                            let gen_fut = tokio::spawn(async move {
-                                let _ = bk.generate(gen_req, chunk_tx).await;
+                            let (gen_cancel_tx, gen_cancel_rx) = tokio::sync::watch::channel(false);
+                            let mut gen_fut = tokio::spawn(async move {
+                                let _ = bk.generate_cancellable(gen_req, chunk_tx, gen_cancel_rx).await;
                             });
 
                             let mut chunk_idx: u32 = 0;
                             let mut last_idx: Option<u32> = None;
+                            let mut out_bytes: usize = 0;
+                            let mut predicted_tokens: Option<u32> = None;
+                            let deadline_sleep = tokio::time::sleep_until(deadline_instant);
+                            tokio::pin!(deadline_sleep);
+
                             loop {
                                 tokio::select! {
+                                    _ = &mut deadline_sleep => {
+                                        let _ = gen_cancel_tx.send(true);
+                                        if tokio::time::timeout(Duration::from_secs(2), &mut gen_fut).await.is_err() {
+                                            gen_fut.abort();
+                                        }
+                                        let _ = out.send(("error".to_string(), req_id.clone(), serde_json::json!({
+                                            "operation_type": "inference.start",
+                                            "attempt_id": attempt_id,
+                                            "lease_id": lease_id,
+                                            "command_id": Value::Null,
+                                        }), Some(EnvelopeError {
+                                            code: "timeout".to_string(),
+                                            message: "inference lease deadline exceeded".to_string(),
+                                            retryable: true,
+                                        }))).await;
+                                        break;
+                                    }
                                     _ = cancel_rx.changed() => {
                                         if *cancel_rx.borrow() {
-                                            gen_fut.abort();
+                                            let _ = gen_cancel_tx.send(true);
+                                            if tokio::time::timeout(Duration::from_secs(2), &mut gen_fut).await.is_err() {
+                                                gen_fut.abort();
+                                            }
                                             let _ = out.send(("inference.cancelled".to_string(), req_id.clone(), serde_json::json!({
                                                 "attempt_id": attempt_id,
                                                 "lease_id": lease_id,
@@ -705,7 +751,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         match c {
                                             Some(BackendChunk::Delta(text)) => {
                                                 if validate_delta_text(&text).is_err() {
-                                                    gen_fut.abort();
+                                                    let _ = gen_cancel_tx.send(true);
+                                                    if tokio::time::timeout(Duration::from_secs(2), &mut gen_fut).await.is_err() {
+                                                        gen_fut.abort();
+                                                    }
                                                     let _ = out.send(("error".to_string(), req_id.clone(), serde_json::json!({
                                                         "operation_type": "inference.start",
                                                         "attempt_id": attempt_id,
@@ -718,6 +767,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                     }))).await;
                                                     break;
                                                 }
+                                                out_bytes = out_bytes.saturating_add(text.len());
                                                 let _ = out.send(("inference.delta".to_string(), req_id.clone(), serde_json::json!({
                                                     "attempt_id": attempt_id,
                                                     "lease_id": lease_id,
@@ -727,14 +777,20 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 last_idx = Some(chunk_idx);
                                                 chunk_idx += 1;
                                             }
+                                            Some(BackendChunk::TokenCount(toks)) => {
+                                                predicted_tokens = Some(toks);
+                                            }
                                             Some(BackendChunk::Done { finish_reason }) => {
+                                                let claimed = predicted_tokens.unwrap_or_else(|| {
+                                                    u32::try_from(out_bytes.saturating_add(3) / 4).unwrap_or(u32::MAX)
+                                                });
                                                 let _ = out.send(("inference.complete".to_string(), req_id.clone(), serde_json::json!({
                                                     "attempt_id": attempt_id,
                                                     "lease_id": lease_id,
                                                     "last_chunk_index": last_idx,
                                                     "finish_reason": finish_reason,
                                                     "claimed_input_tokens": 0,
-                                                    "claimed_output_tokens": chunk_idx,
+                                                    "claimed_output_tokens": claimed,
                                                 }), None)).await;
                                                 break;
                                             }
@@ -815,11 +871,14 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         let _ = bk_s.generate(req, ctx).await;
                                     });
                                     let mut idx = 0u32;
+                                    let mut out_bytes: usize = 0;
+                                    let mut predicted_tokens: Option<u32> = None;
                                     let mut finish = "stop".to_string();
                                     let mut ok = false;
                                     while let Some(c) = crx.recv().await {
                                         match c {
                                             BackendChunk::Delta(text) => {
+                                                out_bytes = out_bytes.saturating_add(text.len());
                                                 let _ = out_s.send(("benchmark.delta".to_string(), rid.clone(), serde_json::json!({
                                                     "benchmark_id": bid,
                                                     "slot_index": l.slot_index,
@@ -829,6 +888,9 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 }), None)).await;
                                                 idx += 1;
                                             }
+                                            BackendChunk::TokenCount(toks) => {
+                                                predicted_tokens = Some(toks);
+                                            }
                                             BackendChunk::Done { finish_reason } => {
                                                 finish = finish_reason;
                                                 ok = true;
@@ -837,10 +899,13 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                             BackendChunk::Error(_) => break,
                                         }
                                     }
+                                    let claimed_tok = predicted_tokens.unwrap_or_else(|| {
+                                        u32::try_from(out_bytes.saturating_add(3) / 4).unwrap_or(u32::MAX)
+                                    });
                                     (ok, BenchmarkSlotResult {
                                         slot_index: l.slot_index,
                                         lease_id: l.lease_id,
-                                        claimed_output_tokens: idx,
+                                        claimed_output_tokens: claimed_tok,
                                         finish_reason: finish,
                                     })
                                 }));

@@ -10,16 +10,26 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 )
 
 func main() {
+	devMode := os.Getenv("DEV_MODE") == "1"
+	redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
+	if !devMode && redisAddr == "" {
+		log.Fatal("REDIS_ADDR is required when DEV_MODE=0")
+	}
+	redisPassword, err := auth.ReadSecretEnv("REDIS_PASSWORD")
+	if err != nil {
+		log.Fatalf("read REDIS_PASSWORD: %v", err)
+	}
 	var st store.Store
 	var rs *store.RedisStore
-	if redisAddr := os.Getenv("REDIS_ADDR"); redisAddr != "" {
+	if redisAddr != "" {
 		var err error
-		rs, err = store.NewRedisStore(redisAddr, os.Getenv("REDIS_PASSWORD"), 0, false, nil)
+		rs, err = store.NewRedisStore(redisAddr, redisPassword, 0, false, nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}
@@ -33,8 +43,12 @@ func main() {
 		st = ms
 	}
 
+	brokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
+	if !devMode && brokers == "" {
+		log.Fatal("KAFKA_BROKERS is required when DEV_MODE=0")
+	}
 	var bus events.Bus = events.NoopBus{}
-	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
+	if brokers != "" {
 		kb, err := events.NewKafkaBus(strings.Split(brokers, ","))
 		if err != nil {
 			log.Fatalf("kafka init: %v", err)

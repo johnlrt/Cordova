@@ -2,24 +2,71 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/httpapi"
+	"github.com/johnlrt/deliciouscow/server/internal/limits"
 	"github.com/johnlrt/deliciouscow/server/internal/recovery"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
 	"github.com/johnlrt/deliciouscow/server/internal/wallet"
 	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
+
+const defaultCatalogVersion = "00000000-0000-4000-8000-000000000001"
+
+type startupConfig struct {
+	DevMode         bool
+	InsecureCookies bool
+	MoneroNetwork   string
+	PublicOrigin    string
+	RedisAddr       string
+	TokenizerURL    string
+	TokenizerSecret string
+	CatalogVersion  string
+}
+
+func validateStartupConfig(cfg startupConfig) error {
+	if cfg.DevMode && strings.EqualFold(strings.TrimSpace(cfg.MoneroNetwork), "mainnet") {
+		return errors.New("DEV_MODE=1 cannot be combined with MONERO_NETWORK=mainnet")
+	}
+	if !cfg.DevMode && cfg.InsecureCookies {
+		return errors.New("DEV_INSECURE_COOKIES=1 is forbidden when DEV_MODE=0")
+	}
+	u, err := uuid.Parse(strings.TrimSpace(cfg.CatalogVersion))
+	if err != nil || u.Version() != 4 {
+		return fmt.Errorf("CATALOG_VERSION must be a valid UUIDv4, got %q", cfg.CatalogVersion)
+	}
+	if !cfg.DevMode {
+		if strings.TrimSpace(cfg.RedisAddr) == "" {
+			return errors.New("REDIS_ADDR is required when DEV_MODE=0")
+		}
+		if strings.TrimSpace(cfg.TokenizerURL) == "" {
+			return errors.New("TOKENIZER_URL is required when DEV_MODE=0")
+		}
+		if strings.TrimSpace(cfg.TokenizerSecret) == "" {
+			return errors.New("TOKENIZER_SECRET is required when DEV_MODE=0")
+		}
+		pub := strings.TrimSpace(cfg.PublicOrigin)
+		pu, err := url.Parse(pub)
+		if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https") {
+			return fmt.Errorf("PUBLIC_ORIGIN must be a valid http/https URL when DEV_MODE=0, got %q", cfg.PublicOrigin)
+		}
+	}
+	return nil
+}
 
 func getenv(k, def string) string {
 	if v := os.Getenv(k); v != "" {
@@ -36,6 +83,7 @@ func main() {
 	insecureCookies := getenv("DEV_INSECURE_COOKIES", "0") == "1"
 	netName := getenv("MONERO_NETWORK", "stagenet")
 	publicOrigin := strings.TrimRight(os.Getenv("PUBLIC_ORIGIN"), "/")
+	limits.SetTrustedProxies(limits.ParseTrustedProxies(os.Getenv("TRUSTED_PROXY_CIDRS")))
 
 	pepper, err := auth.ReadSecretEnv("API_KEY_PEPPER")
 	if err != nil {
@@ -63,9 +111,24 @@ func main() {
 	if err != nil {
 		log.Fatalf("read REDIS_PASSWORD: %v", err)
 	}
+	redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
+	tokURL := strings.TrimSpace(os.Getenv("TOKENIZER_URL"))
+	catalogVersion := getenv("CATALOG_VERSION", defaultCatalogVersion)
+	if err := validateStartupConfig(startupConfig{
+		DevMode:         devMode,
+		InsecureCookies: insecureCookies,
+		MoneroNetwork:   netName,
+		PublicOrigin:    publicOrigin,
+		RedisAddr:       redisAddr,
+		TokenizerURL:    tokURL,
+		TokenizerSecret: tokSecret,
+		CatalogVersion:  catalogVersion,
+	}); err != nil {
+		log.Fatalf("invalid startup configuration: %v", err)
+	}
 
 	var st store.Store
-	if redisAddr := os.Getenv("REDIS_ADDR"); redisAddr != "" {
+	if redisAddr != "" {
 		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
 		if err != nil {
 			log.Fatalf("redis store init: %v", err)
@@ -112,15 +175,15 @@ func main() {
 	}
 
 	tok, pinnedModels, err := configureTokenizer(
-		os.Getenv("TOKENIZER_URL"),
+		tokURL,
 		tokSecret,
-		getenv("CATALOG_VERSION", "v1-m1"),
+		catalogVersion,
 		os.Getenv("TOKENIZER_MODEL_PINS_FILE"),
 	)
 	if err != nil {
 		log.Fatalf("tokenizer init: %v", err)
 	}
-	if tokURL := os.Getenv("TOKENIZER_URL"); tokURL != "" {
+	if tokURL != "" {
 		log.Printf("using trusted tokenizer helper (%s, pinned_models=%d)", strings.NewReplacer("\r", "", "\n", "").Replace(tokURL), pinnedModels) // #nosec G706 -- operator startup env config sanitized
 	} else {
 		log.Printf("using SimpleEstimator tokenizer (unverified, non-billable)")
@@ -156,6 +219,7 @@ func main() {
 	if metricsAddr := os.Getenv("METRICS_ADDR"); metricsAddr != "" {
 		mmux := http.NewServeMux()
 		mmux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+			srv.Metrics.RefreshFromStore(r.Context(), st)
 			srv.Metrics.ActiveNodes.Store(int64(hub.ConnectedCount()))
 			srv.Metrics.Handler().ServeHTTP(w, r)
 		})

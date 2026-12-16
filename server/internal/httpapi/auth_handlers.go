@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"crypto/subtle"
+	"errors"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -31,6 +33,10 @@ func buildSessionView(acc *store.Account, ses *store.Session) types.SessionView 
 	}
 }
 
+func totpStepKey(accountID, secretPlain string) string {
+	return accountID + ":" + auth.SHA256Hex(secretPlain)[:16]
+}
+
 func (s *Server) decryptSecretOrLegacy(stored string) (string, error) {
 	if stored == "" {
 		return "", nil
@@ -41,7 +47,31 @@ func (s *Server) decryptSecretOrLegacy(stored string) (string, error) {
 	return stored, nil
 }
 
+func pruneTransientAuthStateLocked(tx *store.Tx, now time.Time) {
+	for k, s := range tx.Sessions {
+		if now.After(s.ExpiresAt) || now.After(s.AbsExpiry) {
+			delete(tx.Sessions, k)
+		}
+	}
+	for k, lt := range tx.LiveTickets {
+		if lt.Used || !lt.ExpiresAt.After(now) {
+			delete(tx.LiveTickets, k)
+		}
+	}
+	for k, st := range tx.StepUpTokens {
+		if !st.ExpiresAt.After(now) {
+			delete(tx.StepUpTokens, k)
+		}
+	}
+	for k, ch := range tx.NodeChallenges {
+		if !ch.ExpiresAt.After(now) {
+			delete(tx.NodeChallenges, k)
+		}
+	}
+}
+
 func (s *Server) createSessionLocked(tx *store.Tx, accountID string, now time.Time) (rawToken string, ses *store.Session, err error) {
+	pruneTransientAuthStateLocked(tx, now)
 	rawToken, err = auth.RandomHex(32)
 	if err != nil {
 		return "", nil, err
@@ -95,8 +125,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "privacy_notice_version must be "+contracts.PrivacyNoticeVersion, types.ErrPtr("privacy_notice_version"))
 		return
 	}
-	pwHash, err := auth.HashPassword(req.Password)
+	pwHash, err := auth.HashPasswordCtx(r.Context(), req.Password)
 	if err != nil {
+		if errors.Is(err, auth.ErrPasswordHashBusy) {
+			w.Header().Set("Retry-After", "5")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "authentication server busy, retry shortly", nil)
+			return
+		}
 		writeErr(w, r, "server_error", "internal error", nil)
 		return
 	}
@@ -168,6 +203,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, r, contracts.ErrCodeRateLimited, "too many authentication failures", nil)
 			return
 		}
+		if err := s.Limits.CheckAuthAttemptRate(r.Context(), srcHash, unameHash); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many authentication attempts", nil)
+			return
+		}
 	}
 
 	var accID, pwHash, totpSecretEnc string
@@ -190,14 +230,24 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !found {
-		auth.DummyVerifyPassword(req.Password)
+		if err := auth.DummyVerifyPasswordCtx(r.Context(), req.Password); err != nil {
+			w.Header().Set("Retry-After", "5")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "authentication server busy, retry shortly", nil)
+			return
+		}
 		if s.Limits != nil {
 			s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
 		}
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 		return
 	}
-	if !auth.VerifyPassword(req.Password, pwHash) {
+	okPw, errPw := auth.VerifyPasswordCtx(r.Context(), req.Password, pwHash)
+	if errPw != nil {
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, r, contracts.ErrCodeRateLimited, "authentication server busy, retry shortly", nil)
+		return
+	}
+	if !okPw {
 		if s.Limits != nil {
 			s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
 		}
@@ -207,6 +257,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	now := s.Store.Now()
 	var totpStep int64
+	var totpPlain string
 	if totpEnabled {
 		if strings.TrimSpace(req.TOTPCode) == "" {
 			writeErr(w, r, contracts.ErrCodeUnauthenticated, "totp code required", types.ErrPtr("totp_code"))
@@ -220,6 +271,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 			return
 		}
+		totpPlain = secret
 		ok, step := auth.VerifyTOTP(secret, req.TOTPCode, now)
 		if !ok {
 			if s.Limits != nil {
@@ -233,23 +285,36 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	var rehashed string
 	if auth.NeedsRehash(pwHash) {
-		if h, err := auth.HashPassword(req.Password); err == nil {
+		if h, err := auth.HashPasswordCtx(r.Context(), req.Password); err == nil {
 			rehashed = h
 		}
 	}
 
+	var oldCookieHash string
+	if rawOld := s.readSessionCookie(r); rawOld != "" {
+		oldCookieHash = auth.SHA256Hex(rawOld)
+	}
+
 	var rawTok string
 	var view types.SessionView
+	var revokedOldSessionID string
 	err := s.Store.WithLock(func(tx *store.Tx) error {
 		acc := tx.Accounts[accID]
 		if acc == nil {
 			return store.ErrNotFound
 		}
 		if totpEnabled {
-			if prevStep, seen := tx.UsedTOTPSteps[accID]; seen && totpStep <= prevStep {
+			tKey := totpStepKey(accID, totpPlain)
+			if prevStep, seen := tx.UsedTOTPSteps[tKey]; seen && totpStep <= prevStep {
 				return store.ErrConflict
 			}
-			tx.UsedTOTPSteps[accID] = totpStep
+			tx.UsedTOTPSteps[tKey] = totpStep
+		}
+		if oldCookieHash != "" {
+			if oldSes, ok := tx.Sessions[oldCookieHash]; ok {
+				revokedOldSessionID = oldSes.ID
+				delete(tx.Sessions, oldCookieHash)
+			}
 		}
 		if rehashed != "" {
 			acc.PasswordHash = rehashed
@@ -263,6 +328,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		view = buildSessionView(acc, ses)
 		return nil
 	})
+	if err == nil && revokedOldSessionID != "" && s.Hub != nil {
+		s.Hub.RevokeSession(revokedOldSessionID)
+	}
 	if err != nil {
 		if s.Limits != nil {
 			s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
@@ -293,13 +361,23 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, r, contracts.ErrCodeRateLimited, "too many authentication failures", nil)
 			return
 		}
+		if err := s.Limits.CheckAuthAttemptRate(r.Context(), srcHash, unameHash); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many authentication attempts", nil)
+			return
+		}
 	}
 	if len(req.NewPassword) < 12 || len(req.NewPassword) > 128 {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "new_password must be 12-128 characters", types.ErrPtr("new_password"))
 		return
 	}
-	pwHash, err := auth.HashPassword(req.NewPassword)
+	pwHash, err := auth.HashPasswordCtx(r.Context(), req.NewPassword)
 	if err != nil {
+		if errors.Is(err, auth.ErrPasswordHashBusy) {
+			w.Header().Set("Retry-After", "5")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "authentication server busy, retry shortly", nil)
+			return
+		}
 		writeErr(w, r, "server_error", "internal error", nil)
 		return
 	}
@@ -331,6 +409,9 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		acc.PasswordHash = pwHash
 		acc.TOTPEnabled = false
 		acc.TOTPSecret = ""
+		acc.PendingTOTPSetupID = ""
+		acc.PendingTOTPSecret = ""
+		acc.PendingTOTPExpiresAt = nil
 		elig := now.Add(24 * time.Hour)
 		acc.PayoutEligibleAfter = &elig
 		for th, ses := range tx.Sessions {
@@ -411,6 +492,7 @@ func (s *Server) handleLiveTicket(w http.ResponseWriter, r *http.Request) {
 	exp := now.Add(30 * time.Second)
 	th := auth.SHA256Hex(rawTicket)
 	if err := s.Store.WithLock(func(tx *store.Tx) error {
+		pruneTransientAuthStateLocked(tx, now)
 		tx.LiveTickets[th] = &store.LiveTicket{
 			TokenHash: th,
 			SessionID: ses.ID,
@@ -432,6 +514,14 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	ses, ok := s.requireSessionCSRF(w, r)
 	if !ok {
 		return
+	}
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckTOTPActionRate(r.Context(), "totp-setup", srcHash, ses.AccountID); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many TOTP setup attempts", nil)
+			return
+		}
 	}
 	var req struct {
 		Password string `json:"password"`
@@ -457,14 +547,22 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 		return
 	}
-	if !auth.VerifyPassword(req.Password, pwHash) {
+	okPw, errPw := auth.VerifyPasswordCtx(r.Context(), req.Password, pwHash)
+	if errPw != nil {
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, r, contracts.ErrCodeRateLimited, "authentication server busy, retry shortly", nil)
+		return
+	}
+	if !okPw {
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 		return
 	}
 	now := s.Store.Now()
 	var step int64
+	var curPlain string
 	if curEnabled {
-		curPlain, err := s.decryptSecretOrLegacy(curSecretEnc)
+		var err error
+		curPlain, err = s.decryptSecretOrLegacy(curSecretEnc)
 		if err != nil {
 			writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 			return
@@ -496,10 +594,11 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 			return store.ErrNotFound
 		}
 		if curEnabled {
-			if prev, seen := tx.UsedTOTPSteps[ses.AccountID]; seen && step <= prev {
+			tKey := totpStepKey(ses.AccountID, curPlain)
+			if prev, seen := tx.UsedTOTPSteps[tKey]; seen && step <= prev {
 				return store.ErrConflict
 			}
-			tx.UsedTOTPSteps[ses.AccountID] = step
+			tx.UsedTOTPSteps[tKey] = step
 		}
 		acc.PendingTOTPSetupID = setupID
 		acc.PendingTOTPSecret = encSecret
@@ -520,6 +619,14 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	ses, ok := s.requireSessionCSRF(w, r)
 	if !ok {
 		return
+	}
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckTOTPActionRate(r.Context(), "totp-confirm", srcHash, ses.AccountID); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many TOTP confirmation attempts", nil)
+			return
+		}
 	}
 	var req struct {
 		SetupID string `json:"setup_id"`
@@ -543,10 +650,11 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return store.ErrConflict
 		}
-		if prev, seen := tx.UsedTOTPSteps[ses.AccountID]; seen && step <= prev {
+		tKey := totpStepKey(ses.AccountID, pendingPlain)
+		if prev, seen := tx.UsedTOTPSteps[tKey]; seen && step <= prev {
 			return store.ErrConflict
 		}
-		tx.UsedTOTPSteps[ses.AccountID] = step
+		tx.UsedTOTPSteps[tKey] = step
 		acc.TOTPEnabled = true
 		acc.TOTPSecret = acc.PendingTOTPSecret
 		acc.PendingTOTPSetupID = ""
@@ -565,6 +673,14 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	ses, ok := s.requireSessionCSRF(w, r)
 	if !ok {
 		return
+	}
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckTOTPActionRate(r.Context(), "step-up", srcHash, ses.AccountID); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many step-up verification attempts", nil)
+			return
+		}
 	}
 	var req struct {
 		Password string `json:"password"`
@@ -593,7 +709,13 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeVerificationRequired, "TOTP must be enabled for step-up verification", nil)
 		return
 	}
-	if !auth.VerifyPassword(req.Password, pwHash) {
+	okPw, errPw := auth.VerifyPasswordCtx(r.Context(), req.Password, pwHash)
+	if errPw != nil {
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, r, contracts.ErrCodeRateLimited, "authentication server busy, retry shortly", nil)
+		return
+	}
+	if !okPw {
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "step-up verification failed", nil)
 		return
 	}
@@ -615,10 +737,12 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	}
 	exp := now.Add(5 * time.Minute)
 	err = s.Store.WithLock(func(tx *store.Tx) error {
-		if prev, seen := tx.UsedTOTPSteps[ses.AccountID]; seen && step <= prev {
+		pruneTransientAuthStateLocked(tx, now)
+		tKey := totpStepKey(ses.AccountID, secretPlain)
+		if prev, seen := tx.UsedTOTPSteps[tKey]; seen && step <= prev {
 			return store.ErrConflict
 		}
-		tx.UsedTOTPSteps[ses.AccountID] = step
+		tx.UsedTOTPSteps[tKey] = step
 		th := auth.SHA256Hex(raw)
 		tx.StepUpTokens[th] = &store.StepUpToken{
 			TokenHash: th,
@@ -651,41 +775,52 @@ func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "authentication required", nil)
 		return
 	}
-	var out []types.APIKey
+	var rawKeys []*store.APIKeyRecord
 	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for _, k := range tx.APIKeys {
 			if k.AccountID != ses.AccountID || k.RevokedAt != nil {
 				continue
 			}
-			perms := k.Permissions
-			if perms == nil {
-				perms = []string{}
-			}
-			mids := k.ModelIDs
-			if mids == nil {
-				mids = []string{}
-			}
-			out = append(out, types.APIKey{
-				ID:                    k.ID,
-				Name:                  k.Name,
-				Prefix:                k.Prefix,
-				Permissions:           perms,
-				ModelIDs:              mids,
-				DailySpendCapPiconero: keyRecordCapDTO(k.DailySpendCapPiconero),
-				CreatedAt:             types.FormatTS(k.CreatedAt),
-				LastUsedAt:            types.FormatTSPtr(k.LastUsedAt),
-				RevokedAt:             types.FormatTSPtr(k.RevokedAt),
-			})
+			rawKeys = append(rawKeys, k)
 		}
 		return nil
 	}); err != nil {
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
 	}
-	if out == nil {
-		out = []types.APIKey{}
+	sort.Slice(rawKeys, func(i, j int) bool {
+		if !rawKeys[i].CreatedAt.Equal(rawKeys[j].CreatedAt) {
+			return rawKeys[i].CreatedAt.After(rawKeys[j].CreatedAt)
+		}
+		return rawKeys[i].ID > rawKeys[j].ID
+	})
+	out := make([]types.APIKey, 0, len(rawKeys))
+	for _, k := range rawKeys {
+		perms := k.Permissions
+		if perms == nil {
+			perms = []string{}
+		}
+		mids := k.ModelIDs
+		if mids == nil {
+			mids = []string{}
+		}
+		out = append(out, types.APIKey{
+			ID:                    k.ID,
+			Name:                  k.Name,
+			Prefix:                k.Prefix,
+			Permissions:           perms,
+			ModelIDs:              mids,
+			DailySpendCapPiconero: keyRecordCapDTO(k.DailySpendCapPiconero),
+			CreatedAt:             types.FormatTS(k.CreatedAt),
+			LastUsedAt:            types.FormatTSPtr(k.LastUsedAt),
+			RevokedAt:             types.FormatTSPtr(k.RevokedAt),
+		})
 	}
-	writeJSON(w, http.StatusOK, types.Page[types.APIKey]{Data: out, NextCursor: nil})
+	page, ok := paginateSlice(w, r, out, func(k types.APIKey) string { return k.ID })
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {

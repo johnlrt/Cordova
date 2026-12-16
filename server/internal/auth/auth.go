@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -35,9 +36,39 @@ const (
 	argonTime      uint32 = 3
 	argonThreads   uint8  = 2
 	argonKeyLen    uint32 = 32
+
+	// DefaultArgonMaxConcurrent bounds concurrent 64 MiB Argon2id evaluations (~256 MiB max).
+	DefaultArgonMaxConcurrent = 4
+	argonWaitTimeout          = 2 * time.Second
 )
 
-var dummyArgonSalt = []byte("cordova-dummy-salt-01")
+var (
+	ErrPasswordHashBusy = errors.New("password hashing capacity saturated")
+	dummyArgonSalt      = []byte("cordova-dummy-salt-01")
+	argonSem            = make(chan struct{}, DefaultArgonMaxConcurrent)
+)
+
+// AcquireArgonSlot bounds concurrent Argon2id memory allocations across requests.
+func AcquireArgonSlot(ctx context.Context) (func(), error) {
+	waitCtx := ctx
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	tctx, cancel := context.WithTimeout(waitCtx, argonWaitTimeout)
+	defer cancel()
+	select {
+	case argonSem <- struct{}{}:
+		var released bool
+		return func() {
+			if !released {
+				released = true
+				<-argonSem
+			}
+		}, nil
+	case <-tctx.Done():
+		return nil, ErrPasswordHashBusy
+	}
+}
 
 type Config struct {
 	Pepper          []byte
@@ -198,6 +229,17 @@ func RandomBase32(nBytes int) (string, error) {
 
 // HashPassword hashes a password using Argon2id (C5/Security).
 func HashPassword(pw string) (string, error) {
+	return HashPasswordCtx(context.Background(), pw)
+}
+
+// HashPasswordCtx hashes a password using Argon2id under the global concurrency semaphore.
+func HashPasswordCtx(ctx context.Context, pw string) (string, error) {
+	release, err := AcquireArgonSlot(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
@@ -229,25 +271,41 @@ func NeedsRehash(stored string) bool {
 
 // DummyVerifyPassword performs constant-effort Argon2id work to prevent username-enumeration timing leaks.
 func DummyVerifyPassword(pw string) {
+	_ = DummyVerifyPasswordCtx(context.Background(), pw)
+}
+
+// DummyVerifyPasswordCtx performs bounded constant-effort Argon2id work.
+func DummyVerifyPasswordCtx(ctx context.Context, pw string) error {
+	release, err := AcquireArgonSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	_ = argon2.IDKey([]byte(pw), dummyArgonSalt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+	return nil
 }
 
 func VerifyPassword(pw, stored string) bool {
+	ok, _ := VerifyPasswordCtx(context.Background(), pw, stored)
+	return ok
+}
+
+func VerifyPasswordCtx(ctx context.Context, pw, stored string) (bool, error) {
 	if strings.HasPrefix(stored, "$argon2id$") {
 		parts := strings.Split(stored, "$")
 		if len(parts) != 6 || parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
-			return false
+			return false, nil
 		}
 		var mem, tm uint32
 		var thr uint64
 		for _, kv := range strings.Split(parts[3], ",") {
 			p := strings.SplitN(kv, "=", 2)
 			if len(p) != 2 {
-				return false
+				return false, nil
 			}
 			v, err := strconv.ParseUint(p[1], 10, 32)
 			if err != nil {
-				return false
+				return false, nil
 			}
 			switch p[0] {
 			case "m":
@@ -258,34 +316,39 @@ func VerifyPassword(pw, stored string) bool {
 				thr = v
 			}
 		}
-		if mem == 0 || tm == 0 || thr == 0 || thr > 255 {
-			return false
+		if mem == 0 || mem > 256*1024 || tm == 0 || tm > 16 || thr == 0 || thr > 255 {
+			return false, nil
 		}
 		salt, err1 := base64.RawStdEncoding.DecodeString(parts[4])
 		want, err2 := base64.RawStdEncoding.DecodeString(parts[5])
 		keyLen := len(want)
 		if err1 != nil || err2 != nil || len(salt) == 0 || keyLen <= 0 || keyLen > 1024 {
-			return false
+			return false, nil
 		}
+		release, err := AcquireArgonSlot(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer release()
 		dk := argon2.IDKey([]byte(pw), salt, tm, mem, uint8(thr), uint32(keyLen)) // #nosec G115 -- keyLen explicitly bounded to [1, 1024] above
-		return subtle.ConstantTimeCompare(dk, want) == 1
+		return subtle.ConstantTimeCompare(dk, want) == 1, nil
 	}
 
 	// Legacy scrypt format (<salt_hex>:<hash_hex>) for smooth migration.
 	parts := strings.SplitN(stored, ":", 2)
 	if len(parts) != 2 {
-		return false
+		return false, nil
 	}
 	salt, err1 := hex.DecodeString(parts[0])
 	want, err2 := hex.DecodeString(parts[1])
 	if err1 != nil || err2 != nil {
-		return false
+		return false, nil
 	}
 	dk, err := scrypt.Key([]byte(pw), salt, 32768, 8, 1, len(want))
 	if err != nil {
-		return false
+		return false, nil
 	}
-	return subtle.ConstantTimeCompare(dk, want) == 1
+	return subtle.ConstantTimeCompare(dk, want) == 1, nil
 }
 
 func (c *Config) HashWithPepper(secret string) string {

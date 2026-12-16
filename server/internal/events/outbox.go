@@ -131,12 +131,19 @@ type OutboxPublisher struct {
 	name  string
 }
 
+func defaultConsumerName() string {
+	if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+		return "event-publisher-" + strings.TrimSpace(h)
+	}
+	return "event-publisher"
+}
+
 func NewOutboxPublisher(rs *store.RedisStore, bus Bus, group, consumerName string) *OutboxPublisher {
 	if group == "" {
 		group = DefaultOutboxGroup
 	}
-	if consumerName == "" {
-		consumerName = "pub-" + uuid.NewString()[:8]
+	if strings.TrimSpace(consumerName) == "" {
+		consumerName = defaultConsumerName()
 	}
 	return &OutboxPublisher{
 		rs:    rs,
@@ -156,6 +163,25 @@ func (p *OutboxPublisher) EnsureGroups(ctx context.Context) error {
 	return nil
 }
 
+func (p *OutboxPublisher) processBatch(ctx context.Context, streamName, streamKey string, msgs []redis.XMessage) (int, int, error) {
+	var published, dlq int
+	for _, msg := range msgs {
+		isDLQ, handleErr := p.processMessage(ctx, streamName, streamKey, msg)
+		if handleErr != nil {
+			return published, dlq, handleErr
+		}
+		if err := p.rs.Client().XAck(ctx, streamKey, p.group, msg.ID).Err(); err != nil {
+			return published, dlq, err
+		}
+		if isDLQ {
+			dlq++
+		} else {
+			published++
+		}
+	}
+	return published, dlq, nil
+}
+
 func (p *OutboxPublisher) RunOnce(ctx context.Context) (published int, dlq int, err error) {
 	if err := p.EnsureGroups(ctx); err != nil {
 		return 0, 0, err
@@ -163,7 +189,29 @@ func (p *OutboxPublisher) RunOnce(ctx context.Context) (published int, dlq int, 
 	streams := []string{StreamOutboxNode, StreamOutboxUsage, StreamOutboxFinancial}
 	for _, s := range streams {
 		streamKey := p.rs.KeyPrefix() + s
-		// First recover any unacknowledged pending entries ("0"), then read new entries (">").
+
+		// 1. Reclaim orphaned PEL messages abandoned by dead/restarted consumers.
+		claimed, _, claimErr := p.rs.Client().XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			Stream:   streamKey,
+			Group:    p.group,
+			Consumer: p.name,
+			MinIdle:  30 * time.Second,
+			Start:    "0-0",
+			Count:    100,
+		}).Result()
+		if claimErr != nil && !errors.Is(claimErr, redis.Nil) {
+			return published, dlq, claimErr
+		}
+		if len(claimed) > 0 {
+			pub, d, bErr := p.processBatch(ctx, s, streamKey, claimed)
+			published += pub
+			dlq += d
+			if bErr != nil {
+				return published, dlq, bErr
+			}
+		}
+
+		// 2. Recover own unacked entries ("0") then consume new entries (">").
 		for _, cursor := range []string{"0", ">"} {
 			res, err := p.rs.Client().XReadGroup(ctx, &redis.XReadGroupArgs{
 				Group:    p.group,
@@ -179,19 +227,11 @@ func (p *OutboxPublisher) RunOnce(ctx context.Context) (published int, dlq int, 
 				return published, dlq, err
 			}
 			for _, xstream := range res {
-				for _, msg := range xstream.Messages {
-					isDLQ, handleErr := p.processMessage(ctx, s, streamKey, msg)
-					if handleErr != nil {
-						return published, dlq, handleErr
-					}
-					if err := p.rs.Client().XAck(ctx, streamKey, p.group, msg.ID).Err(); err != nil {
-						return published, dlq, err
-					}
-					if isDLQ {
-						dlq++
-					} else {
-						published++
-					}
+				pub, d, bErr := p.processBatch(ctx, s, streamKey, xstream.Messages)
+				published += pub
+				dlq += d
+				if bErr != nil {
+					return published, dlq, bErr
 				}
 			}
 		}

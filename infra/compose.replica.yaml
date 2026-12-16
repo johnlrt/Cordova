@@ -22,7 +22,7 @@ services:
       - "--masteruser"
       - "cordova-replica"
       - "--masterauth"
-      - "${REDIS_PASSWORD_REPLICA:-replace-replica-secret}"
+      - "${REDIS_PASSWORD_REPLICA:?REDIS_PASSWORD_REPLICA required}"
     volumes:
       - ./redis/replica.conf:/etc/redis/replica.conf:ro
       - ./redis/acl.template:/etc/redis/acl.template:ro

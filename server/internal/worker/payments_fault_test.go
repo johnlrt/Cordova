@@ -826,3 +826,188 @@ func ledgerRedisKeysForTest(rs *store.RedisStore) (string, string, string, strin
 	p := rs.KeyPrefix()
 	return p + "operation:", p + "balance:", p + "platform-balance", p + "key-spend:", p + "ledger", p + "ledger-head", p + "account-ledger:", p + "outbox:financial"
 }
+
+func TestQueuedPayoutNotStrandedOnLowLiquidityAndResumes(t *testing.T) {
+	now := time.Date(2026, 12, 15, 0, 5, 0, 0, time.UTC)
+	st, err := store.NewMemoryStore("", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	mw := wallet.NewMockWallet("stagenet")
+	payAddr, _ := mw.CreateSubaddress("o1-dest")
+	rpcState := &mockMoneroState{
+		height:    200,
+		balance:   160_000_000_000,
+		unlocked:  50_000_000_000, // insufficient hot unlocked liquidity for 150B payout
+		nextConf:  10,
+		relayed:   map[string]wallet.TransferInfo{},
+		addresses: []wallet.SubaddressEntry{{Address: payAddr, AddressIndex: 0}},
+	}
+	rpcState.splitMode.Store(true)
+	srv := newStatefulMoneroRPC(t, rpcState)
+	defer srv.Close()
+	rpc := wallet.NewMoneroRPCWalletWithAuth(srv.URL, "stagenet", "", "")
+	metaKey := make([]byte, 32)
+	_, _ = rand.Read(metaKey)
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.CashHot = 160_000_000_000
+		tx.PlatformEquity = 10_000_000_000
+		tx.Accounts["o1"] = &store.Account{
+			ID:                        "o1",
+			Username:                  "owner1",
+			EarningsAvailablePiconero: 100_000_000_000,
+			PayoutAddress:             &payAddr,
+			BalanceUpdatedAt:          now,
+			CreatedAt:                 now.Add(-48 * time.Hour),
+		}
+		tx.Accounts["o2"] = &store.Account{
+			ID:                     "o2",
+			Username:               "owner2",
+			PayoutReservedPiconero: 50_000_000_000, // pre-existing queued payout from crash recovery
+			PayoutAddress:          &payAddr,
+			BalanceUpdatedAt:       now,
+			CreatedAt:              now.Add(-48 * time.Hour),
+		}
+		tx.Payouts = append(tx.Payouts, store.PayoutRecord{
+			ID:             "queued-prior-1",
+			AccountID:      "o2",
+			AmountPiconero: 50_000_000_000,
+			Status:         "queued",
+			Destinations:   []store.PayoutDest{{AccountID: "o2", Address: payAddr, AmountPiconero: 50_000_000_000}},
+			ScheduleSlot:   now.Format("2006-01-02") + "-00:00",
+			CreatedAt:      now.Add(-5 * time.Minute),
+			UpdatedAt:      now.Add(-5 * time.Minute),
+		})
+		return nil
+	})
+
+	cfg := worker.Config{
+		TxMetadataKey:     metaKey,
+		TxMetadataKeyID:   "k1",
+		StrictC8:          true,
+		BypassBatchWindow: true,
+	}
+
+	// 1. Insufficient unlocked liquidity must fail pre-batch BEFORE moving o1 into "queued".
+	if err := worker.ProcessPayoutsWithConfig(ctx, st, rpc, cfg); !errors.Is(err, worker.ErrInsufficientHotLiquidity) {
+		t.Fatalf("expected ErrInsufficientHotLiquidity, got %v", err)
+	}
+	bal1, _ := ledger.GetBalance(ctx, st, "o1")
+	if bal1.PayoutReservedPiconero != "0" || bal1.EarningsAvailablePiconero != "100000000000" {
+		t.Fatalf("o1 must not be wedged into payout_reserved when pre-batch liquidity fails: %+v", bal1)
+	}
+
+	// 2. Once unlocked liquidity recovers, BOTH pre-existing queued payout o2 and eligible o1 complete broadcast.
+	rpcState.mu.Lock()
+	rpcState.unlocked = 160_000_000_000
+	rpcState.mu.Unlock()
+	if err := worker.ProcessPayoutsWithConfig(ctx, st, rpc, cfg); err != nil {
+		t.Fatalf("expected resumed payout sweep to succeed once liquidity returns, got %v", err)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if len(tx.Payouts) != 2 {
+			t.Fatalf("expected 2 payouts (queued resumed + new), got %d", len(tx.Payouts))
+		}
+		for _, p := range tx.Payouts {
+			if p.Status != "broadcast" {
+				t.Fatalf("expected payout %s status broadcast, got %q", p.ID, p.Status)
+			}
+		}
+		return nil
+	})
+}
+
+func TestDepositUnlockTimeDaemonSyncAndColdAttestationReload(t *testing.T) {
+	var clockMu sync.Mutex
+	cur := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	st, err := store.NewMemoryStore("", clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mw := wallet.NewMockWallet("stagenet")
+	depAddr, _ := mw.CreateSubaddress("u1")
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "alice", DepositAddress: depAddr, BalanceUpdatedAt: cur}
+		return nil
+	})
+
+	rpcState := &mockMoneroState{height: 500, balance: 0, unlocked: 0}
+	rpcState.inTransfers = []wallet.IncomingTransfer{
+		{TxID: "tx-locked-height", Address: depAddr, Amount: 50_000, Confirmations: 12, Height: 490, UnlockTime: 1500},
+		{TxID: "tx-locked-time", Address: depAddr, Amount: 25_000, Confirmations: 12, Height: 490, UnlockTime: uint64(cur.Add(time.Hour).Unix())},
+	}
+	srv := newStatefulMoneroRPC(t, rpcState)
+	defer srv.Close()
+	rpc := wallet.NewMoneroRPCWalletWithAuth(srv.URL, "stagenet", "", "")
+	ctx := context.Background()
+
+	// 1. Unmet UnlockTime (height & timestamp) MUST NOT credit even with 12 confirmations.
+	if err := worker.ScanMoneroDepositsWithConfig(ctx, st, rpc, worker.Config{StrictC8: true}); err != nil {
+		t.Fatalf("scan with locked deposits failed: %v", err)
+	}
+	if bal, _ := ledger.GetBalance(ctx, st, "u1"); bal.AvailablePiconero != "0" {
+		t.Fatalf("expected 0 credited for unmet UnlockTime deposits, got %s", bal.AvailablePiconero)
+	}
+
+	// 2. Unsynced daemon (height 0 in StrictC8) MUST return an error and refuse to scan.
+	rpcState.mu.Lock()
+	rpcState.height = 0
+	rpcState.mu.Unlock()
+	if err := worker.ScanMoneroDepositsWithConfig(ctx, st, rpc, worker.Config{StrictC8: true}); err == nil {
+		t.Fatal("expected StrictC8 deposit scan to reject height 0 unsynced daemon")
+	}
+
+	// 3. Advance height >= 1500 and clock past timestamp unlock -> BOTH credit!
+	rpcState.mu.Lock()
+	rpcState.height = 1500
+	rpcState.balance = 75_000
+	rpcState.unlocked = 75_000
+	rpcState.mu.Unlock()
+	clockMu.Lock()
+	cur = cur.Add(2 * time.Hour)
+	clockMu.Unlock()
+	if err := worker.ScanMoneroDepositsWithConfig(ctx, st, rpc, worker.Config{StrictC8: true}); err != nil {
+		t.Fatalf("scan after unlock met failed: %v", err)
+	}
+	if bal, _ := ledger.GetBalance(ctx, st, "u1"); bal.AvailablePiconero != "75000" {
+		t.Fatalf("expected 75000 after height/time unlocks met, got %s", bal.AvailablePiconero)
+	}
+
+	// 4. Cold attestation rotated on disk >24h after startup must reload dynamically via ColdAttestationPath!
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	attPath := filepath.Join(t.TempDir(), "cold.json")
+	writeAtt := func(ts time.Time) {
+		att := worker.ColdAttestation{
+			Version: 1, Network: "stagenet", Timestamp: ts.UTC().Format(time.RFC3339),
+			CashColdPiconero: "0", CashInTransitPiconero: "0", OperatorID: "op-1",
+		}
+		if err := worker.SignColdAttestation(&att, priv); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(att)
+		if err := os.WriteFile(attPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAtt(cur)
+	clockMu.Lock()
+	cur = cur.Add(25 * time.Hour) // Stale initial file unless reloaded!
+	clockMu.Unlock()
+	writeAtt(clk()) // Operator writes fresh attestation on disk without restarting payments!
+
+	rep, err := worker.ReconcileWalletAndLedger(ctx, st, rpc, worker.ReconcileConfig{
+		ColdAttestationPath:    attPath,
+		ColdPubKey:             pub,
+		RequireColdAttestation: true,
+	})
+	if err != nil || !rep.Balanced {
+		t.Fatalf("expected rotated ColdAttestationPath on disk to succeed dynamically, rep=%+v err=%v", rep, err)
+	}
+}
