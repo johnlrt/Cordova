@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -62,19 +63,20 @@ func ParseModelPins(r io.Reader) (map[string]ModelPin, error) {
 
 // LoadModelPinsFile reads and validates model pins from an operator-managed JSON file.
 func LoadModelPinsFile(path string) (map[string]ModelPin, error) {
-	info, err := os.Stat(path)
+	cleanPath := filepath.Clean(path)
+	info, err := os.Stat(cleanPath)
 	if err != nil {
-		return nil, fmt.Errorf("stat model pins file %q: %w", path, err)
+		return nil, fmt.Errorf("stat model pins file %q: %w", cleanPath, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("model pins path %q must be a regular file", path)
+		return nil, fmt.Errorf("model pins path %q must be a regular file", cleanPath)
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o002 != 0 {
-		return nil, fmt.Errorf("model pins file %q must not be world-writable (mode %04o)", path, info.Mode().Perm())
+		return nil, fmt.Errorf("model pins file %q must not be world-writable (mode %04o)", cleanPath, info.Mode().Perm())
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(cleanPath) // #nosec G304 G703 -- operator-configured model pins file path
 	if err != nil {
-		return nil, fmt.Errorf("open model pins file %q: %w", path, err)
+		return nil, fmt.Errorf("open model pins file %q: %w", cleanPath, err)
 	}
 	defer f.Close()
 	return ParseModelPins(f)

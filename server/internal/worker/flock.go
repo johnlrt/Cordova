@@ -23,10 +23,11 @@ func AcquireWriterLock(lockPath string) (*WriterLock, error) {
 	if lockPath == "" {
 		lockPath = ".local/payments.lock"
 	}
+	lockPath = filepath.Clean(lockPath)
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create lock dir: %w", err)
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 G703 -- operator-configured payments single-writer lock path
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}

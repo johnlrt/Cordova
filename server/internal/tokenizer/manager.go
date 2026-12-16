@@ -66,14 +66,15 @@ type ManagerConfig struct {
 
 // LoadManagerModelsFile reads an operator JSON config of managed tokenizer models.
 func LoadManagerModelsFile(path string) ([]ManagedModelSpec, error) {
-	info, err := os.Lstat(path)
+	cleanPath := filepath.Clean(path)
+	info, err := os.Lstat(cleanPath)
 	if err != nil {
-		return nil, fmt.Errorf("stat tokenizer models config %q: %w", path, err)
+		return nil, fmt.Errorf("stat tokenizer models config %q: %w", cleanPath, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("tokenizer models config %q must be a regular non-symlink file", path)
+		return nil, fmt.Errorf("tokenizer models config %q must be a regular non-symlink file", cleanPath)
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(cleanPath) // #nosec G304 G703 -- operator-configured tokenizer models config path
 	if err != nil {
 		return nil, err
 	}

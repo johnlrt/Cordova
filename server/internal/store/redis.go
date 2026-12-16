@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -52,7 +53,7 @@ func BuildRedisOptions(addr, password string, db int) (*redis.Options, error) {
 			MinVersion: tls.VersionTLS12,
 		}
 		if caPath := strings.TrimSpace(os.Getenv("REDIS_TLS_CA")); caPath != "" {
-			pemBytes, err := os.ReadFile(caPath) // #nosec G304 -- operator-configured CA path
+			pemBytes, err := os.ReadFile(filepath.Clean(caPath)) // #nosec G304 G703 -- operator-configured REDIS_TLS_CA path
 			if err != nil {
 				return nil, fmt.Errorf("read REDIS_TLS_CA: %w", err)
 			}

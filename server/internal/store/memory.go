@@ -57,7 +57,10 @@ func NewMemoryStore(snapPath string, clock func() time.Time) (*MemoryStore, erro
 		clock:    clock,
 	}
 	if snapPath != "" {
-		if raw, err := os.ReadFile(snapPath); err == nil {
+		cleanSnap := filepath.Clean(snapPath)
+		s.snapPath = cleanSnap
+		raw, err := os.ReadFile(cleanSnap) // #nosec G304 G703 -- operator-configured snapshot file path
+		if err == nil {
 			var loaded Tx
 			if err := json.Unmarshal(raw, &loaded); err != nil {
 				return nil, err

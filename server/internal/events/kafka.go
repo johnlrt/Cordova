@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -213,7 +214,7 @@ func franzOptsFromConfig(cfg FranzConfig) ([]kgo.Opt, error) {
 		opts = append(opts, kgo.SASL(scram.Auth{User: user, Pass: pass}.AsSha256Mechanism()))
 	}
 	if caFile := strings.TrimSpace(cfg.TLSCAFile); caFile != "" {
-		pem, err := os.ReadFile(caFile)
+		pem, err := os.ReadFile(filepath.Clean(caFile)) // #nosec G304 G703 -- operator-configured KAFKA_TLS_CA path
 		if err != nil {
 			return nil, fmt.Errorf("read KAFKA_TLS_CA: %w", err)
 		}
