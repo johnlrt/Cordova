@@ -56,6 +56,7 @@ fn sample_request() -> InferenceRequest {
         model_id: "llama-3-8b-instruct".to_string(),
         input_token_ids: vec![1, 42, 100],
         tokenization_verified: true,
+        dev_messages: vec![],
         max_tokens: 32,
         temperature: 0.7,
         top_p: 1.0,
@@ -755,6 +756,13 @@ async fn test_ws_rejects_inference_start_with_invalid_tokenization_verified_type
         let _ = ws
             .send(Message::Text(serde_json::to_string(&drain).unwrap()))
             .await;
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            if let Ok(env) = serde_json::from_str::<Envelope>(&txt) {
+                if env.msg_type == "drain.ack" {
+                    break;
+                }
+            }
+        }
         let _ = ws.close(None).await;
     });
 

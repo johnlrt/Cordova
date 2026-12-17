@@ -101,6 +101,7 @@ func TestValidateStartupConfigFailClosed(t *testing.T) {
 	}{
 		{"dev_mode_mainnet", func(c *startupConfig) { c.DevMode = true; c.MoneroNetwork = "mainnet" }},
 		{"prod_insecure_cookies", func(c *startupConfig) { c.InsecureCookies = true }},
+		{"prod_dev_passthrough", func(c *startupConfig) { c.DevPassthroughMessages = true }},
 		{"invalid_catalog_version", func(c *startupConfig) { c.CatalogVersion = "v1-m1" }},
 		{"missing_redis", func(c *startupConfig) { c.RedisAddr = "" }},
 		{"missing_tokenizer_url", func(c *startupConfig) { c.TokenizerURL = "" }},
@@ -123,5 +124,21 @@ func TestValidateStartupConfigFailClosed(t *testing.T) {
 	}
 	if err := validateStartupConfig(devStagenet); err != nil {
 		t.Fatalf("expected valid dev stagenet config, got %v", err)
+	}
+}
+
+func TestDevCatalogContainsDeepSeek(t *testing.T) {
+	cat := tokenizer.DevCatalog("custom-dev-model", "deepseek-r1:1.5b")
+	seen := make(map[string]bool, len(cat))
+	for _, m := range cat {
+		if seen[m.ID] {
+			t.Fatalf("duplicate model in DevCatalog: %s", m.ID)
+		}
+		seen[m.ID] = true
+	}
+	for _, want := range []string{"cordova-chat-small-v1", "deepseek-r1:1.5b", "custom-dev-model"} {
+		if !seen[want] {
+			t.Fatalf("DevCatalog missing %q", want)
+		}
 	}
 }

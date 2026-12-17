@@ -73,18 +73,27 @@ func (s *ShadowSampler) ShouldSample(requestID string) bool {
 	return frac < s.Rate
 }
 
-// RemainingBudget computes A19 budget: seed (1e9 piconero) + 5% of platform equity minus verification_expense.
-func (s *ShadowSampler) RemainingBudget(ctx context.Context, st store.Store) (types.Money, error) {
+// RemainingVerificationBudget computes the A19 verification budget:
+// seed (1e9 piconero) + 5% of platform equity minus verification_expense.
+func RemainingVerificationBudget(ctx context.Context, st store.Store, seedBudget types.Money) (types.Money, error) {
+	if st == nil {
+		return 0, errors.New("store is required")
+	}
 	pb, err := ledger.GetPlatformBalances(ctx, st)
 	if err != nil {
 		return 0, err
 	}
 	revShare := types.Money(math.Floor(float64(pb.Equity) * RevenueBudgetRatio))
-	totalBudget := s.SeedBudget + revShare
+	totalBudget := seedBudget + revShare
 	if pb.VerificationExpense >= totalBudget {
 		return 0, nil
 	}
 	return totalBudget - pb.VerificationExpense, nil
+}
+
+// RemainingBudget computes A19 budget: seed (1e9 piconero) + 5% of platform equity minus verification_expense.
+func (s *ShadowSampler) RemainingBudget(ctx context.Context, st store.Store) (types.Money, error) {
+	return RemainingVerificationBudget(ctx, st, s.SeedBudget)
 }
 
 // Execute runs in-RAM shadow sampling targeting a foreign-owner node without exposing output to the caller

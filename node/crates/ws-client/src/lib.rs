@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use cordova_node_credentials::{compute_hwid_hash, NodeConfig};
 use cordova_node_hardware::probe_hardware;
-use cordova_node_inference::{BackendChunk, InferenceBackend, InferenceRequest};
+use cordova_node_inference::{BackendChunk, ChatMessage, InferenceBackend, InferenceRequest};
 use cordova_node_model_manager::ModelManager;
 use cordova_node_protocol::{
     parse_and_validate_frame, sanitize_error_message, validate_delta_text, BenchmarkLease,
@@ -361,6 +361,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
         .session_id
         .ok_or_else(|| anyhow::anyhow!("welcome missing session_id"))?;
     let mut in_seq = welcome.seq;
+    println!(
+        "Connected to coordinator (node_id={}, session_id={})",
+        cfg.node_id, session_id
+    );
 
     let (out_tx, mut out_rx) =
         mpsc::channel::<(String, Option<String>, Value, Option<EnvelopeError>)>(64);
@@ -678,6 +682,19 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             .as_array()
                             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                             .unwrap_or_default();
+                        let dev_messages: Vec<ChatMessage> = env
+                            .payload
+                            .get("dev_messages")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_default();
+                        println!(
+                            "inference.start received: attempt_id={} model={} verified={} max_tokens={} dev_msgs={}",
+                            attempt_id,
+                            model_id,
+                            tokenization_verified,
+                            max_tokens,
+                            dev_messages.len()
+                        );
 
                         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
                         active_tasks.lock().await.insert(attempt_id.clone(), cancel_tx);
@@ -698,6 +715,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 model_id,
                                 input_token_ids,
                                 tokenization_verified,
+                                dev_messages,
                                 max_tokens,
                                 temperature,
                                 top_p,
@@ -784,6 +802,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 let claimed = predicted_tokens.unwrap_or_else(|| {
                                                     u32::try_from(out_bytes.saturating_add(3) / 4).unwrap_or(u32::MAX)
                                                 });
+                                                println!(
+                                                    "inference.complete: attempt_id={} finish_reason={} claimed_tokens={}",
+                                                    attempt_id, finish_reason, claimed
+                                                );
                                                 let _ = out.send(("inference.complete".to_string(), req_id.clone(), serde_json::json!({
                                                     "attempt_id": attempt_id,
                                                     "lease_id": lease_id,
@@ -795,6 +817,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 break;
                                             }
                                             Some(BackendChunk::Error(e)) => {
+                                                eprintln!("inference.error: attempt_id={} err={}", attempt_id, e);
                                                 // C3 contract: emit error frame with code="inference_failed", NEVER inference.complete
                                                 let _ = out.send(("error".to_string(), req_id.clone(), serde_json::json!({
                                                     "operation_type": "inference.start",
@@ -862,6 +885,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         model_id: mid,
                                         input_token_ids: toks,
                                         tokenization_verified: true,
+                                        dev_messages: vec![],
                                         max_tokens,
                                         temperature: 0.0,
                                         top_p: 1.0,

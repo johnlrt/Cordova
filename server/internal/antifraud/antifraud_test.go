@@ -17,6 +17,7 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/ledger"
+	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/router"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
@@ -343,5 +344,90 @@ func TestHoldReleaseReMaturityAndSiblingLotRestoration(t *testing.T) {
 	balAfter, _ := ledger.GetBalance(ctx, st, "owner1")
 	if balAfter.EarningsPendingPiconero != "0" || balAfter.EarningsAvailablePiconero != "40000" {
 		t.Fatalf("expected released lot-bad to re-mature cleanly (avail=40000, pending=0), got %+v", balAfter)
+	}
+}
+
+func TestCanarySchedulerBudgetAndQuarantineOnFailure(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	st, err := store.NewMemoryStore("", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	bus := events.NoopBus{}
+	model := tokenizer.DefaultCatalog()[0]
+	rank := 50
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["owner1"] = &store.Account{ID: "owner1", Username: "owner1", CreatedAt: now}
+		tx.Nodes["n-good"] = &store.NodeRecord{
+			ID:             "n-good",
+			OwnerAccountID: "owner1",
+			Status:         "online",
+			Rank:           &rank,
+			Models:         []types.NodeModel{{ModelID: model.ID, State: "loaded", MaxSlots: 1}},
+		}
+		tx.Nodes["n-bad"] = &store.NodeRecord{
+			ID:             "n-bad",
+			OwnerAccountID: "owner1",
+			Status:         "online",
+			Rank:           &rank,
+			Models:         []types.NodeModel{{ModelID: model.ID, State: "loaded", MaxSlots: 1}},
+		}
+		return nil
+	})
+
+	metrics := &observability.Metrics{}
+	// 1. Valid canary response keeps node online and does not increment failures.
+	goodSched := antifraud.NewCanaryScheduler(st, nil, nil, bus, metrics, []types.Model{model}, func(_ context.Context, _ string, _ string, _ types.Model, prompt string) (string, int, error) {
+		var a, b, c int64
+		var nonce string
+		_, _ = fmt.Sscanf(prompt, "Compute (%d * %d) + %d. Reply with strictly valid JSON matching {\"sum\": <integer>, \"parity\": \"even\"|\"odd\", \"nonce\": %q}.", &a, &b, &c, &nonce)
+		sum := (a * b) + c
+		parity := "odd"
+		if sum%2 == 0 {
+			parity = "even"
+		}
+		return fmt.Sprintf(`{"sum": %d, "parity": %q, "nonce": %q}`, sum, parity, nonce), 12, nil
+	})
+	passed, skipped, err := goodSched.CheckNode(ctx, "n-good", model)
+	if err != nil || skipped || !passed {
+		t.Fatalf("expected valid canary pass, got passed=%v skipped=%v err=%v", passed, skipped, err)
+	}
+	if metrics.CanaryFailuresTotal.Load() != 0 {
+		t.Fatalf("expected 0 canary failures, got %d", metrics.CanaryFailuresTotal.Load())
+	}
+
+	// 2. Invalid canary response increments CanaryFailuresTotal and quarantines node (T02).
+	badSched := antifraud.NewCanaryScheduler(st, nil, nil, bus, metrics, []types.Model{model}, func(_ context.Context, _ string, _ string, _ types.Model, _ string) (string, int, error) {
+		return `{"sum": 0, "parity": "even", "nonce": "wrong"}`, 8, nil
+	})
+	passed, skipped, err = badSched.CheckNode(ctx, "n-bad", model)
+	if err != nil || skipped || passed {
+		t.Fatalf("expected invalid canary failure, got passed=%v skipped=%v err=%v", passed, skipped, err)
+	}
+	if metrics.CanaryFailuresTotal.Load() != 1 {
+		t.Fatalf("expected 1 canary failure metric, got %d", metrics.CanaryFailuresTotal.Load())
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		rec := tx.Nodes["n-bad"]
+		if rec.Status != "quarantined" || rec.Rank == nil || *rec.Rank != 0 {
+			t.Fatalf("expected n-bad quarantined with rank=0, got status=%s rank=%v", rec.Status, rec.Rank)
+		}
+		return nil
+	})
+
+	// 3. Exhausted A19 budget skips dispatch cleanly without calling runner.
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.VerificationExpense = antifraud.DefaultSeedBudget + 100
+		return nil
+	})
+	runnerCalled := false
+	exhaustedSched := antifraud.NewCanaryScheduler(st, nil, nil, bus, metrics, []types.Model{model}, func(_ context.Context, _ string, _ string, _ types.Model, _ string) (string, int, error) {
+		runnerCalled = true
+		return "", 0, nil
+	})
+	passed, skipped, err = exhaustedSched.CheckNode(ctx, "n-good", model)
+	if err != nil || !skipped || passed || runnerCalled {
+		t.Fatalf("expected skipped when A19 budget exhausted, got passed=%v skipped=%v runnerCalled=%v err=%v", passed, skipped, runnerCalled, err)
 	}
 }

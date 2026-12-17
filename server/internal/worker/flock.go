@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 )
 
 var ErrWriterLockHeld = errors.New("payments single-writer lock already held by another process")
@@ -31,9 +30,9 @@ func AcquireWriterLock(lockPath string) (*WriterLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFileNonBlocking(f); err != nil {
 		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		if errors.Is(err, ErrWriterLockHeld) {
 			return nil, ErrWriterLockHeld
 		}
 		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
@@ -53,7 +52,7 @@ func (l *WriterLock) Release() error {
 	if l.file == nil {
 		return nil
 	}
-	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	_ = unlockFile(l.file)
 	err := l.file.Close()
 	l.file = nil
 	return err

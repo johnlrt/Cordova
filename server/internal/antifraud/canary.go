@@ -1,12 +1,24 @@
 package antifraud
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/johnlrt/deliciouscow/server/internal/events"
+	"github.com/johnlrt/deliciouscow/server/internal/ledger"
+	"github.com/johnlrt/deliciouscow/server/internal/observability"
+	"github.com/johnlrt/deliciouscow/server/internal/router"
+	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/johnlrt/deliciouscow/server/internal/types"
+	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
 
 type Canary struct {
@@ -79,4 +91,216 @@ func VerifyCanary(c Canary, output string) (bool, string) {
 		return false, "wrong_nonce"
 	}
 	return true, ""
+}
+
+// CanaryRunnerFunc executes a single in-RAM canary prompt against targetNodeID and returns output text and verified token count.
+type CanaryRunnerFunc func(ctx context.Context, targetNodeID, leaseID string, model types.Model, prompt string) (output string, outTokens int, err error)
+
+// CanaryScheduler periodically dispatches synthetic A19/T02 canaries to online nodes within the A19 verification budget.
+type CanaryScheduler struct {
+	Store      store.Store
+	Router     *router.Router
+	Hub        *ws.Hub
+	Bus        events.Bus
+	Metrics    *observability.Metrics
+	Catalog    []types.Model
+	SeedBudget types.Money
+	Interval   time.Duration
+	Runner     CanaryRunnerFunc
+
+	mu     sync.Mutex
+	cursor int
+}
+
+func NewCanaryScheduler(
+	st store.Store,
+	rtr *router.Router,
+	hub *ws.Hub,
+	bus events.Bus,
+	metrics *observability.Metrics,
+	catalog []types.Model,
+	runner CanaryRunnerFunc,
+) *CanaryScheduler {
+	return &CanaryScheduler{
+		Store:      st,
+		Router:     rtr,
+		Hub:        hub,
+		Bus:        bus,
+		Metrics:    metrics,
+		Catalog:    catalog,
+		SeedBudget: DefaultSeedBudget,
+		Interval:   5 * time.Minute,
+		Runner:     runner,
+	}
+}
+
+func (s *CanaryScheduler) RemainingBudget(ctx context.Context) (types.Money, error) {
+	return RemainingVerificationBudget(ctx, s.Store, s.SeedBudget)
+}
+
+// CheckNode runs one synthetic canary check on nodeID under the A19 verification budget and quarantines on failure (T02).
+func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model types.Model) (passed bool, skipped bool, err error) {
+	if s == nil || s.Store == nil || s.Runner == nil {
+		return false, true, nil
+	}
+	rem, err := s.RemainingBudget(ctx)
+	if err != nil || rem <= 0 {
+		return false, true, err
+	}
+
+	var ownerID string
+	var status string
+	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+		if rec, ok := tx.Nodes[nodeID]; ok && rec != nil && rec.RevokedAt == nil {
+			ownerID = rec.OwnerAccountID
+			status = rec.Status
+		}
+		return nil
+	})
+	if ownerID == "" || status != "online" {
+		return false, true, nil
+	}
+
+	c := GenerateCanary(nil)
+	var out string
+	defer func() {
+		c.Prompt = ""
+		out = ""
+	}()
+
+	leaseID := "canary-lease-" + c.ID
+	if s.Router != nil {
+		claim, rErr := s.Router.RouteAndClaim(ctx, router.RouteRequest{
+			ModelID:   model.ID,
+			RequestID: "canary:" + c.ID,
+			AttemptID: "canary-1",
+			LeaseID:   leaseID,
+		})
+		if rErr != nil || claim == nil {
+			return false, true, rErr
+		}
+		nodeID = claim.NodeID
+		ownerID = claim.OwnerAccountID
+		leaseID = claim.LeaseID
+		defer func() {
+			relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.Router.ReleaseLease(relCtx, leaseID)
+			cancel()
+		}()
+	}
+
+	out, outTok, runErr := s.Runner(ctx, nodeID, leaseID, model, c.Prompt)
+	if runErr != nil {
+		return false, true, runErr
+	}
+
+	inRate, _ := types.ParseMoney(string(model.InputRatePiconeroPerMillion))
+	outRate, _ := types.ParseMoney(string(model.OutputRatePiconeroPerMillion))
+	inTok := (len(c.Prompt) + 3) / 4
+	_, credit, _, calcErr := ledger.ComputeSettlement(inTok, outTok, inRate, outRate, model.OwnerShareBps)
+	if calcErr != nil || credit <= 0 {
+		credit = 1
+	}
+
+	rem, err = s.RemainingBudget(ctx)
+	if err != nil || rem < credit {
+		return false, true, err
+	}
+
+	now := s.Store.Now().UTC()
+	applied, err := ledger.ExecPayShadow(ctx, s.Store, "canary:"+c.ID, ownerID, "canary:"+c.ID, credit, now)
+	if err != nil {
+		return false, true, err
+	}
+	if applied && credit > 0 {
+		if rErr := store.RecordEarningLot(ctx, s.Store, &store.EarningLot{
+			ID:             "canary:" + c.ID,
+			SettlementID:   "canary:" + c.ID,
+			NodeID:         nodeID,
+			OwnerAccountID: ownerID,
+			AmountPiconero: credit,
+			Status:         "pending",
+			MaturesAt:      now.Add(24 * time.Hour),
+			CreatedAt:      now,
+		}); rErr != nil {
+			return false, true, rErr
+		}
+	}
+
+	ok, reason := VerifyCanary(c, out)
+	if !ok {
+		if s.Metrics != nil {
+			s.Metrics.CanaryFailuresTotal.Add(1)
+		}
+		_, qErr := QuarantineAndHoldNode(ctx, s.Store, s.Router, s.Hub, s.Bus, nodeID, "system:t02", "t02_canary_failure:"+reason, now)
+		if qErr != nil {
+			return false, false, qErr
+		}
+		log.Printf("antifraud canary failed: node_id=%s reason=%s", nodeID, reason)
+		return false, false, nil
+	}
+	return true, false, nil
+}
+
+// RunOnce selects the next online node with a loaded catalog model and verifies one canary within A19 budget.
+func (s *CanaryScheduler) RunOnce(ctx context.Context) {
+	if s == nil || s.Store == nil || len(s.Catalog) == 0 {
+		return
+	}
+	type candidate struct {
+		nodeID string
+		model  types.Model
+	}
+	catalogByID := make(map[string]types.Model, len(s.Catalog))
+	for _, m := range s.Catalog {
+		catalogByID[m.ID] = m
+	}
+	var list []candidate
+	_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+		for nid, rec := range tx.Nodes {
+			if rec == nil || rec.RevokedAt != nil || rec.Status != "online" {
+				continue
+			}
+			for _, nm := range rec.Models {
+				if nm.State == "loaded" {
+					if m, ok := catalogByID[nm.ModelID]; ok {
+						list = append(list, candidate{nodeID: nid, model: m})
+						break
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if len(list) == 0 {
+		return
+	}
+	s.mu.Lock()
+	idx := s.cursor % len(list)
+	s.cursor++
+	s.mu.Unlock()
+	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	_, _, _ = s.CheckNode(runCtx, list[idx].nodeID, list[idx].model)
+}
+
+// Start runs the periodic canary scheduler until ctx is canceled.
+func (s *CanaryScheduler) Start(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	interval := s.Interval
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.RunOnce(ctx)
+		}
+	}
 }

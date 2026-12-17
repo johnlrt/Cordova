@@ -165,7 +165,8 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 	}
 
 	// T14: Concurrency cap (>2 simultaneous streams per API key) returns 429
-	enrollAndConnectNode(t, u2, baseURL, "slow-node", func(ctx context.Context, send func(string, *string, any, map[string]any), reqID *string, attemptID, leaseID string) {
+	// Connect two slow nodes (each capped to MaxSlots=1 before benchmark) so 2 concurrent requests hold 2 slots.
+	slowHandler := func(ctx context.Context, send func(string, *string, any, map[string]any), reqID *string, attemptID, leaseID string) {
 		send("inference.accepted", reqID, map[string]any{"attempt_id": attemptID, "lease_id": leaseID}, nil)
 		time.Sleep(700 * time.Millisecond)
 		send("inference.delta", reqID, map[string]any{"attempt_id": attemptID, "lease_id": leaseID, "chunk_index": 0, "text": "done"}, nil)
@@ -173,7 +174,9 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 			"attempt_id": attemptID, "lease_id": leaseID, "finish_reason": "stop",
 			"claimed_input_tokens": 5, "claimed_output_tokens": 1,
 		}, nil)
-	})
+	}
+	enrollAndConnectNode(t, u1, baseURL, "slow-node-1", slowHandler)
+	enrollAndConnectNode(t, u1, baseURL, "slow-node-2", slowHandler)
 	doneCh := make(chan struct{}, 2)
 	for i := 0; i < 2; i++ {
 		go func() {

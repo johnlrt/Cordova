@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,11 @@ type startedProcess struct {
 
 func startBinary(t *testing.T, binPath string, env []string, extraArgs ...string) *startedProcess {
 	t.Helper()
+	if runtime.GOOS == "windows" && filepath.Ext(binPath) == "" {
+		if _, err := os.Stat(binPath + ".exe"); err == nil {
+			binPath += ".exe"
+		}
+	}
 	cmd := exec.Command(binPath, extraArgs...)
 	cmd.Env = append(os.Environ(), env...)
 	buf := &capturedBuffer{}

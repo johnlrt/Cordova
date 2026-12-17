@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -212,6 +213,9 @@ func buildFakeLlamaServer(t *testing.T, dir string) string {
 	t.Helper()
 	src := filepath.Join(dir, "fake_llama.go")
 	bin := filepath.Join(dir, "fake-llama-server")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	if err := os.WriteFile(src, []byte(fakeLlamaServerSrc), 0o600); err != nil {
 		t.Fatalf("write fake llama src: %v", err)
 	}

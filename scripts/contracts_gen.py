@@ -2520,7 +2520,7 @@ def cmd_generate() -> None:
     artifacts = build_artifacts(openapi, ws_schema, tok_schema)
     for target_path, content in artifacts.items():
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(content, encoding="utf-8")
+        target_path.write_text(content, encoding="utf-8", newline="\n")
         print(f"GENERATED: {target_path.relative_to(ROOT)}")
     print(f"PASS: generated Go/Rust/TS contracts and validated {count}/{count} fixtures")
 
@@ -2535,12 +2535,12 @@ def cmd_check() -> None:
             rel = target_path.relative_to(ROOT)
             staged = tmp_root / rel
             staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_text(expected, encoding="utf-8")
+            staged.write_text(expected, encoding="utf-8", newline="\n")
             if not target_path.exists():
                 drifts.append(f"MISSING generated file: {rel}")
                 continue
-            actual = target_path.read_text(encoding="utf-8")
-            if actual != staged.read_text(encoding="utf-8"):
+            actual = target_path.read_bytes().decode("utf-8")
+            if actual != staged.read_bytes().decode("utf-8"):
                 diff = "".join(
                     difflib.unified_diff(
                         actual.splitlines(keepends=True),

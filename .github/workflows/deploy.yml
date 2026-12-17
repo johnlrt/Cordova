@@ -19,7 +19,7 @@ jobs:
     environment: ${{ inputs.environment }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: bash scripts/config-check.sh
+      - run: bash scripts/config-check.sh && bash scripts/network-check.sh
       - name: Verify immutable sha256 deployment target
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
@@ -27,6 +27,46 @@ jobs:
           echo "$IMAGE_DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$'
       - name: Execute release qualification gate
         run: make release-gate
-      - name: Verify pre-deployment snapshot and single wallet writer invariant
+
+  deploy-immutable:
+    needs: [preflight-and-qualify]
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Deploy with pre-flight snapshot, writer drain, and code-only rollback guard
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/cordova' }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          TARGET_ENV: ${{ inputs.environment }}
         run: |
-          echo "Operator checklist verified: docs/infra-runbook.md & docs/wallet-operations.md"
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
+            echo "FAIL: DEPLOY_HOST, DEPLOY_SSH_KEY, and DEPLOY_KNOWN_HOSTS are required for deployment" >&2
+            exit 1
+          fi
+          SSH_KEY_FILE="$(mktemp)"
+          KNOWN_HOSTS_FILE="$(mktemp)"
+          trap 'rm -f "$SSH_KEY_FILE" "$KNOWN_HOSTS_FILE"' EXIT
+          chmod 600 "$SSH_KEY_FILE"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$SSH_KEY_FILE"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
+          ssh -i "$SSH_KEY_FILE" -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" -o StrictHostKeyChecking=yes "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "set -euo pipefail; cd '$DEPLOY_DIR'; \
+             PREV_DIGEST=\$(cat .current-image-digest 2>/dev/null || true); \
+             bash infra/backup/snapshot.sh /var/backups/cordova; \
+             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments stop -t 60 payments; \
+             export CORDOVA_IMAGE_DIGEST='$IMAGE_DIGEST'; \
+             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops pull server frontend backup; \
+             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml run --rm server /app/cordova-migrate; \
+             if ! docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build; then \
+               echo 'Deploy failed; executing code-only rollback (never rolling back data volumes)...' >&2; \
+               if [ -n \"\$PREV_DIGEST\" ]; then CORDOVA_IMAGE_DIGEST=\"\$PREV_DIGEST\" docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build; fi; \
+               exit 1; \
+             fi; \
+             curl -sf http://127.0.0.1:8080/healthz >/dev/null; \
+             curl -sf http://127.0.0.1:8080/readyz >/dev/null; \
+             printf '%s\n' '$IMAGE_DIGEST' > .current-image-digest"

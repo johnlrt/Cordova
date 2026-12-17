@@ -13,7 +13,7 @@ rand_hex32() {
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import secrets; print(secrets.token_hex(32))'
   elif command -v docker >/dev/null 2>&1; then
-    docker run --rm alpine:3.21.3@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c \
+    docker run --rm alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
       sh -c 'head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n"'
   else
     echo "ERROR: need openssl, python3, or docker to generate dev secrets" >&2

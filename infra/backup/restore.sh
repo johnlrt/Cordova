@@ -57,8 +57,11 @@ resolve_backup_passphrase() {
 }
 
 mkdir -p "$TARGET_DIR"
+if command -v cygpath >/dev/null 2>&1; then
+  TARGET_DIR="$(cygpath -u "$TARGET_DIR")"
+fi
 
-RESTIC_IMAGE="${RESTIC_IMAGE:-restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a}"
+RESTIC_IMAGE="${RESTIC_IMAGE:-restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a}"
 
 run_restic_restore() {
   local restic_out="$1"
@@ -145,7 +148,11 @@ if not hmac.compare_digest(got, expected):
     print("FAIL: backup ciphertext HMAC verification failed", file=sys.stderr)
     sys.exit(1)
 PY
-  openssl enc -d -aes-256-cbc -pbkdf2 -pass "file:$WORK_DIR/pass" -in "$SNAP_INPUT" -out "$WORK_DIR/bundle.tar.gz"
+  PASS_ARG="$WORK_DIR/pass"
+  if command -v cygpath >/dev/null 2>&1; then
+    PASS_ARG="$(cygpath -m "$PASS_ARG")"
+  fi
+  openssl enc -d -aes-256-cbc -pbkdf2 -pass "file:$PASS_ARG" -in "$SNAP_INPUT" -out "$WORK_DIR/bundle.tar.gz"
   tar -xzf "$WORK_DIR/bundle.tar.gz" -C "$TARGET_DIR"
 fi
 

@@ -17,17 +17,67 @@ jobs:
       - run: bash scripts/config-check.sh
       - name: Build locked multi-stage OCI images
         run: |
-          docker build -f infra/Dockerfile.server -t cordova-server:${{ github.sha }} .
-          docker build -f infra/Dockerfile.frontend -t cordova-frontend:${{ github.sha }} .
+          docker build -f infra/Dockerfile.server -t "cordova-server:${{ github.sha }}" .
+          docker build -f infra/Dockerfile.frontend -t "cordova-frontend:${{ github.sha }}" .
+          docker build -f infra/Dockerfile.backup -t "cordova-backup:${{ github.sha }}" .
+          docker build -f infra/Dockerfile.nginx -t "cordova-nginx:${{ github.sha }}" .
       - name: Generate CycloneDX SBOMs via Syft
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0 cordova-server:${{ github.sha }} -o cyclonedx-json > sbom-server.cdx.json
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0 cordova-frontend:${{ github.sha }} -o cyclonedx-json > sbom-frontend.cdx.json
+          mkdir -p dist-oci
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-server:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-server.cdx.json
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-frontend:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-frontend.cdx.json
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-backup:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-backup.cdx.json
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-nginx:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-nginx.cdx.json
       - name: Scan OCI layers with Trivy (HIGH/CRITICAL blocking)
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0 image --severity HIGH,CRITICAL --exit-code 1 cordova-server:${{ github.sha }}
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0 image --severity HIGH,CRITICAL --exit-code 1 cordova-frontend:${{ github.sha }}
-      - name: Verify image signature readiness with Cosign
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-server:${{ github.sha }}"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-frontend:${{ github.sha }}"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-backup:${{ github.sha }}"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-nginx:${{ github.sha }}"
+      - name: Push immutable @sha256 OCI images and sign with Cosign
+        env:
+          GHCR_REGISTRY: ${{ vars.GHCR_REGISTRY }}
+          COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
-          docker run --rm gcr.io/projectsigstore/cosign:v2.4.3 version
-          echo "NOTE: Registry push and keyless/KMS cosign sign execute once GHCR_REGISTRY & COSIGN_KEY are configured in protected environment."
+          if [ -z "$GHCR_REGISTRY" ]; then
+            if [ "$IS_TAG" = "true" ]; then
+              echo "FAIL: GHCR_REGISTRY variable is required on release tag pushes" >&2
+              exit 1
+            fi
+            echo "SKIP push/sign: GHCR_REGISTRY not configured on branch build"
+            exit 0
+          fi
+          REG_HOST="${GHCR_REGISTRY%%/*}"
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REG_HOST" -u "${{ github.actor }}" --password-stdin
+          for svc in server frontend backup nginx; do
+            SRC="cordova-${svc}:${{ github.sha }}"
+            DST="${GHCR_REGISTRY}/cordova-${svc}:${REF_NAME}"
+            docker tag "$SRC" "$DST"
+            docker push "$DST"
+            DIGEST_REF="$(docker inspect --format='{{index .RepoDigests 0}}' "$DST")"
+            printf '%s=%s\n' "$svc" "$DIGEST_REF" >> dist-oci/digests.txt
+            if [ -n "$COSIGN_KEY" ]; then
+              docker run --rm -e COSIGN_KEY -e COSIGN_PASSWORD -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 sign --yes --key env://COSIGN_KEY "$DIGEST_REF"
+            else
+              docker run --rm -e ACTIONS_ID_TOKEN_REQUEST_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 sign --yes "$DIGEST_REF"
+            fi
+            docker run --rm -e ACTIONS_ID_TOKEN_REQUEST_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -v "$PWD/dist-oci:/sbom:ro" -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 attest --yes --predicate "/sbom/sbom-${svc}.cdx.json" --type cyclonedx "$DIGEST_REF"
+          done
+          python3 - <<'PY'
+          import json
+          out = {}
+          with open("dist-oci/digests.txt") as f:
+              for line in f:
+                  k, v = line.strip().split("=", 1)
+                  out[k] = v
+          with open("dist-oci/release-digests.json", "w") as f:
+              json.dump(out, f, indent=2)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oci-sboms-and-digests
+          path: dist-oci/

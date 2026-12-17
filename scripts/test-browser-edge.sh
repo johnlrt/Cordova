@@ -37,7 +37,7 @@ for _ in $(seq 1 40); do
 done
 curl -sf "http://127.0.0.1:8080/healthz" >/dev/null
 
-NGINX_IMAGE="nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591"
+NGINX_IMAGE="nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8"
 docker run -d --name "$NGINX_NAME" \
   --add-host=server:host-gateway \
   -p 127.0.0.1:8443:8443 \

@@ -43,7 +43,7 @@ echo "==> [3/5] Running encrypted coherent backup via real restic (infra/backup/
 if command -v restic >/dev/null 2>&1; then
   RESTIC_TOOL="restic (host)"
 else
-  RESTIC_TOOL="restic (docker: restic/restic:0.17.3)"
+  RESTIC_TOOL="restic (docker: restic/restic:0.20.0)"
 fi
 RESTIC_REPO="$TMP/restic-repo"
 mkdir -p "$RESTIC_REPO"

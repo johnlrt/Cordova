@@ -18,6 +18,7 @@
 	let depositing = $state(false);
 	let err = $state('');
 	let msg = $state('');
+	const showDevDeposit = import.meta.env.DEV || import.meta.env.VITE_DEV_MODE === '1';
 
 	async function load(signal?: AbortSignal) {
 		const gen = sessionStore.generation;
@@ -177,6 +178,7 @@
 	{/if}
 </div>
 
+{#if showDevDeposit}
 <div class="card">
 	<h2>Test Credit Helper (DEV_MODE only)</h2>
 	<form class="row" onsubmit={simulateDeposit}>
@@ -189,6 +191,7 @@
 		</button>
 	</form>
 </div>
+{/if}
 
 <div class="card">
 	<h2>Deposits</h2>

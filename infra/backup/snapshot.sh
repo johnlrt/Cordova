@@ -47,12 +47,12 @@ if command -v redis-cli >/dev/null 2>&1; then
   LEDGER_COUNT="$(redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" "${AUTH_ARGS[@]}" XLEN "${REDIS_PREFIX}ledger" 2>/dev/null || echo "0")"
   redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" "${AUTH_ARGS[@]}" --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw" 2>/dev/null || : > "$BUNDLE_DIR/ledger-stream.raw"
 elif command -v docker >/dev/null 2>&1 && [ -n "${REDIS_CONTAINER:-}" ]; then
-  docker exec "$REDIS_CONTAINER" redis-cli --rdb /tmp/cordova-dump.rdb >/dev/null
+  MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli --rdb /tmp/cordova-dump.rdb >/dev/null
   docker cp "${REDIS_CONTAINER}:/tmp/cordova-dump.rdb" "$BUNDLE_DIR/dump.rdb"
-  docker exec "$REDIS_CONTAINER" rm -f /tmp/cordova-dump.rdb
-  LEDGER_HEAD="$(docker exec "$REDIS_CONTAINER" redis-cli GET "${REDIS_PREFIX}ledger-head" 2>/dev/null || echo "")"
-  LEDGER_COUNT="$(docker exec "$REDIS_CONTAINER" redis-cli XLEN "${REDIS_PREFIX}ledger" 2>/dev/null || echo "0")"
-  docker exec "$REDIS_CONTAINER" redis-cli --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw" 2>/dev/null || : > "$BUNDLE_DIR/ledger-stream.raw"
+  MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" rm -f /tmp/cordova-dump.rdb
+  LEDGER_HEAD="$(MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli GET "${REDIS_PREFIX}ledger-head" 2>/dev/null || echo "")"
+  LEDGER_COUNT="$(MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli XLEN "${REDIS_PREFIX}ledger" 2>/dev/null || echo "0")"
+  MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw" 2>/dev/null || : > "$BUNDLE_DIR/ledger-stream.raw"
 else
   echo "FAIL: neither local redis-cli nor REDIS_CONTAINER provided for coherent RDB export" >&2
   exit 1
@@ -108,7 +108,7 @@ PY
 ARCHIVE_PLAIN="$WORK_DIR/cordova-snapshot-${TS}.tar.gz"
 tar -C "$BUNDLE_DIR" -czf "$ARCHIVE_PLAIN" .
 
-RESTIC_IMAGE="${RESTIC_IMAGE:-restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a}"
+RESTIC_IMAGE="${RESTIC_IMAGE:-restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a}"
 
 resolve_backup_passphrase() {
   local pf="${BACKUP_PASSPHRASE_FILE:-${RESTIC_PASSWORD_FILE:-}}"
@@ -184,7 +184,11 @@ ENC_PASS="$(resolve_backup_passphrase)"
 ENC_OUT="$OUT_DIR/cordova-snapshot-${TS}.tar.gz.enc"
 printf '%s' "$ENC_PASS" > "$WORK_DIR/pass"
 chmod 600 "$WORK_DIR/pass"
-openssl enc -aes-256-cbc -pbkdf2 -salt -pass "file:$WORK_DIR/pass" -in "$ARCHIVE_PLAIN" -out "$ENC_OUT"
+PASS_ARG="$WORK_DIR/pass"
+if command -v cygpath >/dev/null 2>&1; then
+  PASS_ARG="$(cygpath -m "$PASS_ARG")"
+fi
+openssl enc -aes-256-cbc -pbkdf2 -salt -pass "file:$PASS_ARG" -in "$ARCHIVE_PLAIN" -out "$ENC_OUT"
 python3 - "$WORK_DIR/pass" "$ENC_OUT" "${ENC_OUT}.hmac" <<'PY'
 import hashlib, hmac, sys
 pass_path, ct_path, hmac_path = sys.argv[1], sys.argv[2], sys.argv[3]

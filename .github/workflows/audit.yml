@@ -31,4 +31,4 @@ jobs:
         run: cd frontend && npm ci && npm audit --audit-level=high
       - name: Trivy repository & lockfile scan
         run: |
-          docker run --rm -v "$PWD:/src:ro" aquasec/trivy:0.60.0 fs --severity HIGH,CRITICAL --exit-code 1 /src
+          docker run --rm -v "$PWD:/src:ro" aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 fs --severity HIGH,CRITICAL --exit-code 1 /src

@@ -1,0 +1,12 @@
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+# hadolint ignore=SC2016
+RUN apk add --no-cache nginx=1.30.9-r0 \
+ && rm -rf /etc/nginx/http.d/* \
+ && mkdir -p /etc/nginx/conf.d /etc/nginx/certs /var/cache/nginx /var/lib/nginx/tmp /var/lib/nginx/logs /var/log/nginx \
+ && ln -sf /dev/stderr /var/lib/nginx/logs/error.log \
+ && ln -sf /dev/stderr /var/log/nginx/error.log \
+ && printf 'worker_processes auto;\npid /tmp/nginx.pid;\nerror_log /dev/stderr warn;\nevents {\n  worker_connections 1024;\n}\nhttp {\n  include /etc/nginx/mime.types;\n  default_type application/octet-stream;\n  sendfile on;\n  keepalive_timeout 65;\n  access_log /dev/stdout;\n  error_log /dev/stderr warn;\n  client_body_temp_path /var/cache/nginx/client_temp;\n  proxy_temp_path /var/cache/nginx/proxy_temp;\n  fastcgi_temp_path /var/cache/nginx/fastcgi_temp;\n  uwsgi_temp_path /var/cache/nginx/uwsgi_temp;\n  scgi_temp_path /var/cache/nginx/scgi_temp;\n  include /etc/nginx/conf.d/*.conf;\n}\n' > /etc/nginx/nginx.conf \
+ && chown -R 101:101 /etc/nginx /var/cache/nginx /var/lib/nginx /var/log/nginx
+USER 101:101
+EXPOSE 8443
+CMD ["nginx", "-e", "/dev/stderr", "-g", "daemon off;"]

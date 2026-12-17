@@ -6,6 +6,7 @@ use cordova_contracts::{NodeModel, NodeModelState};
 use futures_util::StreamExt;
 use rand::RngCore;
 use reqwest::{Client, StatusCode, Url};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,11 +17,18 @@ use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 
 pub type NodeModelInfo = NodeModel;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct InferenceRequest {
     pub model_id: String,
     pub input_token_ids: Vec<i64>,
     pub tokenization_verified: bool,
+    pub dev_messages: Vec<ChatMessage>,
     pub max_tokens: u32,
     pub temperature: f64,
     pub top_p: f64,
@@ -120,6 +128,7 @@ pub struct LlamaConfig {
     pub mode: LlamaMode,
     pub model_id: String,
     pub ready_timeout: Duration,
+    pub allow_unverified_prompt: bool,
 }
 
 impl LlamaConfig {
@@ -187,7 +196,13 @@ impl LlamaConfig {
             mode,
             model_id,
             ready_timeout: Duration::from_secs(ready_timeout_secs),
+            allow_unverified_prompt: false,
         })
+    }
+
+    pub fn with_dev_unverified_prompt(mut self, allow: bool) -> Self {
+        self.allow_unverified_prompt = allow;
+        self
     }
 }
 
@@ -288,6 +303,7 @@ pub struct LlamaServerBackend {
     child: Mutex<Option<Child>>,
     respawn_lock: Mutex<()>,
     require_slot_erase: bool,
+    allow_unverified_prompt: bool,
     quarantined: Arc<AtomicBool>,
     max_slots: u32,
     slot_sem: Arc<Semaphore>,
@@ -320,6 +336,7 @@ impl LlamaServerBackend {
             child: Mutex::new(None),
             respawn_lock: Mutex::new(()),
             require_slot_erase: false,
+            allow_unverified_prompt: false,
             quarantined: Arc::new(AtomicBool::new(false)),
             max_slots: LLAMA_MAX_SLOTS,
             slot_sem,
@@ -338,6 +355,7 @@ impl LlamaServerBackend {
             child: Mutex::new(None),
             respawn_lock: Mutex::new(()),
             require_slot_erase: true,
+            allow_unverified_prompt: false,
             quarantined: Arc::new(AtomicBool::new(false)),
             max_slots: LLAMA_MAX_SLOTS,
             slot_sem,
@@ -348,7 +366,8 @@ impl LlamaServerBackend {
     pub async fn start_from_config(cfg: &LlamaConfig) -> Result<Self> {
         match &cfg.mode {
             LlamaMode::Endpoint { url } => {
-                let bk = Self::connect_existing(url.clone(), cfg.model_id.clone());
+                let mut bk = Self::connect_existing(url.clone(), cfg.model_id.clone());
+                bk.allow_unverified_prompt = cfg.allow_unverified_prompt;
                 bk.wait_until_ready(cfg.ready_timeout, false).await?;
                 Ok(bk)
             }
@@ -384,6 +403,7 @@ impl LlamaServerBackend {
                     child: Mutex::new(Some(child)),
                     respawn_lock: Mutex::new(()),
                     require_slot_erase: true,
+                    allow_unverified_prompt: cfg.allow_unverified_prompt,
                     quarantined: Arc::new(AtomicBool::new(false)),
                     max_slots: LLAMA_MAX_SLOTS,
                     slot_sem,
@@ -655,6 +675,84 @@ async fn wait_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 impl LlamaServerBackend {
+    async fn prepare_dev_prompt_tokens(&self, messages: &[ChatMessage]) -> Result<Vec<i64>> {
+        let secret = self.api_secret.lock().await.clone();
+
+        // 1. Try llama-server /apply-template; fall back to plain role formatting if unavailable.
+        let mut rendered: Option<String> = None;
+        let mut tpl_req = self
+            .client
+            .post(format!("{}/apply-template", self.endpoint))
+            .timeout(Duration::from_secs(10))
+            .json(&serde_json::json!({ "messages": messages }));
+        if let Some(sec) = secret.as_deref() {
+            tpl_req = tpl_req.bearer_auth(sec);
+        }
+        if let Ok(resp) = tpl_req.send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(p) = v.get("prompt").and_then(|x| x.as_str()) {
+                        if !p.trim().is_empty() {
+                            rendered = Some(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let prompt_text = rendered.unwrap_or_else(|| {
+            let mut s = String::new();
+            for m in messages {
+                s.push_str(&m.role);
+                s.push_str(": ");
+                s.push_str(&m.content);
+                s.push('\n');
+            }
+            s.push_str("assistant: ");
+            s
+        });
+
+        // 2. Tokenize via llama-server /tokenize to obtain real model token IDs.
+        let mut tok_req = self
+            .client
+            .post(format!("{}/tokenize", self.endpoint))
+            .timeout(Duration::from_secs(10))
+            .json(&serde_json::json!({
+                "content": prompt_text,
+                "add_special": true,
+                "parse_special": true,
+                "with_pieces": false,
+            }));
+        if let Some(sec) = secret.as_deref() {
+            tok_req = tok_req.bearer_auth(sec);
+        }
+        let tok_resp = tok_req
+            .send()
+            .await
+            .context("llama-server /tokenize request failed")?;
+        if !tok_resp.status().is_success() {
+            let status = tok_resp.status();
+            let body = tok_resp.text().await.unwrap_or_default();
+            bail!(
+                "llama-server /tokenize returned HTTP {}: {}",
+                status,
+                body.trim()
+            );
+        }
+        let tok_json: serde_json::Value = tok_resp
+            .json()
+            .await
+            .context("invalid JSON from llama-server /tokenize")?;
+        let tokens: Vec<i64> = tok_json
+            .get("tokens")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
+        if tokens.is_empty() {
+            bail!("llama-server /tokenize returned empty token list");
+        }
+        Ok(tokens)
+    }
+
     async fn acquire_slot(&self) -> Result<SlotGuard> {
         let permit = Arc::clone(&self.slot_sem)
             .acquire_owned()
@@ -716,7 +814,21 @@ impl InferenceBackend for LlamaServerBackend {
                 .await;
             return Ok(());
         }
-        if !req.tokenization_verified {
+        let prompt_tokens = if req.tokenization_verified {
+            req.input_token_ids.clone()
+        } else if self.allow_unverified_prompt && !req.dev_messages.is_empty() {
+            match self.prepare_dev_prompt_tokens(&req.dev_messages).await {
+                Ok(toks) => toks,
+                Err(e) => {
+                    let _ = tx
+                        .send(BackendChunk::Error(format!(
+                            "dev prompt tokenization failed via llama-server: {e}"
+                        )))
+                        .await;
+                    return Ok(());
+                }
+            }
+        } else {
             let _ = tx
                 .send(BackendChunk::Error(format!(
                     "refusing llama.cpp inference for model {}: server tokenization is unverified or synthetic",
@@ -724,7 +836,7 @@ impl InferenceBackend for LlamaServerBackend {
                 )))
                 .await;
             return Ok(());
-        }
+        };
 
         let slot_guard = tokio::select! {
             res = self.acquire_slot() => res?,
@@ -732,9 +844,9 @@ impl InferenceBackend for LlamaServerBackend {
         };
         let slot_id = slot_guard.slot_id;
 
-        // B5: Enforce cache_prompt=false and feed exact server-verified input_token_ids
+        // B5: Enforce cache_prompt=false and feed exact server-verified input_token_ids (or dev-tokenized IDs when explicitly enabled)
         let body = serde_json::json!({
-            "prompt": req.input_token_ids,
+            "prompt": prompt_tokens,
             "n_predict": req.max_tokens,
             "temperature": req.temperature,
             "top_p": req.top_p,
@@ -1053,6 +1165,7 @@ mod tests {
                 model_id: "cordova-chat-small-v1".into(),
                 input_token_ids: vec![1, 2],
                 tokenization_verified: true,
+                dev_messages: vec![],
                 max_tokens: 8,
                 temperature: 0.7,
                 top_p: 1.0,
@@ -1081,6 +1194,7 @@ mod tests {
                 model_id: "cordova-chat-small-v1".into(),
                 input_token_ids: vec![1, 2],
                 tokenization_verified: true,
+                dev_messages: vec![],
                 max_tokens: 8,
                 temperature: 0.7,
                 top_p: 1.0,
@@ -1184,6 +1298,7 @@ mod tests {
             model_id: "cordova-chat-small-v1".into(),
             input_token_ids: vec![1, 2],
             tokenization_verified: true,
+            dev_messages: vec![],
             max_tokens: 16,
             temperature: 0.7,
             top_p: 1.0,
@@ -1230,6 +1345,112 @@ mod tests {
             "expected both slot 0 (cancelled) and slot 1 erased, got {:?}",
             erased
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_dev_unverified_prompt_passthrough_flag() {
+        let saw_apply = Arc::new(AtomicBool::new(false));
+        let saw_tok = Arc::new(AtomicBool::new(false));
+        let saw_comp_tokens = Arc::new(AtomicBool::new(false));
+        let sa = saw_apply.clone();
+        let st = saw_tok.clone();
+        let sc = saw_comp_tokens.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let sa = sa.clone();
+                let st = st.clone();
+                let sc = sc.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.starts_with("GET /health ") {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+                    } else if req.starts_with("POST /apply-template ") {
+                        sa.store(true, Ordering::SeqCst);
+                        let body = r#"{"prompt":"<|User|>2+2?<|Assistant|>"}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("POST /tokenize ") {
+                        st.store(true, Ordering::SeqCst);
+                        let body = r#"{"tokens":[11,22,33]}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("POST /completion ") {
+                        if req.contains("\"prompt\":[11,22,33]") {
+                            sc.store(true, Ordering::SeqCst);
+                        }
+                        let body = r#"{"content":"4","stop":true,"tokens_predicted":1}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let unverified_req = || InferenceRequest {
+            model_id: "deepseek-r1:1.5b".into(),
+            input_token_ids: vec![100, 101],
+            tokenization_verified: false,
+            dev_messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "2+2?".into(),
+            }],
+            max_tokens: 16,
+            temperature: 0.7,
+            top_p: 1.0,
+            stop: vec![],
+        };
+
+        // 1. Default fail-closed (allow_unverified_prompt=false) must refuse
+        let cfg_strict = LlamaConfig::from_args(
+            Some(url.clone()),
+            None,
+            None,
+            8081,
+            "deepseek-r1:1.5b".into(),
+            5,
+        )
+        .unwrap();
+        let bk_strict = LlamaServerBackend::start_from_config(&cfg_strict)
+            .await
+            .unwrap();
+        let (tx1, mut rx1) = mpsc::channel(8);
+        bk_strict.generate(unverified_req(), tx1).await.unwrap();
+        assert!(
+            matches!(rx1.recv().await, Some(BackendChunk::Error(e)) if e.contains("unverified"))
+        );
+
+        // 2. Opt-in dev flag allows /apply-template -> /tokenize -> /completion
+        let cfg_dev = cfg_strict.with_dev_unverified_prompt(true);
+        let bk_dev = LlamaServerBackend::start_from_config(&cfg_dev)
+            .await
+            .unwrap();
+        let (tx2, mut rx2) = mpsc::channel(8);
+        bk_dev.generate(unverified_req(), tx2).await.unwrap();
+        let mut got_delta = String::new();
+        let mut got_done = false;
+        while let Some(c) = rx2.recv().await {
+            match c {
+                BackendChunk::Delta(d) => got_delta.push_str(&d),
+                BackendChunk::Done { .. } => got_done = true,
+                BackendChunk::Error(e) => panic!("unexpected err: {e}"),
+                BackendChunk::TokenCount(_) => {}
+            }
+        }
+        assert!(got_done);
+        assert_eq!(got_delta, "4");
+        assert!(saw_apply.load(Ordering::SeqCst));
+        assert!(saw_tok.load(Ordering::SeqCst));
+        assert!(saw_comp_tokens.load(Ordering::SeqCst));
         srv.abort();
     }
 }

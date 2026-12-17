@@ -10,3 +10,9 @@ node/fuzz/target/
 frontend/test-results/
 frontend/playwright-report/
 __pycache__/
+dist-win-test/
+exe/
+release/
+tools/
+*.log
+*.exe

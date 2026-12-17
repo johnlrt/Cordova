@@ -134,3 +134,38 @@ func DefaultCatalog() []types.Model {
 		},
 	}
 }
+
+func makeDevCatalogModel(id string) types.Model {
+	return types.Model{
+		ID:                           id,
+		Object:                       "model",
+		Created:                      0,
+		OwnedBy:                      "cordova",
+		ContextTokens:                8192,
+		MaxOutputTokens:              2048,
+		Availability:                 "unavailable",
+		InputRatePiconeroPerMillion:  types.ContractMoney(10_000_000_000),
+		OutputRatePiconeroPerMillion: types.ContractMoney(20_000_000_000),
+		OwnerShareBps:                8000,
+		PriceVersion:                 "00000000-0000-4000-8000-000000000001",
+	}
+}
+
+// DevCatalog returns DefaultCatalog plus development-only test models (starting with deepseek-r1:1.5b).
+func DevCatalog(extraModels ...string) []types.Model {
+	out := DefaultCatalog()
+	seen := make(map[string]bool, len(out)+len(extraModels)+1)
+	for _, m := range out {
+		seen[m.ID] = true
+	}
+	candidates := append([]string{"deepseek-r1:1.5b"}, extraModels...)
+	for _, raw := range candidates {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, makeDevCatalogModel(id))
+	}
+	return out
+}

@@ -570,28 +570,33 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
 				if errors.Is(rErr, ledger.ErrAccountFrozen) {
 					writeErr(w, r, contracts.ErrCodeForbidden, "account is frozen", nil)
+					log.Printf("inference failed: request_id=%s model=%s code=%s msg=%s", requestID, model.ID, lastErrCode, lastErrMsg)
 					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 					return
 				}
 				if errors.Is(rErr, ledger.ErrInsufficientFunds) {
 					writeErr(w, r, contracts.ErrCodeInsufficientFunds, "insufficient available balance", nil)
+					log.Printf("inference failed: request_id=%s model=%s code=%s msg=%s", requestID, model.ID, lastErrCode, lastErrMsg)
 					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 					return
 				}
 				if errors.Is(rErr, ledger.ErrSpendCapExceeded) {
 					writeErr(w, r, contracts.ErrCodeSpendCapExceeded, "daily spend cap exceeded", nil)
+					log.Printf("inference failed: request_id=%s model=%s code=%s msg=%s", requestID, model.ID, lastErrCode, lastErrMsg)
 					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 					return
 				}
 				releaseIdem = true
 				w.Header().Set("Retry-After", "5")
 				writeErr(w, r, contracts.ErrCodeStorageUnavailable, "reservation failed", nil)
+				log.Printf("inference failed: request_id=%s model=%s code=%s msg=%s", requestID, model.ID, lastErrCode, lastErrMsg)
 				s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 				return
 			}
 			if !reserveApplied {
 				_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
 				writeErr(w, r, contracts.ErrCodeConflict, "duplicate reservation rejected", nil)
+				log.Printf("inference failed: request_id=%s model=%s code=%s msg=%s", requestID, model.ID, lastErrCode, lastErrMsg)
 				s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 				return
 			}
@@ -698,6 +703,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 
+		var devMsgs []tokenizer.ChatMessage
+		if s.DevMode && s.DevPassthroughMessages && !prep.Verified {
+			devMsgs = msgs
+		}
+		log.Printf("inference dispatched: request_id=%s model=%s node_id=%s stream=%v verified=%v", requestID, model.ID, chosenNode, stream, prep.Verified)
 		evCh, cancelNode, err := s.Hub.StartAttempt(reqCtx, chosenNode, ws.InferenceStartReq{
 			RequestID:            requestID,
 			AttemptID:            attemptID,
@@ -712,6 +722,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Stop:                 stopSeqs,
 			Seed:                 req.Seed,
 			DeadlineAt:           s.Store.Now().Add(120 * time.Second),
+			DevMessages:          devMsgs,
 		})
 		if err != nil {
 			releaseLease()
@@ -910,6 +921,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					_, _ = ledger.ExecRefund(finCtx, s.Store, fmt.Sprintf("refund:%s:%d", requestID, attemptNum), key.AccountID, key.ID, spendDay, requestID, attemptID, reservation, s.Store.Now())
 					finCancel()
 				}
+				log.Printf("inference failed: request_id=%s model=%s code=%s msg=%s", requestID, model.ID, lastErrCode, lastErrMsg)
 				s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 				if stream && headersSent {
 					_ = writeSSEError(w, requestID, contracts.ErrCodeTokenizerUnavailable, "output tokenization failed")
@@ -977,6 +989,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				s.Metrics.TokensOutputTotal.Add(int64(outTok))
 			}
 			s.markUsageTerminal(requestID, "settled", outTok, actualCost, startTime)
+			log.Printf("inference settled: request_id=%s model=%s node_id=%s out_tokens=%d elapsed_ms=%d", requestID, model.ID, chosenNode, outTok, time.Since(startTime).Milliseconds())
 			settleNow := s.Store.Now()
 			if billable && settleApplied && settledOwnerCredit > 0 {
 				if rErr := store.RecordEarningLot(context.Background(), s.Store, &store.EarningLot{
@@ -992,8 +1005,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					log.Printf("RecordEarningLot failed for %s: %v", requestID, rErr)
 				}
 			}
-			claimDev := hasClaimedOut && antifraud.CheckClaimDeviation(claimedOutTok, outTok)
-			elapsedMS := time.Since(startTime).Milliseconds()
+			claimDev := hasClaimedOut && (!s.DevPassthroughMessages || billable) && antifraud.CheckClaimDeviation(claimedOutTok, outTok)
+			elapsedDur := time.Since(startTime)
+			elapsedMS := elapsedDur.Milliseconds()
+			var benchTPS float64
+			_ = s.Store.WithReadLock(func(tx *store.Tx) error {
+				if n, ok := tx.Nodes[chosenNode]; ok && n != nil && n.ThroughputTPS != nil {
+					benchTPS = *n.ThroughputTPS
+				}
+				return nil
+			})
+			throughputSignal := antifraud.CheckThroughputAnomaly(outTok, elapsedDur, benchTPS)
+			if throughputSignal == antifraud.SignalT03InflatedTPS {
+				log.Printf("antifraud signal=%s node_id=%s request_id=%s", throughputSignal, chosenNode, requestID)
+			}
 			nodeCopy := chosenNode
 			reqCopy := requestID
 			attCopy := attemptID
@@ -1017,8 +1042,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					"first_token_ms":         firstTokenMS,
 					"verified_output_tokens": outTok,
 					"claim_deviation":        claimDev,
+					"throughput_signal":      throughputSignal,
 				},
 			})
+			if billable && s.ShadowSampler != nil && s.ShadowSampler.ShouldSample(requestID) && s.Router != nil && s.Hub != nil {
+				primaryOut := finalText.String()
+				tokSnapshot := append([]int(nil), inputTokenIDs...)
+				sCtx := context.WithoutCancel(r.Context())
+				go s.runShadowSample(sCtx, model, requestID, chosenNode, ownerAccountID, primaryOut, tokSnapshot, inputTokens, maxTok, temp, topP, stopSeqs, req.Seed, prep.Verified)
+			}
 			_ = events.AppendOutbox(context.Background(), s.Store, bus, events.StreamOutboxUsage, events.TopicAccountUsage, key.AccountID, events.EventEnvelope{
 				V:          1,
 				EventID:    uuid.NewString(),
@@ -1174,6 +1206,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	log.Printf("inference failed: request_id=%s model=%s code=%s msg=%s", requestID, model.ID, lastErrCode, lastErrMsg)
 	s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 	if stream && headersSent {
 		_ = writeSSEError(w, requestID, lastErrCode, lastErrMsg)
@@ -1287,4 +1320,100 @@ func writeSSEError(w io.Writer, reqID, code, msg string) error {
 	}
 	_, err = io.WriteString(w, "data: "+string(b)+"\n\n")
 	return err
+}
+
+func (s *Server) runShadowSample(
+	baseCtx context.Context,
+	model types.Model,
+	requestID string,
+	primaryNodeID string,
+	primaryOwnerID string,
+	primaryOutput string,
+	inputTokenIDs []int,
+	inputTokens int,
+	maxTokens int,
+	temp float64,
+	topP float64,
+	stop []string,
+	seed *int,
+	tokVerified bool,
+) {
+	defer func() {
+		primaryOutput = ""
+	}()
+	if s.ShadowSampler == nil || s.Router == nil || s.Hub == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
+	defer cancel()
+
+	runner := func(rCtx context.Context, targetNodeID, leaseID string) (string, int, time.Duration, bool, error) {
+		started := time.Now()
+		evCh, cancelNode, err := s.Hub.StartAttempt(rCtx, targetNodeID, ws.InferenceStartReq{
+			RequestID:            requestID + ":shadow",
+			AttemptID:            "shadow-1",
+			LeaseID:              leaseID,
+			ModelID:              model.ID,
+			InputTokenIDs:        inputTokenIDs,
+			InputTokens:          inputTokens,
+			TokenizationVerified: tokVerified,
+			MaxTokens:            maxTokens,
+			Temperature:          temp,
+			TopP:                 topP,
+			Stop:                 stop,
+			Seed:                 seed,
+			DeadlineAt:           s.Store.Now().Add(40 * time.Second),
+		})
+		if err != nil {
+			return "", 0, 0, false, err
+		}
+		var sb strings.Builder
+		defer func() { sb.Reset() }()
+		for {
+			select {
+			case <-rCtx.Done():
+				cancelNode("shadow_timeout")
+				return "", 0, time.Since(started), false, rCtx.Err()
+			case ev, ok := <-evCh:
+				if !ok {
+					return "", 0, time.Since(started), false, errors.New("shadow channel closed")
+				}
+				switch ev.Kind {
+				case "delta":
+					if sb.Len()+len(ev.Text) <= contracts.MaxBodyBytes {
+						sb.WriteString(ev.Text)
+					}
+				case "complete":
+					outTxt := sb.String()
+					outTok, tokErr := s.Tok.CountOutput(model.ID, outTxt)
+					if tokErr != nil {
+						outTok = ev.ClaimedOutputTokens
+					}
+					return outTxt, outTok, time.Since(started), false, nil
+				case "error":
+					return "", 0, time.Since(started), false, errors.New(ev.ErrCode)
+				}
+			}
+		}
+	}
+
+	out, err := s.ShadowSampler.Execute(
+		ctx,
+		s.Store,
+		s.Router,
+		model,
+		requestID,
+		primaryNodeID,
+		primaryOwnerID,
+		primaryOutput,
+		inputTokens,
+		runner,
+	)
+	if err != nil {
+		log.Printf("antifraud shadow sample error: request_id=%s err=%v", requestID, err)
+		return
+	}
+	if out != nil && out.SuspiciousMismatch {
+		log.Printf("antifraud signal=a11_shadow_mismatch request_id=%s primary_node=%s foreign_node=%s", requestID, primaryNodeID, out.ForeignNodeID)
+	}
 }

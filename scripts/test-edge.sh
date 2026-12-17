@@ -69,7 +69,7 @@ else
   exit 1
 fi
 
-NGINX_IMAGE="nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591"
+NGINX_IMAGE="nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8"
 
 echo "[1/7] Running nginx -t config validation..."
 docker run --rm --add-host=server:host-gateway \

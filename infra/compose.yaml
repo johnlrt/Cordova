@@ -1,6 +1,8 @@
 services:
   nginx:
-    image: nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.nginx
     user: "101:101"
     ports:
       - "127.0.0.1:8443:8443"
@@ -475,7 +477,9 @@ services:
       - ops
 
   backup:
-    image: restic/restic:0.17.3@sha256:8f5a62b422a2cb1277ea0dd6e826fe1acf649e5b9f02d60e5268d5fd1976255a
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.backup
     user: "10001:10001"
     profiles: ["ops"]
     read_only: true
@@ -490,7 +494,7 @@ services:
         limits:
           cpus: "0.5"
           memory: 256M
-    entrypoint: ["/bin/sh", "/opt/cordova/backup/snapshot.sh", "/backups"]
+    entrypoint: ["/bin/bash", "/opt/cordova/backup/snapshot.sh", "/backups"]
     volumes:
       - ./backup:/opt/cordova/backup:ro
       - redis_data:/mnt/redis:ro

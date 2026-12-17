@@ -204,4 +204,116 @@ describe('C4 LiveConnection protocol and deduplication', () => {
 		expect(sockets.length).toBeGreaterThanOrEqual(1);
 		conn.stop();
 	});
+
+	it('closes and reconnects on out-of-sequence frame (seq !== inSeq + 1)', async () => {
+		const sockets: FakeSocket[] = [];
+		const invalidations: Array<{ topic: LiveTopic; ev: WsLiveEventPayload }> = [];
+
+		const conn = new LiveConnection({
+			getTicket: async () => ({
+				ticket: 't'.repeat(32),
+				expires_at: '2026-10-10T10:00:30Z'
+			}),
+			createSocket: () => {
+				const s = new FakeSocket();
+				sockets.push(s);
+				return s;
+			},
+			wsUrl: () => 'wss://localhost:8443/api/live',
+			onInvalidate: (topic, ev) => invalidations.push({ topic, ev }),
+			onResync: () => {},
+			randomFn: () => 0.5
+		});
+
+		conn.start();
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		ws.emitOpen();
+
+		ws.emitFrame({
+			v: 1,
+			type: 'live.ready',
+			message_id: MID,
+			request_id: null,
+			session_id: SID,
+			seq: 1,
+			sent_at: '2026-10-10T10:00:00Z',
+			payload: { session_id: SID, account_id: AID, heartbeat_interval_ms: 15000 },
+			error: null
+		});
+
+		// Skipped seq (3 instead of 2) must trigger protocol error close + reconnect
+		ws.emitFrame({
+			v: 1,
+			type: 'live.event',
+			message_id: MID,
+			request_id: null,
+			session_id: SID,
+			seq: 3,
+			sent_at: '2026-10-10T10:00:01Z',
+			payload: { event_id: 'ev-skip', topic: 'billing', resource_id: RID, revision: 1, action: 'invalidate' },
+			error: null
+		});
+
+		expect(ws.closed).toBe(true);
+		expect(conn.getState()).toBe('reconnecting');
+		expect(invalidations).toHaveLength(0);
+		conn.stop();
+	});
+
+	it('closes and reconnects on mismatched session_id frame', async () => {
+		const sockets: FakeSocket[] = [];
+		const invalidations: Array<{ topic: LiveTopic; ev: WsLiveEventPayload }> = [];
+
+		const conn = new LiveConnection({
+			getTicket: async () => ({
+				ticket: 't'.repeat(32),
+				expires_at: '2026-10-10T10:00:30Z'
+			}),
+			createSocket: () => {
+				const s = new FakeSocket();
+				sockets.push(s);
+				return s;
+			},
+			wsUrl: () => 'wss://localhost:8443/api/live',
+			onInvalidate: (topic, ev) => invalidations.push({ topic, ev }),
+			onResync: () => {},
+			randomFn: () => 0.5
+		});
+
+		conn.start();
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		ws.emitOpen();
+
+		ws.emitFrame({
+			v: 1,
+			type: 'live.ready',
+			message_id: MID,
+			request_id: null,
+			session_id: SID,
+			seq: 1,
+			sent_at: '2026-10-10T10:00:00Z',
+			payload: { session_id: SID, account_id: AID, heartbeat_interval_ms: 15000 },
+			error: null
+		});
+
+		// Mismatched session_id must trigger protocol error close + reconnect
+		ws.emitFrame({
+			v: 1,
+			type: 'live.event',
+			message_id: MID,
+			request_id: null,
+			session_id: '99999999-9999-4999-8999-999999999999',
+			seq: 2,
+			sent_at: '2026-10-10T10:00:01Z',
+			payload: { event_id: 'ev-bad-sid', topic: 'billing', resource_id: RID, revision: 1, action: 'invalidate' },
+			error: null
+		});
+
+		expect(ws.closed).toBe(true);
+		expect(conn.getState()).toBe('reconnecting');
+		expect(invalidations).toHaveLength(0);
+		conn.stop();
+	});
 });

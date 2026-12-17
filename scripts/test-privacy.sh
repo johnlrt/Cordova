@@ -63,7 +63,7 @@ for tp in cordova.node.events.v1 cordova.node.rank.v1 cordova.account.usage.v1 c
 done
 
 echo "==> Running end-to-end UTF-8 privacy sentinel test across gateway, Redis, Kafka, metrics, disk, and encrypted backups"
-(cd "$ROOT/tests/system" && go mod tidy && REDIS_CONTAINER="$REDIS_NAME" REDIS_ADDR="127.0.0.1:${REDIS_PORT}" KAFKA_BROKERS="127.0.0.1:${KAFKA_PORT}" \
+(cd "$ROOT/tests/system" && REDIS_CONTAINER="$REDIS_NAME" REDIS_ADDR="127.0.0.1:${REDIS_PORT}" KAFKA_BROKERS="127.0.0.1:${KAFKA_PORT}" \
   go test -count=1 -v -run TestEndToEndPrivacySentinel ./...)
 
 echo "==> test-privacy PASSED"

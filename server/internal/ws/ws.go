@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,6 +69,7 @@ type InferenceStartReq struct {
 	Stop                 []string
 	Seed                 *int
 	DeadlineAt           time.Time
+	DevMessages          []tokenizer.ChatMessage
 }
 
 type activeAttempt struct {
@@ -324,6 +326,15 @@ func NewHub(st store.Store, authCfg *auth.Config, catalog []types.Model, bus ...
 	}
 }
 
+func (h *Hub) SetCatalogVersion(ver string) {
+	if strings.TrimSpace(ver) == "" {
+		return
+	}
+	h.nodesMu.Lock()
+	h.catalogVer = strings.TrimSpace(ver)
+	h.nodesMu.Unlock()
+}
+
 func (h *Hub) maxConnAge() time.Duration {
 	if h.MaxConnAge > 0 {
 		return h.MaxConnAge
@@ -539,6 +550,9 @@ func (h *Hub) StartAttempt(ctx context.Context, nodeID string, req InferenceStar
 		},
 		"deadline_at": req.DeadlineAt.UTC().Format(time.RFC3339),
 		"kind":        "user",
+	}
+	if len(req.DevMessages) > 0 {
+		payload["dev_messages"] = req.DevMessages
 	}
 	if err := nc.sendEnvelope(ctx, "inference.start", &reqID, payload, nil); err != nil {
 		nc.attempts.Delete(req.AttemptID)
@@ -807,6 +821,7 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 		nc.close(websocket.StatusInternalError, "welcome failed")
 		return
 	}
+	log.Printf("node connected: node_id=%s session_id=%s", nc.nodeID, sessionID)
 
 	defer func() {
 		var wasCurrent bool
@@ -817,6 +832,7 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 		}
 		h.nodesMu.Unlock()
 		nc.close(websocket.StatusNormalClosure, "bye")
+		log.Printf("node disconnected: node_id=%s session_id=%s", nc.nodeID, sessionID)
 		t := h.store.Now()
 		if wasCurrent {
 			_ = h.store.WithLock(func(tx *store.Tx) error {
@@ -913,9 +929,11 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 		hwCopy := p.Hardware
 		recStatus := "online"
 		var sanitizedModels []types.NodeModel
+		prevModelsLen := 0
 		_ = h.store.WithLock(func(tx *store.Tx) error {
 			if rec, ok := tx.Nodes[nc.nodeID]; ok {
 				recStatus = rec.Status
+				prevModelsLen = len(rec.Models)
 				rec.LastSeenAt = &now
 				rec.Hardware = &hwCopy
 				sanitizedModels = h.sanitizeHeartbeatModels(rec.Models, p.Models)
@@ -933,6 +951,9 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 			}
 			return nil
 		})
+		if prevModelsLen == 0 && len(sanitizedModels) > 0 {
+			log.Printf("node models ready: node_id=%s models=%d", nc.nodeID, len(sanitizedModels))
+		}
 		h.notifyNodeStateChange(nc.nodeID, nc.sessionID, nc.ownerID, recStatus, sanitizedModels)
 		hbNodeID := nc.nodeID
 		var latVal any

@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
+	"github.com/johnlrt/deliciouscow/server/internal/antifraud"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/limits"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
@@ -33,23 +34,25 @@ import (
 var errBodyTooLarge = errors.New("request body exceeds 1 MiB")
 
 type Server struct {
-	Store        store.Store
-	Auth         *auth.Config
-	Tok          tokenizer.Tokenizer
-	Wallet       wallet.Wallet
-	Network      string
-	PublicOrigin string
-	Hub          *ws.Hub
-	Router       *router.Router
-	Limits       *limits.Limiter
-	Catalog      []types.Model
-	DevMode      bool
-	StaticDir    string
-	Metrics      *observability.Metrics
-	Ready        atomic.Bool
-	cancelMu     sync.Mutex
-	keyCancels   map[string]map[string]context.CancelFunc
-	mux          *http.ServeMux
+	Store                  store.Store
+	Auth                   *auth.Config
+	Tok                    tokenizer.Tokenizer
+	Wallet                 wallet.Wallet
+	Network                string
+	PublicOrigin           string
+	Hub                    *ws.Hub
+	Router                 *router.Router
+	Limits                 *limits.Limiter
+	Catalog                []types.Model
+	DevMode                bool
+	DevPassthroughMessages bool
+	StaticDir              string
+	Metrics                *observability.Metrics
+	ShadowSampler          *antifraud.ShadowSampler
+	Ready                  atomic.Bool
+	cancelMu               sync.Mutex
+	keyCancels             map[string]map[string]context.CancelFunc
+	mux                    *http.ServeMux
 }
 
 func NewServer(st store.Store, authCfg *auth.Config, tok tokenizer.Tokenizer, wal wallet.Wallet, hub *ws.Hub, catalog []types.Model, devMode bool, staticDir string) *Server {
