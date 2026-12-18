@@ -69,22 +69,35 @@ else
   exit 1
 fi
 
-NGINX_IMAGE="nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8"
+NGINX_IMAGE="cordova-nginx:local-test"
+docker build -q -f "$ROOT/infra/Dockerfile.nginx" -t "$NGINX_IMAGE" "$ROOT" >/dev/null
+mkdir -p "$TMP/nginx-certs"
+chmod 755 "$TMP" "$TMP/nginx-certs"
+cp "$ROOT/.local/certs/server.crt" "$ROOT/.local/certs/server.key" "$TMP/nginx-certs/"
+chmod 644 "$TMP/nginx-certs/server.crt" "$TMP/nginx-certs/server.key"
 
 echo "[1/7] Running nginx -t config validation..."
-docker run --rm --add-host=server:host-gateway \
+docker run --rm --read-only \
+  --tmpfs /var/cache/nginx:mode=1777 \
+  --tmpfs /var/run:mode=1777 \
+  --tmpfs /tmp:mode=1777 \
+  --add-host=server:host-gateway \
   -v "$ROOT/infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
   -v "$ROOT/infra/nginx/headers.conf:/etc/nginx/headers.conf:ro" \
-  -v "$ROOT/.local/certs:/etc/nginx/certs:ro" \
-  "$NGINX_IMAGE" nginx -t
+  -v "$TMP/nginx-certs:/etc/nginx/certs:ro" \
+  "$NGINX_IMAGE" nginx -e /dev/stderr -t
 
 echo "[2/7] Starting nginx TLS edge container ($NGINX_IMAGE)..."
 docker run -d --name "$NGINX_NAME" \
+  --read-only \
+  --tmpfs /var/cache/nginx:mode=1777 \
+  --tmpfs /var/run:mode=1777 \
+  --tmpfs /tmp:mode=1777 \
   --add-host=server:host-gateway \
   -p 127.0.0.1:18443:8443 \
   -v "$ROOT/infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
   -v "$ROOT/infra/nginx/headers.conf:/etc/nginx/headers.conf:ro" \
-  -v "$ROOT/.local/certs:/etc/nginx/certs:ro" \
+  -v "$TMP/nginx-certs:/etc/nginx/certs:ro" \
   "$NGINX_IMAGE" >/dev/null
 
 for _ in $(seq 1 40); do
@@ -139,14 +152,27 @@ TICKET="$(curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "X-CSRF-Token: $
   -X POST "https://localhost:18443/api/live-ticket" -d '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["ticket"])')"
 
 # Python raw TLS WS handshake over nginx /api/live
-python3 - <<PY
+COOKIE="$COOKIE" TICKET="$TICKET" python3 - <<'PY'
 import base64, hashlib, json, os, socket, ssl, struct, uuid
+sess = ""
+with open(os.environ["COOKIE"], "r", encoding="utf-8") as cf:
+    for line in cf:
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#") or not line.strip():
+            continue
+        parts = line.rstrip("\r\n").split("\t")
+        if len(parts) >= 7 and parts[5] == "__Host-cordova_session":
+            sess = parts[6]
+assert sess, "missing __Host-cordova_session cookie"
 ctx = ssl.create_default_context(cafile=".local/certs/ca.crt")
 sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 18443), timeout=5), server_hostname="localhost")
 key = base64.b64encode(os.urandom(16)).decode()
 req = (
     f"GET /api/live HTTP/1.1\r\n"
     f"Host: localhost:18443\r\n"
+    f"Origin: https://localhost:18443\r\n"
+    f"Cookie: __Host-cordova_session={sess}\r\n"
     f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
     f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
 )
@@ -180,7 +206,7 @@ def recv_text():
 send_text({
     "v": 1, "type": "live.auth", "message_id": str(uuid.uuid4()),
     "request_id": None, "session_id": None, "seq": 1,
-    "sent_at": "2026-10-10T10:00:00Z", "payload": {"ticket": "$TICKET"}, "error": None
+    "sent_at": "2026-10-10T10:00:00Z", "payload": {"ticket": os.environ["TICKET"]}, "error": None
 })
 ready = recv_text()
 assert ready["type"] == "live.ready", ready

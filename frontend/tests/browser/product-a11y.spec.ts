@@ -6,6 +6,34 @@ function uid(prefix: string): string {
 	return `${prefix}_${Date.now()}_${Math.floor(Math.random() * 100000)}`;
 }
 
+async function setTheme(page: import('@playwright/test').Page, target: 'light' | 'dark'): Promise<void> {
+	const themeBtn = page.getByRole('button', { name: /Theme:/i });
+	for (let i = 0; i < 3; i += 1) {
+		const current = await page.locator('html').getAttribute('data-theme');
+		if (current === target) return;
+		await themeBtn.click();
+	}
+	await expect(page.locator('html')).toHaveAttribute('data-theme', target);
+}
+
+async function expectWcagPassBothThemes(
+	page: import('@playwright/test').Page,
+	disableRegion = true
+): Promise<void> {
+	for (const theme of ['light', 'dark'] as const) {
+		await setTheme(page, theme);
+		let builder = new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag22aa']);
+		if (disableRegion) {
+			builder = builder.disableRules(['region']);
+		}
+		const res = await builder.analyze();
+		expect(
+			res.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious'),
+			`WCAG 2.2 AA critical/serious violations in ${theme} theme`
+		).toEqual([]);
+	}
+}
+
 test('WCAG 2.2 AA, mobile 360px layout, keyboard skip-link, dialog focus restore, billing QR, and analytics table', async ({
 	page
 }) => {
@@ -16,6 +44,7 @@ test('WCAG 2.2 AA, mobile 360px layout, keyboard skip-link, dialog focus restore
 	// 1. Mobile 360x740 responsiveness + skip-link keyboard focus + theme toggle
 	await page.setViewportSize({ width: 360, height: 740 });
 	await page.goto('/');
+	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
 	await page.keyboard.press('Tab');
 	const skipLink = page.getByRole('link', { name: 'Skip to main content' });
 	await expect(skipLink).toBeFocused();
@@ -28,13 +57,8 @@ test('WCAG 2.2 AA, mobile 360px layout, keyboard skip-link, dialog focus restore
 	await themeBtn.click(); // light -> dark
 	await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
-	// Axe WCAG 2.2 AA check at 360px on public landing
-	const mobileAxe = await new AxeBuilder({ page })
-		.withTags(['wcag2a', 'wcag2aa', 'wcag22aa'])
-		.analyze();
-	expect(
-		mobileAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious')
-	).toEqual([]);
+	// Axe WCAG 2.2 AA check at 360px on public landing (both light and dark themes)
+	await expectWcagPassBothThemes(page, false);
 
 	const overflowMobile = await page.evaluate(
 		() => document.documentElement.scrollWidth > window.innerWidth + 2
@@ -68,13 +92,7 @@ test('WCAG 2.2 AA, mobile 360px layout, keyboard skip-link, dialog focus restore
 	await expect(dialog).toHaveCount(0);
 	await expect(revokeBtn).toBeFocused();
 
-	const keysAxe = await new AxeBuilder({ page })
-		.withTags(['wcag2a', 'wcag2aa', 'wcag22aa'])
-		.disableRules(['region'])
-		.analyze();
-	expect(
-		keysAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious')
-	).toEqual([]);
+	await expectWcagPassBothThemes(page, true);
 
 	// 4. Billing page: 5 non-fungible buckets and Monero URI QR SVG
 	await page.goto('/dashboard/billing');
@@ -86,35 +104,17 @@ test('WCAG 2.2 AA, mobile 360px layout, keyboard skip-link, dialog focus restore
 	await expect(buckets).toContainText('Reserved for payout');
 	await expect(page.locator('svg[aria-label="Monero deposit URI QR code"]')).toBeVisible();
 
-	const billingAxe = await new AxeBuilder({ page })
-		.withTags(['wcag2a', 'wcag2aa', 'wcag22aa'])
-		.disableRules(['region'])
-		.analyze();
-	expect(
-		billingAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious')
-	).toEqual([]);
+	await expectWcagPassBothThemes(page, true);
 
-	// 5. Billing payouts page: 6h UTC note + Axe
+	// 5. Billing payouts page: 6h UTC note + Axe in both themes (.badge.warn contrast)
 	await page.goto('/dashboard/billing/payouts');
 	await expect(page.locator('body')).toContainText('UTC');
-	const payoutsAxe = await new AxeBuilder({ page })
-		.withTags(['wcag2a', 'wcag2aa', 'wcag22aa'])
-		.disableRules(['region'])
-		.analyze();
-	expect(
-		payoutsAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious')
-	).toEqual([]);
+	await expectWcagPassBothThemes(page, true);
 
-	// 6. Analytics page: explicit accessible UTC table equivalent + Axe
+	// 6. Analytics page: explicit accessible UTC table equivalent + Axe in both themes
 	await page.goto('/dashboard/analytics');
 	await expect(
 		page.getByRole('table', { name: 'Hourly request volume and latency in UTC' })
 	).toBeVisible();
-	const analyticsAxe = await new AxeBuilder({ page })
-		.withTags(['wcag2a', 'wcag2aa', 'wcag22aa'])
-		.disableRules(['region'])
-		.analyze();
-	expect(
-		analyticsAxe.violations.filter((v) => v.impact === 'critical' || v.impact === 'serious')
-	).toEqual([]);
+	await expectWcagPassBothThemes(page, true);
 });

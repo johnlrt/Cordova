@@ -42,10 +42,11 @@ type RedisStore struct {
 // and mutual/server TLS (`REDIS_TLS_ENABLED`, `REDIS_TLS_CA`, `REDIS_TLS_CERT`, `REDIS_TLS_KEY`).
 func BuildRedisOptions(addr, password string, db int) (*redis.Options, error) {
 	opts := &redis.Options{
-		Addr:     addr,
-		Username: strings.TrimSpace(os.Getenv("REDIS_USERNAME")),
-		Password: password,
-		DB:       db,
+		Addr:        addr,
+		Username:    strings.TrimSpace(os.Getenv("REDIS_USERNAME")),
+		Password:    password,
+		DB:          db,
+		ReadTimeout: 6 * time.Second,
 	}
 	tlsFlag := strings.ToLower(strings.TrimSpace(os.Getenv("REDIS_TLS_ENABLED")))
 	if tlsFlag == "1" || tlsFlag == "true" {
@@ -143,55 +144,63 @@ func (r *RedisStore) GetControl(ctx context.Context, domain string) (string, err
 }
 
 func (r *RedisStore) SetControl(ctx context.Context, domain, value string) error {
-	if err := r.client.Set(ctx, r.k("control:"+domain), value, 0).Err(); err != nil {
+	conn := r.client.Conn()
+	defer conn.Close()
+	if err := conn.Set(ctx, r.k("control:"+domain), value, 0).Err(); err != nil {
 		return err
 	}
 	if !IsControlClosed(value) {
-		conn := r.client.Conn()
-		defer conn.Close()
 		return r.waitAOFOnConn(ctx, conn)
 	}
 	return nil
 }
 
-func parseRedisMoney(s string) types.Money {
+func parseRedisMoneyStrict(s string) (types.Money, error) {
 	if s == "" {
-		return 0
+		return 0, nil
 	}
-	m, err := types.ParseMoney(s)
-	if err != nil {
-		return 0
-	}
-	return m
+	return types.ParseMoney(s)
 }
 
-func overlayBalanceFields(acc *Account, fields map[string]string) {
+func overlayBalanceFields(acc *Account, fields map[string]string) error {
 	if len(fields) == 0 {
-		return
+		return nil
 	}
+	var err error
 	if v, ok := fields["available"]; ok {
-		acc.AvailablePiconero = parseRedisMoney(v)
+		if acc.AvailablePiconero, err = parseRedisMoneyStrict(v); err != nil {
+			return fmt.Errorf("corrupt available balance %q: %w", v, err)
+		}
 	}
 	if v, ok := fields["reserved"]; ok {
-		acc.ReservedPiconero = parseRedisMoney(v)
+		if acc.ReservedPiconero, err = parseRedisMoneyStrict(v); err != nil {
+			return fmt.Errorf("corrupt reserved balance %q: %w", v, err)
+		}
 	}
 	if v, ok := fields["earnings_pending"]; ok {
-		acc.EarningsPendingPiconero = parseRedisMoney(v)
+		if acc.EarningsPendingPiconero, err = parseRedisMoneyStrict(v); err != nil {
+			return fmt.Errorf("corrupt earnings_pending balance %q: %w", v, err)
+		}
 	}
 	if v, ok := fields["earnings_available"]; ok {
-		acc.EarningsAvailablePiconero = parseRedisMoney(v)
+		if acc.EarningsAvailablePiconero, err = parseRedisMoneyStrict(v); err != nil {
+			return fmt.Errorf("corrupt earnings_available balance %q: %w", v, err)
+		}
 	}
 	if v, ok := fields["payout_reserved"]; ok {
-		acc.PayoutReservedPiconero = parseRedisMoney(v)
+		if acc.PayoutReservedPiconero, err = parseRedisMoneyStrict(v); err != nil {
+			return fmt.Errorf("corrupt payout_reserved balance %q: %w", v, err)
+		}
 	}
 	if v, ok := fields["frozen"]; ok {
 		acc.Frozen = v == "1"
 	}
 	if v, ok := fields["updated_at"]; ok && v != "" {
-		if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		if ts, tsErr := time.Parse(time.RFC3339Nano, v); tsErr == nil {
 			acc.BalanceUpdatedAt = ts
 		}
 	}
+	return nil
 }
 
 func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, error) {
@@ -307,13 +316,28 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 
 	platFields := platCmd.Val()
 	if len(platFields) > 0 {
-		t.PlatformEquity = parseRedisMoney(platFields["equity"])
-		t.CashHot = parseRedisMoney(platFields["cash_hot"])
-		t.CashCold = parseRedisMoney(platFields["cash_cold"])
-		t.CashInTransit = parseRedisMoney(platFields["cash_in_transit"])
-		t.NetworkFeeExpense = parseRedisMoney(platFields["network_fee_expense"])
-		t.VerificationExpense = parseRedisMoney(platFields["verification_expense"])
-		t.ChainLossExpense = parseRedisMoney(platFields["chain_loss_expense"])
+		var pErr error
+		if t.PlatformEquity, pErr = parseRedisMoneyStrict(platFields["equity"]); pErr != nil {
+			return nil, fmt.Errorf("corrupt platform equity %q: %w", platFields["equity"], pErr)
+		}
+		if t.CashHot, pErr = parseRedisMoneyStrict(platFields["cash_hot"]); pErr != nil {
+			return nil, fmt.Errorf("corrupt platform cash_hot %q: %w", platFields["cash_hot"], pErr)
+		}
+		if t.CashCold, pErr = parseRedisMoneyStrict(platFields["cash_cold"]); pErr != nil {
+			return nil, fmt.Errorf("corrupt platform cash_cold %q: %w", platFields["cash_cold"], pErr)
+		}
+		if t.CashInTransit, pErr = parseRedisMoneyStrict(platFields["cash_in_transit"]); pErr != nil {
+			return nil, fmt.Errorf("corrupt platform cash_in_transit %q: %w", platFields["cash_in_transit"], pErr)
+		}
+		if t.NetworkFeeExpense, pErr = parseRedisMoneyStrict(platFields["network_fee_expense"]); pErr != nil {
+			return nil, fmt.Errorf("corrupt platform network_fee_expense %q: %w", platFields["network_fee_expense"], pErr)
+		}
+		if t.VerificationExpense, pErr = parseRedisMoneyStrict(platFields["verification_expense"]); pErr != nil {
+			return nil, fmt.Errorf("corrupt platform verification_expense %q: %w", platFields["verification_expense"], pErr)
+		}
+		if t.ChainLossExpense, pErr = parseRedisMoneyStrict(platFields["chain_loss_expense"]); pErr != nil {
+			return nil, fmt.Errorf("corrupt platform chain_loss_expense %q: %w", platFields["chain_loss_expense"], pErr)
+		}
 	}
 
 	// Build second pipelined batch for entity JSON values + live account balance hashes
@@ -470,7 +494,9 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		}
 		for _, id := range accIDs {
 			if acc := t.Accounts[id]; acc != nil {
-				overlayBalanceFields(acc, balCmds[id].Val())
+				if err := overlayBalanceFields(acc, balCmds[id].Val()); err != nil {
+					return nil, fmt.Errorf("account %s: %w", id, err)
+				}
 			}
 		}
 	}
@@ -481,6 +507,7 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 
 type txSerializedSnapshot struct {
 	accounts       map[string][]byte
+	accountFrozen  map[string]bool
 	sessions       map[string][]byte
 	stepUps        map[string][]byte
 	liveTickets    map[string][]byte
@@ -530,8 +557,15 @@ func cloneStrMap(m map[string]string) map[string]string {
 }
 
 func captureSnapshot(t *Tx) *txSerializedSnapshot {
+	frozenSnap := make(map[string]bool, len(t.Accounts))
+	for id, a := range t.Accounts {
+		if a != nil {
+			frozenSnap[id] = a.Frozen
+		}
+	}
 	snap := &txSerializedSnapshot{
 		accounts:       serializeMap(t.Accounts),
+		accountFrozen:  frozenSnap,
 		sessions:       serializeMap(t.Sessions),
 		stepUps:        serializeMap(t.StepUpTokens),
 		liveTickets:    serializeMap(t.LiveTickets),
@@ -667,12 +701,12 @@ func diffOrderedList(ctx context.Context, pipe redis.Pipeliner, listKey, itemPre
 
 func (r *RedisStore) diffPersistTx(ctx context.Context, pipe redis.Pipeliner, before *txSerializedSnapshot, afterState *Tx, after *txSerializedSnapshot) {
 	// Seed balance hash lazily for brand-new accounts with non-zero balances, and keep frozen flag synchronized.
-	for id, rawAfter := range after.accounts {
+	for id := range after.accounts {
 		acc := afterState.Accounts[id]
 		if acc == nil {
 			continue
 		}
-		rawBefore, existed := before.accounts[id]
+		_, existed := before.accounts[id]
 		if !existed && (acc.AvailablePiconero > 0 || acc.ReservedPiconero > 0 || acc.EarningsPendingPiconero > 0 || acc.EarningsAvailablePiconero > 0 || acc.PayoutReservedPiconero > 0) {
 			bKey := r.k("balance:" + id)
 			pipe.HSetNX(ctx, bKey, "available", acc.AvailablePiconero.String())
@@ -681,7 +715,7 @@ func (r *RedisStore) diffPersistTx(ctx context.Context, pipe redis.Pipeliner, be
 			pipe.HSetNX(ctx, bKey, "earnings_available", acc.EarningsAvailablePiconero.String())
 			pipe.HSetNX(ctx, bKey, "payout_reserved", acc.PayoutReservedPiconero.String())
 		}
-		if (!existed && acc.Frozen) || (existed && !bytes.Equal(rawBefore, rawAfter)) {
+		if (!existed && acc.Frozen) || (existed && before.accountFrozen[id] != acc.Frozen) {
 			frozenVal := "0"
 			if acc.Frozen {
 				frozenVal = "1"
@@ -854,4 +888,72 @@ func (r *RedisStore) waitAOFOnConn(ctx context.Context, conn *redis.Conn) error 
 		return fmt.Errorf("%w: insufficient fsync counts %v (want >= [%d %d])", ErrStorageDurability, aofRes, r.localAOF, r.replAOF)
 	}
 	return nil
+}
+
+// GetAccountRaw loads a single account JSON record and overlays its live Redis balance hash
+// without performing a full-DB Tx load or touching WATCH(meta).
+func (r *RedisStore) GetAccountRaw(ctx context.Context, accountID string) (*Account, error) {
+	if accountID == "" {
+		return nil, ErrNotFound
+	}
+	var accCmd *redis.StringCmd
+	var balCmd *redis.MapStringStringCmd
+	_, err := r.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		accCmd = pipe.Get(ctx, r.k("account:"+accountID))
+		balCmd = pipe.HGetAll(ctx, r.k("balance:"+accountID))
+		return nil
+	})
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err
+	}
+	raw, err := accCmd.Result()
+	if errors.Is(err, redis.Nil) || raw == "" {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var acc Account
+	if err := json.Unmarshal([]byte(raw), &acc); err != nil {
+		return nil, fmt.Errorf("decode account %s: %w", accountID, err)
+	}
+	if balFields, bErr := balCmd.Result(); bErr == nil {
+		if oErr := overlayBalanceFields(&acc, balFields); oErr != nil {
+			return nil, fmt.Errorf("account %s: %w", accountID, oErr)
+		}
+	} else if !errors.Is(bErr, redis.Nil) {
+		return nil, bErr
+	}
+	return &acc, nil
+}
+
+// GetAPIKeyRaw loads a single APIKeyRecord by ID without a full-DB Tx load.
+func (r *RedisStore) GetAPIKeyRaw(ctx context.Context, keyID string) (*APIKeyRecord, error) {
+	if keyID == "" {
+		return nil, ErrNotFound
+	}
+	raw, err := r.client.Get(ctx, r.k("key:"+keyID)).Result()
+	if errors.Is(err, redis.Nil) || raw == "" {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var k APIKeyRecord
+	if err := json.Unmarshal([]byte(raw), &k); err != nil {
+		return nil, fmt.Errorf("decode api key %s: %w", keyID, err)
+	}
+	return &k, nil
+}
+
+// AccountExists checks existence of account:<id> in O(1) Redis lookup.
+func (r *RedisStore) AccountExists(ctx context.Context, accountID string) (bool, error) {
+	if accountID == "" {
+		return false, nil
+	}
+	n, err := r.client.Exists(ctx, r.k("account:"+accountID)).Result()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }

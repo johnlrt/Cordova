@@ -27,6 +27,8 @@ jobs:
           docker run --rm -i hadolint/hadolint:v2.12.0-alpine@sha256:3c206a451cec6d486367e758645269fd7d696c5ccb6ff59d8b03b0e45268a199 < infra/Dockerfile.server
           docker run --rm -i hadolint/hadolint:v2.12.0-alpine@sha256:3c206a451cec6d486367e758645269fd7d696c5ccb6ff59d8b03b0e45268a199 < infra/Dockerfile.frontend
           docker run --rm -i hadolint/hadolint:v2.12.0-alpine@sha256:3c206a451cec6d486367e758645269fd7d696c5ccb6ff59d8b03b0e45268a199 < infra/Dockerfile.node
+          docker run --rm -i hadolint/hadolint:v2.12.0-alpine@sha256:3c206a451cec6d486367e758645269fd7d696c5ccb6ff59d8b03b0e45268a199 < infra/Dockerfile.nginx
+          docker run --rm -i hadolint/hadolint:v2.12.0-alpine@sha256:3c206a451cec6d486367e758645269fd7d696c5ccb6ff59d8b03b0e45268a199 < infra/Dockerfile.backup
       - name: Lint GitHub Actions workflows (actionlint)
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7

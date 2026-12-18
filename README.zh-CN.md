@@ -7,7 +7,6 @@
 - [`node/`](node/README.md) — Rust 节点（`cordova-node`，`#![forbid(unsafe_code)]`）：`login`、`run`、`status`、`logout` 命令、C3 WebSocket、`MockBackend` 与 `LlamaServerBackend`。
 - [`frontend/`](frontend/README.md) — Svelte 5 + SvelteKit 2（`adapter-static`）+ 严格模式 TypeScript：包含 `docs/plan/PLAN-front.md` 中的所有路由（`/`、`/login`、`/register`、`/recover`、`/dashboard/*`、`/docs/*`），静态构建产物输出至 `frontend/build/`（由服务端提供）。
 - [`scripts/smoke-m1.sh`](scripts/smoke-m1.sh) — Go 服务端 + Rust `cordova-node` + Svelte 构建的端到端冒烟验证。
-- [`mini/`](mini/README.md) — 早期的简化版 Node.js 原型。
 - [`docs/plan/`](docs/plan/PLAN.md) 与 [`contracts/`](contracts/openapi.yaml) — 规范文档与接口契约。
 
 ## 本地演示版快速启动（Docker）
@@ -20,7 +19,7 @@ Go 服务端、Rust 节点和前端均在容器内构建。
 - `127.0.0.1` 上的 `8443` 端口未被占用。
 
 > 默认情况下，dev 配置会启动 `nginx`（HTTPS 监听 `https://localhost:8443`）、`server`、`tokenizer`、`ranker`、`event-publisher`、`projections`、`redis`、`kafka` 以及 `mock-node` 容器（`dev-mock-node`）。`monerod`、`monero-wallet-rpc` 和 `payments` 服务**不会启动**（`profiles: ["payments"]`），不会使用真实钱包或主网（mainnet）。
-> 首次启动时会自动生成本地开发密钥（`.local/dev.env`）、自签名证书（`.local/certs/server.{crt,key}`）、演示账户（`devdemo` / `correcthorsebatterystaple`，含测试余额，其 API 密钥保存在 `.local/demo.env` 中），同时自动接入并启动 `mock-node`（模型 `cordova-tiny-chat` 会立即进入 `available` 状态）。
+> 首次启动时会自动生成本地开发密钥（`.local/dev.env`）、自签名证书（`.local/certs/server.{crt,key}`）、演示账户（`devdemo` / `correcthorsebatterystaple`，含测试余额，其 API 密钥保存在 `.local/demo.env` 中），同时自动接入并启动 `mock-node`（模型 `cordova-chat-small-v1` 会立即进入 `ready` 状态）。
 
 ### Linux / macOS
 ```sh

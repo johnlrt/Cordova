@@ -28,14 +28,14 @@
       "name": "cordova.account.usage.v1",
       "partitions": 12,
       "cleanup_policy": "delete",
-      "retention_ms": 604800000,
+      "retention_ms": 2592000000,
       "compression_type": "zstd"
     },
     {
       "name": "cordova.events.dlq.v1",
       "partitions": 6,
       "cleanup_policy": "delete",
-      "retention_ms": 2592000000,
+      "retention_ms": 604800000,
       "compression_type": "zstd"
     }
   ]

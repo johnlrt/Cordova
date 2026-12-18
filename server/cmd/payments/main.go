@@ -17,6 +17,7 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/johnlrt/deliciouscow/server/internal/types"
 	"github.com/johnlrt/deliciouscow/server/internal/wallet"
 	"github.com/johnlrt/deliciouscow/server/internal/worker"
 )
@@ -110,7 +111,18 @@ func main() {
 	}
 
 	var reconf worker.ReconcileConfig
-	if attFile := strings.TrimSpace(os.Getenv("COLD_ATTESTATION_FILE")); attFile != "" {
+	attFile := strings.TrimSpace(os.Getenv("COLD_ATTESTATION_FILE"))
+	pkHex := strings.TrimSpace(os.Getenv("COLD_ATTESTATION_PUBKEY_HEX"))
+	if !devMode {
+		if attFile == "" {
+			log.Fatal("COLD_ATTESTATION_FILE is required when DEV_MODE=0")
+		}
+		if pkHex == "" {
+			log.Fatal("COLD_ATTESTATION_PUBKEY_HEX is required when DEV_MODE=0")
+		}
+		reconf.RequireColdAttestation = true
+	}
+	if attFile != "" {
 		cleanAtt := filepath.Clean(attFile)
 		raw, rErr := os.ReadFile(cleanAtt) // #nosec G703 -- operator-configured attestation file path from process env
 		if rErr != nil {
@@ -124,12 +136,21 @@ func main() {
 		reconf.ColdAttestationPath = cleanAtt
 		reconf.RequireColdAttestation = true
 	}
-	if pkHex := strings.TrimSpace(os.Getenv("COLD_ATTESTATION_PUBKEY_HEX")); pkHex != "" {
+	if pkHex != "" {
 		pk, decErr := hex.DecodeString(pkHex)
 		if decErr != nil || len(pk) != ed25519.PublicKeySize {
 			log.Fatalf("COLD_ATTESTATION_PUBKEY_HEX must be 32-byte Ed25519 public key")
 		}
 		reconf.ColdPubKey = ed25519.PublicKey(pk)
+	}
+	if rawFee := strings.TrimSpace(os.Getenv("PAYMENTS_ESTIMATED_FEE_PICONERO")); rawFee != "" {
+		feeVal, fErr := types.ParseMoney(rawFee)
+		if fErr != nil || feeVal < 0 || (!devMode && feeVal == 0) {
+			log.Fatalf("invalid PAYMENTS_ESTIMATED_FEE_PICONERO: %q", sanitizeLogVal(rawFee)) // #nosec G706 -- sanitized env value
+		}
+		reconf.EstimatedFeePiconero = feeVal
+	} else if !devMode {
+		reconf.EstimatedFeePiconero = 50_000_000
 	}
 
 	metrics := &observability.Metrics{}

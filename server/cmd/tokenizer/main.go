@@ -101,7 +101,9 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
@@ -120,4 +122,5 @@ func main() {
 		}
 		log.Fatal(err)
 	}
+	<-shutdownDone
 }

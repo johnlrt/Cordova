@@ -3,9 +3,11 @@ package worker_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,6 +205,142 @@ func TestAllocateBatchFeesNoOverflowAndMultiRecipientPayout(t *testing.T) {
 		_, _, balanced := ledger.Reconcile(tx)
 		if !balanced {
 			t.Fatal("ledger reconciliation failed after multi-recipient payout")
+		}
+		return nil
+	})
+}
+
+func TestP16InFlightReconcileLotLifecycleAndReorgInsufficientCashHot(t *testing.T) {
+	now := time.Date(2026, 12, 18, 0, 5, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+	sub1 := "5" + string(make([]byte, 94))
+
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{
+			ID:                        "o1",
+			PayoutAddress:             &sub1,
+			DepositAddress:            "5" + string(make([]byte, 94)),
+			EarningsAvailablePiconero: 10_000_000_000,
+			BalanceUpdatedAt:          now,
+		}
+		tx.Accounts["u1"] = &store.Account{
+			ID:                "u1",
+			AvailablePiconero: 50_000,
+			DepositAddress:    sub1,
+			BalanceUpdatedAt:  now,
+		}
+		tx.EarningLots["lot-1"] = &store.EarningLot{
+			ID:             "lot-1",
+			SettlementID:   "s1",
+			NodeID:         "n1",
+			OwnerAccountID: "o1",
+			AmountPiconero: 10_000_000_000,
+			Status:         "available",
+			MaturesAt:      now.Add(-time.Hour),
+			CreatedAt:      now.Add(-25 * time.Hour),
+		}
+		tx.CashHot = 10_000_050_000
+		return nil
+	})
+	// Seed Ledger entry matching CashHot == o1 + u1 so VerifyLedgerIntegrity passes, or reconcile after deposit check.
+	st2, _ := store.NewMemoryStore("", func() time.Time { return now })
+	_ = st2.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", PayoutAddress: &sub1, BalanceUpdatedAt: now}
+		tx.Accounts["u1"] = &store.Account{ID: "u1", DepositAddress: "7" + string(make([]byte, 94)), BalanceUpdatedAt: now}
+		return nil
+	})
+	_, _ = ledger.ExecDeposit(ctx, st2, "dep-u1", "u1", "tx-confirmed", 500_000, now)
+	_ = store.SaveWalletCursor(ctx, st2, &store.WalletCursor{
+		CumulativeCredits: map[string]types.Money{"tx-confirmed:" + "7" + string(make([]byte, 94)): 500_000},
+		TxHeights:         map[string]uint64{"tx-confirmed:" + "7" + string(make([]byte, 94)): 100},
+	})
+	// RPC reports confirmed 500k + unconfirmed (<10 confs) 250k = 750k balance while ledger CashHot=500k -> dynamic in-flight!
+	inFlightAddr := "7" + string(make([]byte, 94))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "get_balance":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result":  map[string]any{"balance": uint64(750_000), "unlocked_balance": uint64(500_000)},
+			})
+		case "get_transfers":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"in": []wallet.IncomingTransfer{
+						{TxID: "tx-confirmed", Address: inFlightAddr, Amount: 500_000, Confirmations: 12, Height: 100},
+						{TxID: "tx-inflight", Address: inFlightAddr, Amount: 250_000, Confirmations: 2, Height: 105},
+					},
+				},
+			})
+		case "get_height":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{"height": uint64(107)}})
+		}
+	}))
+	defer srv.Close()
+	rpc := wallet.NewMoneroRPCWallet(srv.URL, "stagenet")
+	rep, err := worker.ReconcileWalletAndLedger(ctx, st2, rpc, worker.ReconcileConfig{})
+	if err != nil || !rep.Balanced {
+		t.Fatalf("expected ReconcileWalletAndLedger with unconfirmed 2-conf deposit to balance cleanly, got rep=%+v err=%v", rep, err)
+	}
+
+	// Reorg drop exceeding CashHot closes control:payouts with ErrInsufficientCashHot without losing tx-confirmed cursor.
+	_ = st2.WithLock(func(tx *store.Tx) error {
+		tx.CashHot = 100
+		return nil
+	})
+	srvReorg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "get_height":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{"height": uint64(200)}})
+		case "get_transfers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{}})
+		}
+	}))
+	defer srvReorg.Close()
+	if err := worker.ScanMoneroDepositsWithConfig(ctx, st2, wallet.NewMoneroRPCWallet(srvReorg.URL, "stagenet"), worker.Config{StrictC8: true}); !errors.Is(err, ledger.ErrInsufficientCashHot) {
+		t.Fatalf("expected ErrInsufficientCashHot from ScanMoneroDepositsWithConfig, got %v", err)
+	}
+	if ctl, _ := store.GetControl(ctx, st2, "payouts"); !strings.HasPrefix(ctl, "closed:") {
+		t.Fatalf("expected control:payouts closed on reorg cash_hot shortfall, got %q", ctl)
+	}
+	// Payout EarningLot lifecycle: available -> payout_reserved -> paid.
+	srvPay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "transfer_split":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"tx_hash_list":     []string{"tx-lot-1"},
+					"tx_metadata_list": []string{"meta1"},
+					"fee_list":         []uint64{0},
+					"amount_list":      []uint64{10_000_000_000},
+				},
+			})
+		case "relay_tx":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": map[string]any{"tx_hash": "tx-lot-1"}})
+		}
+	}))
+	defer srvPay.Close()
+	if err := worker.ProcessPayoutsWithConfig(ctx, st, wallet.NewMoneroRPCWallet(srvPay.URL, "stagenet"), worker.Config{BypassBatchWindow: true}); err != nil {
+		t.Fatalf("ProcessPayoutsWithConfig failed: %v", err)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if got := tx.EarningLots["lot-1"].Status; got != "paid" {
+			t.Fatalf("expected lot-1 Status=paid after payout broadcast, got %q", got)
 		}
 		return nil
 	})

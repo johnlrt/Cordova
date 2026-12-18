@@ -3,7 +3,6 @@
 use anyhow::{bail, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,7 +30,7 @@ impl fmt::Debug for NodeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeSettings {
     #[serde(default)]
     pub model_dir: Option<PathBuf>,
@@ -43,6 +42,21 @@ pub struct NodeSettings {
     pub proxy_url: Option<String>,
     #[serde(default = "default_log_level")]
     pub log_level: String,
+}
+
+impl fmt::Debug for NodeSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeSettings")
+            .field("model_dir", &self.model_dir)
+            .field("max_disk_gib", &self.max_disk_gib)
+            .field("max_concurrency", &self.max_concurrency)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
+            .field("log_level", &self.log_level)
+            .finish()
+    }
 }
 
 fn default_disk_gib() -> u64 {
@@ -128,14 +142,31 @@ pub fn default_config_path() -> PathBuf {
     resolve_config_path_with_env(std::env::consts::OS, |k| std::env::var(k).ok())
 }
 
-pub fn default_model_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("CORDOVA_MODEL_DIR") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
+pub fn resolve_model_dir_with_env<F>(os: &str, mut get_env: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(p) = get_env("CORDOVA_MODEL_DIR").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(p);
+    }
+    if os == "windows" {
+        if let Some(local) = get_env("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
+            return PathBuf::from(local).join("cordova-node").join("models");
+        }
+        if let Some(profile) = get_env("USERPROFILE").filter(|s| !s.trim().is_empty()) {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("cordova-node")
+                .join("models");
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = get_env("HOME").unwrap_or_else(|| ".".to_string());
     PathBuf::from(home).join(".cache/cordova-node/models")
+}
+
+pub fn default_model_dir() -> PathBuf {
+    resolve_model_dir_with_env(std::env::consts::OS, |k| std::env::var(k).ok())
 }
 
 pub fn settings_path_for(cfg_path: &Path) -> PathBuf {
@@ -195,8 +226,13 @@ fn write_restricted_file(path: &Path, contents: &str) -> Result<()> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    let _ = fs::remove_file(&tmp);
+    let mut rand_bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rand_bytes);
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cordova");
+    let tmp = path.with_file_name(format!(".{}.tmp-{}", base, hex::encode(rand_bytes)));
     {
         use std::io::Write;
         let mut opts = fs::OpenOptions::new();
@@ -210,7 +246,25 @@ fn write_restricted_file(path: &Path, contents: &str) -> Result<()> {
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    #[cfg(windows)]
+    {
+        if let Ok(user) = std::env::var("USERNAME") {
+            let trimmed = user.trim();
+            if !trimmed.is_empty() {
+                let grant = format!("{trimmed}:(F)");
+                let _ = std::process::Command::new("icacls")
+                    .arg(&tmp)
+                    .arg("/inheritance:r")
+                    .arg("/grant:r")
+                    .arg(&grant)
+                    .output();
+            }
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -288,6 +342,28 @@ pub fn load_config(path: &Path) -> Result<NodeConfig> {
 }
 
 pub fn delete_config(path: &Path) -> Result<()> {
+    let settings = load_settings(path);
+    if let Some(px) = settings.proxy_url.as_deref() {
+        if let Ok(entry) = keyring_entry(&format!("proxy-pass:{}", strip_proxy_password(px))) {
+            let _ = entry.delete_credential();
+        }
+        if let Ok(entry) = keyring_entry(&format!("proxy-pass:{}", px)) {
+            let _ = entry.delete_credential();
+        }
+    }
+    let proxy_fallback = path.with_file_name("proxy-auth.json");
+    if let Ok(raw) = fs::read_to_string(&proxy_fallback) {
+        if let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw) {
+            for k in map.keys() {
+                if let Ok(entry) = keyring_entry(&format!("proxy-pass:{k}")) {
+                    let _ = entry.delete_credential();
+                }
+            }
+        }
+    }
+    if proxy_fallback.exists() {
+        let _ = fs::remove_file(&proxy_fallback);
+    }
     if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(p) = serde_json::from_str::<PersistedConfig>(&raw) {
             if let Ok(entry) = keyring_entry(&format!("node-secret:{}", p.node_id)) {
@@ -369,22 +445,6 @@ pub fn generate_or_load_salt(path: &Path) -> String {
     hex::encode(buf)
 }
 
-pub fn compute_hwid_hash(salt: &str) -> String {
-    let host = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "unknown-host".to_string());
-    let input = format!(
-        "cordova-hwid-v1:{}:{}:{}:{}",
-        salt,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        host
-    );
-    let mut h = Sha256::new();
-    h.update(input.as_bytes());
-    hex::encode(h.finalize())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,9 +460,24 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-value"));
         assert!(dbg.contains("[REDACTED]"));
+        let settings_dbg = format!(
+            "{:?}",
+            NodeSettings {
+                proxy_url: Some("socks5h://alice:s3cr3t@127.0.0.1:9050".into()),
+                ..Default::default()
+            }
+        );
+        assert!(!settings_dbg.contains("s3cr3t"));
+        assert!(settings_dbg.contains("REDACTED"));
         let red = redact_proxy_url("socks5h://alice:s3cr3t@127.0.0.1:9050");
         assert!(!red.contains("alice") && !red.contains("s3cr3t"));
         assert!(red.contains("127.0.0.1:9050"));
+
+        let win_model = resolve_model_dir_with_env("windows", |k| match k {
+            "LOCALAPPDATA" => Some("C:\\Users\\alice\\AppData\\Local".into()),
+            _ => None,
+        });
+        assert!(win_model.to_string_lossy().contains("cordova-node"));
     }
 
     #[test]

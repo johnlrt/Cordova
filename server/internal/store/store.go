@@ -127,6 +127,7 @@ type NodeRecord struct {
 	MaxSlots              int               `json:"max_slots"`
 	Status                string            `json:"status"`
 	LastSeenAt            *time.Time        `json:"last_seen_at,omitempty"`
+	LastBenchmarkAt       *time.Time        `json:"last_benchmark_at,omitempty"`
 	CreatedAt             time.Time         `json:"created_at"`
 	RevokedAt             *time.Time        `json:"revoked_at,omitempty"`
 }

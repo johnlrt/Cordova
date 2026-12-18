@@ -99,28 +99,34 @@ func main() {
 	parallel := flag.Int("parallel", 1, "")
 	cacheReuse := flag.Int("cache-reuse", -1, "")
 	noWebUI := flag.Bool("no-webui", false, "")
+	slots := flag.Bool("slots", false, "")
+	logDisable := flag.Bool("log-disable", false, "")
 	slotSave := flag.String("slot-save-path", "", "")
 	flag.Parse()
 
 	stateDir := os.Getenv("FAKE_LLAMA_STATE_DIR")
 	if stateDir != "" {
-		meta := fmt.Sprintf("pid=%d model=%s ctx=%d parallel=%d cache_reuse=%d no_webui=%v slot_save=%q\n",
-			os.Getpid(), *model, *ctxSize, *parallel, *cacheReuse, *noWebUI, *slotSave)
+		meta := fmt.Sprintf("pid=%d model=%s ctx=%d parallel=%d cache_reuse=%d no_webui=%v slots=%v log_disable=%v slot_save=%q\n",
+			os.Getpid(), *model, *ctxSize, *parallel, *cacheReuse, *noWebUI, *slots, *logDisable, *slotSave)
 		_ = os.WriteFile(filepath.Join(stateDir, "pid-"+strconv.Itoa(os.Getpid())+".meta"), []byte(meta), 0o600)
 	}
-	if *cacheReuse != 0 || !*noWebUI || *slotSave != "" {
+	effectiveKey := os.Getenv("LLAMA_API_KEY")
+	if *cacheReuse != 0 || !*noWebUI || !*slots || !*logDisable || *slotSave != "" || *apiKey != "" || effectiveKey == "" {
 		os.Exit(2)
 	}
 
 	var eraseCalls atomic.Int64
 	mux := http.NewServeMux()
 	auth := func(r *http.Request) bool {
-		return r.Header.Get("Authorization") == "Bearer "+*apiKey
+		return r.Header.Get("Authorization") == "Bearer "+effectiveKey
 	}
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if !auth(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		if dMS, err := strconv.Atoi(os.Getenv("FAKE_LLAMA_HEALTH_DELAY_MS")); err == nil && dMS > 0 {
+			time.Sleep(time.Duration(dMS) * time.Millisecond)
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{\"status\":\"ok\"}"))
@@ -581,5 +587,73 @@ func TestLiveGGUFTokenizerOptional(t *testing.T) {
 	prep, err := mgr.PrepareInput("cordova-chat-small-v1", []tokenizer.ChatMessage{{Role: "user", Content: "Say ok"}})
 	if err != nil || prep.InputTokens < 1 {
 		t.Fatalf("live PrepareInput failed: %+v err=%v", prep, err)
+	}
+}
+
+func TestP2TokenizerEmptySecretRefusalNonHexDevMarkerAndDetachedStartup(t *testing.T) {
+	// 1. Empty secret fails closed in NewHTTPHandler (SEC-L1).
+	devBackend := &tokenizer.DevFallbackBackend{
+		CatalogVer: testCatalogVer,
+		Models:     []string{"cordova-chat-small-v1"},
+	}
+	emptySecSrv := httptest.NewServer(tokenizer.NewHTTPHandler(devBackend, ""))
+	defer emptySecSrv.Close()
+	resp, err := http.Post(emptySecSrv.URL+"/internal/tokenizer/count", "application/json", strings.NewReader(`{}`))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 fail-closed on empty secret, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 2. DevFallbackBackend returns non-hex SHA markers (never valid 64-hex zeros, SEC-L1).
+	prepDev, err := devBackend.Prepare(context.Background(), "cordova-chat-small-v1", testCatalogVer, []tokenizer.ChatMessage{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokenizer.IsSHA256Hex(prepDev.TokenizerSHA256) || tokenizer.IsSHA256Hex(prepDev.TemplateSHA256) {
+		t.Fatalf("expected non-hex markers on DevFallbackBackend, got tok=%q tpl=%q", prepDev.TokenizerSHA256, prepDev.TemplateSHA256)
+	}
+
+	// 3. Respawn child whose startup (>180ms) exceeds OperationDeadline (90ms) still succeeds via detached startupTO (LOG-H11).
+	tmp := t.TempDir()
+	bin := buildFakeLlamaServer(t, tmp)
+	gguf := filepath.Join(tmp, "model.gguf")
+	ggufData := []byte("fake-gguf-data-p2")
+	_ = os.WriteFile(gguf, ggufData, 0o600)
+	h := sha256.Sum256(ggufData)
+	stateDir := filepath.Join(tmp, "state")
+	_ = os.MkdirAll(stateDir, 0o700)
+	t.Setenv("FAKE_LLAMA_STATE_DIR", stateDir)
+
+	mgr, err := tokenizer.NewLlamaTokenizerManager(context.Background(), tokenizer.ManagerConfig{
+		LlamaBin:          bin,
+		CatalogVersion:    testCatalogVer,
+		StartupTimeout:    3 * time.Second,
+		OperationDeadline: 90 * time.Millisecond,
+		Models: []tokenizer.ManagedModelSpec{{
+			ModelID:         "cordova-chat-small-v1",
+			GGUFPath:        gguf,
+			ArtifactSHA256:  hex.EncodeToString(h[:]),
+			TokenizerSHA256: testTokSHA,
+			TemplateSHA256:  testTplSHA,
+			ContextTokens:   8192,
+			AddBOS:          true,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Kill child cleanly via fail-next-erase so next call must respawn it.
+	_ = os.WriteFile(filepath.Join(stateDir, "fail-next-erase"), []byte("1"), 0o600)
+	if _, err := mgr.Count(context.Background(), "cordova-chat-small-v1", testCatalogVer, "hello"); err == nil {
+		t.Fatal("expected erase failure to restart child")
+	}
+	// Keep health delay > 90ms opTO during respawn on next Count call!
+	t.Setenv("FAKE_LLAMA_HEALTH_DELAY_MS", "180")
+	res, err := mgr.Count(context.Background(), "cordova-chat-small-v1", testCatalogVer, "hello")
+	t.Setenv("FAKE_LLAMA_HEALTH_DELAY_MS", "0")
+	if err != nil || res < 1 {
+		t.Fatalf("expected recovery with detached StartupTimeout (>90ms opTO), got res=%d err=%v", res, err)
 	}
 }

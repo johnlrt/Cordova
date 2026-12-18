@@ -241,3 +241,65 @@ func TestStartupRecoveryPreservesQuarantinedNode(t *testing.T) {
 		return nil
 	})
 }
+
+func TestP16RecoveryModelSlotsSettledChargeAndDualLatch(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now()
+	day := now.UTC().Format("2006-01-02")
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "u1", BalanceUpdatedAt: now}
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", BalanceUpdatedAt: now}
+		tx.Nodes["n1"] = &store.NodeRecord{
+			ID: "n1", OwnerAccountID: "o1", Status: "online", ActiveSlots: 1, MaxSlots: 2, CreatedAt: now,
+			Models: []types.NodeModel{
+				{ModelID: "m1", State: "loaded", ActiveSlots: 1, MaxSlots: 2},
+				{ModelID: "m2", State: "loading", ActiveSlots: 0, MaxSlots: 1},
+			},
+		}
+		tx.Usage = append(tx.Usage, store.UsageRecord{
+			RequestID: "req-set-rec", AccountID: "u1", ModelID: "m1", Status: "recovering", CreatedAt: now,
+		})
+		return nil
+	})
+	_, _ = ledger.ExecDeposit(ctx, st, "dep-r", "u1", "tx1", 50_000, now)
+	_, _ = ledger.ExecReserve(ctx, st, "reserve:req-set-rec:1", "u1", "", "req-set-rec", "att1", 10_000, now)
+	_, _ = ledger.ExecSettle(ctx, st, "settle:req-set-rec", "u1", "o1", "", day, "req-set-rec", "att1", 10_000, 4_000, 3_200, now)
+	_ = store.TrackActiveRequest(ctx, st, &store.ActiveRequest{
+		RequestID: "req-set-rec", AttemptID: "att1", AccountID: "u1", SpendDay: day, ReservedPiconero: 10_000, ReserveOpID: "reserve:req-set-rec:1", CreatedAt: now,
+	})
+
+	rep, err := recovery.RunStartupRecovery(ctx, st, nil)
+	if err != nil || rep.AlreadySettled != 1 {
+		t.Fatalf("expected AlreadySettled=1, got rep=%+v err=%v", rep, err)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		n := tx.Nodes["n1"]
+		if n.Models[0].ActiveSlots != 0 || n.Models[1].State != "on_disk" {
+			t.Fatalf("expected model ActiveSlots=0 and loading->on_disk, got %+v", n.Models)
+		}
+		u := tx.Usage[0]
+		if u.Status != "settled" || u.ChargedPiconero == nil || *u.ChargedPiconero != 4_000 {
+			t.Fatalf("expected settled Usage with ChargedPiconero=4000, got status=%q charged=%v", u.Status, u.ChargedPiconero)
+		}
+		return nil
+	})
+
+	// Tampered ledger must close BOTH control:billing AND control:payouts.
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Ledger[0].EntryHash = ""
+		return nil
+	})
+	if _, err := recovery.RunStartupRecovery(ctx, st, nil); err == nil {
+		t.Fatal("expected integrity failure on tampered ledger")
+	}
+	if cb, _ := store.GetControl(ctx, st, "billing"); cb != "closed:integrity_failure" {
+		t.Fatalf("expected control:billing closed, got %q", cb)
+	}
+	if cp, _ := store.GetControl(ctx, st, "payouts"); cp != "closed:integrity_failure" {
+		t.Fatalf("expected control:payouts closed, got %q", cp)
+	}
+}

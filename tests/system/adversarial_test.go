@@ -135,9 +135,9 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 	}
 
 	// T01: Adversarial node claim inflation triggers T01 quarantine cleanly on completion
-	code, _, _ := doChatCompletion(t, baseURL, key1, false, "short prompt")
+	code, body, _ := doChatCompletion(t, baseURL, key1, false, "short prompt")
 	if code != http.StatusOK {
-		t.Fatalf("expected completion 200 before checking T01 quarantine, got %d", code)
+		t.Fatalf("expected completion 200 before checking T01 quarantine, got %d body=%s", code, body)
 	}
 	var nView struct {
 		Status string `json:"status"`

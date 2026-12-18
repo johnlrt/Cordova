@@ -433,3 +433,43 @@ func TestSettleForDayDoesNotClobberNextDaySpend(t *testing.T) {
 		return nil
 	})
 }
+
+func TestP16PriceVersionReorgCashHotAndReconcileOverflow(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "u1", BalanceUpdatedAt: now}
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", BalanceUpdatedAt: now}
+		return nil
+	})
+	if _, err := ledger.ExecDeposit(ctx, st, "dep-p16", "u1", "tx1", 10_000, now); err != nil {
+		t.Fatal(err)
+	}
+	// Reserve & settle with explicit PriceVersion (LOG-L1).
+	if _, err := ledger.ExecReserveWithPrice(ctx, st, "res-p16", "u1", "", "req-p16", "att1", "price-v2", 4_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.ExecSettleWithPrice(ctx, st, "set-p16", "u1", "o1", "", "2026-12-18", "req-p16", "att1", "price-v2", 4_000, 1_000, 800, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if n := len(tx.Ledger); n < 3 || tx.Ledger[1].PriceVersion == nil || *tx.Ledger[1].PriceVersion != "price-v2" || tx.Ledger[2].PriceVersion == nil || *tx.Ledger[2].PriceVersion != "price-v2" {
+			t.Fatalf("expected PriceVersion=price-v2 on reserve & settle entries, got %+v", tx.Ledger)
+		}
+		return nil
+	})
+	if err := ledger.VerifyLedgerIntegrity(ctx, st); err != nil {
+		t.Fatalf("VerifyLedgerIntegrity with PriceVersion failed: %v", err)
+	}
+
+	// Drain CashHot below reversal depositD -> must return ErrInsufficientCashHot (LOG-H3).
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.CashHot = 500
+		return nil
+	})
+	if _, _, err := ledger.ExecReorgReversal(ctx, st, "reorg-p16", "u1", "tx1", 2_000, now); !errors.Is(err, ledger.ErrInsufficientCashHot) {
+		t.Fatalf("expected ErrInsufficientCashHot when CashHot < depositD, got %v", err)
+	}
+}

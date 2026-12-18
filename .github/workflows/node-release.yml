@@ -18,26 +18,36 @@ jobs:
             os: linux
             ext: tar.gz
             bin: cordova-node
+            llama_bin: llama-server
+            native_test: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             os: linux
             ext: tar.gz
             bin: cordova-node
+            llama_bin: llama-server
+            native_test: true
           - target: x86_64-pc-windows-msvc
             runner: windows-2022
             os: windows
             ext: zip
             bin: cordova-node.exe
+            llama_bin: llama-server.exe
+            native_test: true
           - target: x86_64-apple-darwin
             runner: macos-14
             os: macos
             ext: tar.gz
             bin: cordova-node
+            llama_bin: llama-server
+            native_test: false
           - target: aarch64-apple-darwin
             runner: macos-14
             os: macos
             ext: tar.gz
             bin: cordova-node
+            llama_bin: llama-server
+            native_test: true
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -48,22 +58,57 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         shell: bash
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - name: Verify pinned llama.cpp commit from contracts/versions.lock.json
+      - name: Verify and build pinned llama-server from contracts/versions.lock.json
         shell: bash
         run: |
-          python3 -c 'import json; d=json.load(open("contracts/versions.lock.json")); assert d["inference_runtime"]["commit"]=="5dbb191752a217f1269217fbaa3cb71b811da5d8"'
+          LLAMA_COMMIT="$(python3 -c 'import json; d=json.load(open("contracts/versions.lock.json")); c=d["inference_runtime"]["commit"]; assert c=="5dbb191752a217f1269217fbaa3cb71b811da5d8"; print(c)')"
+          git clone --filter=blob:none --no-checkout https://github.com/ggml-org/llama.cpp.git llama-src
+          git -C llama-src fetch --depth=1 origin "$LLAMA_COMMIT"
+          git -C llama-src checkout --detach "$LLAMA_COMMIT"
+          test "$(git -C llama-src rev-parse HEAD)" = "$LLAMA_COMMIT"
+          CMAKE_ARGS=(
+            -S llama-src
+            -B llama-build
+            -DCMAKE_BUILD_TYPE=Release
+            -DLLAMA_BUILD_SERVER=ON
+            -DLLAMA_BUILD_TESTS=OFF
+            -DLLAMA_BUILD_EXAMPLES=OFF
+            -DLLAMA_CURL=OFF
+            -DGGML_NATIVE=OFF
+            -DBUILD_SHARED_LIBS=OFF
+          )
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            CMAKE_ARGS+=(-DCMAKE_OSX_ARCHITECTURES=x86_64)
+          elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            CMAKE_ARGS+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON)
+          fi
+          cmake "${CMAKE_ARGS[@]}"
+          cmake --build llama-build --target llama-server --config Release -j 4
+          mkdir -p llama-staged
+          BIN_FOUND="$(find llama-build/bin -type f -name "${{ matrix.llama_bin }}" | head -n 1)"
+          test -n "$BIN_FOUND"
+          cp "$BIN_FOUND" "llama-staged/${{ matrix.llama_bin }}"
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            BIN_DIR="$(dirname "$BIN_FOUND")"
+            find "$BIN_DIR" -maxdepth 1 -type f -name '*.dll' -exec cp {} llama-staged/ \;
+          fi
       - name: Build cordova-node release binary + smoke test
         shell: bash
         run: |
           cd node
           cargo build --release --locked --target "${{ matrix.target }}" -p cordova-node
-          cargo test --locked -p cordova-node-protocol -p cordova-node-credentials -p cordova-node-proxy
+          if [ "${{ matrix.native_test }}" = "true" ]; then
+            cargo test --locked --target "${{ matrix.target }}" -p cordova-node-protocol -p cordova-node-credentials -p cordova-node-proxy
+          else
+            cargo test --locked --target "${{ matrix.target }}" --no-run -p cordova-node-protocol -p cordova-node-credentials -p cordova-node-proxy
+          fi
       - name: Package target archive
         shell: bash
         run: |
           STAGE="stage-${{ matrix.target }}"
           mkdir -p "$STAGE" dist
           cp "node/target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
+          cp -R llama-staged/. "$STAGE/"
           cp infra/release/verify-artifact.sh infra/release/verify-artifact.ps1 infra/release/node-matrix.json contracts/versions.lock.json "$STAGE/"
           cp README.md docs/node-setup.md "$STAGE/"
           ARCHIVE="cordova-node-${{ matrix.target }}.${{ matrix.ext }}"

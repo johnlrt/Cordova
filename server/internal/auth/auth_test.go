@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
+	"golang.org/x/crypto/scrypt"
 )
 
 func TestPasswordAndRecoveryAndTOTPAndJWT(t *testing.T) {
@@ -182,5 +183,54 @@ func TestArgonConcurrencySemaphoreSaturation(t *testing.T) {
 	ok, err := auth.VerifyPasswordCtx(context.Background(), "correcthorsebatterystaple", h)
 	if err != nil || !ok {
 		t.Fatalf("expected verify after slot release, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestScryptSlotLimitAndRejectEmptyNodeJWTClaims(t *testing.T) {
+	// 1. Legacy scrypt hashes must respect the Argon concurrency slot guard.
+	salt := []byte("0123456789abcdef")
+	dk, err := scrypt.Key([]byte("correcthorsebatterystaple"), salt, 32768, 8, 1, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyHash := hex.EncodeToString(salt) + ":" + hex.EncodeToString(dk)
+
+	releases := make([]func(), 0, auth.DefaultArgonMaxConcurrent)
+	for i := 0; i < auth.DefaultArgonMaxConcurrent; i++ {
+		rel, err := auth.AcquireArgonSlot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		releases = append(releases, rel)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = auth.VerifyPasswordCtx(shortCtx, "correcthorsebatterystaple", legacyHash)
+	for _, rel := range releases {
+		rel()
+	}
+	if !errors.Is(err, auth.ErrPasswordHashBusy) {
+		t.Fatalf("expected ErrPasswordHashBusy on saturated scrypt check, got %v", err)
+	}
+	ok, err := auth.VerifyPasswordCtx(context.Background(), "correcthorsebatterystaple", legacyHash)
+	if err != nil || !ok {
+		t.Fatalf("expected scrypt verify after slot release, ok=%v err=%v", ok, err)
+	}
+
+	// 2. VerifyNodeJWT must reject empty Sub or empty JTI.
+	cfg, err := auth.NewConfig("pepper-secret-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if tokEmptySub, _, err := cfg.MintNodeJWT("", 1, "jti-1", now); err == nil {
+		if _, vErr := cfg.VerifyNodeJWT(tokEmptySub, now); vErr == nil {
+			t.Fatal("expected VerifyNodeJWT to reject empty sub")
+		}
+	}
+	if tokEmptyJTI, _, err := cfg.MintNodeJWT("node-1", 1, "", now); err == nil {
+		if _, vErr := cfg.VerifyNodeJWT(tokEmptyJTI, now); vErr == nil {
+			t.Fatal("expected VerifyNodeJWT to reject empty jti")
+		}
 	}
 }

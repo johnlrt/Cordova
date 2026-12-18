@@ -99,28 +99,32 @@ func QuarantineAndHoldNode(
 	// Cancel unrelayed queued payouts atomically first so payout_reserved -> earnings_available
 	for _, qp := range cancelQueue {
 		opID := fmt.Sprintf("hold-cancel-payout:%s:%s", nodeID, qp.ID)
-		applied, err := ledger.ExecCancelPayoutReserve(ctx, st, opID, ownerID, qp.ID, qp.Amount, now)
+		_, err := ledger.ExecCancelPayoutReserve(ctx, st, opID, ownerID, qp.ID, qp.Amount, now)
 		if err != nil {
 			return nil, err
 		}
-		if applied {
+		cancelledNow := false
+		if uErr := st.WithLock(func(tx *store.Tx) error {
+			for i := range tx.Payouts {
+				if tx.Payouts[i].ID == qp.ID && tx.Payouts[i].Status == "queued" {
+					tx.Payouts[i].Status = "cancelled"
+					tx.Payouts[i].HoldReason = &reason
+					tx.Payouts[i].UpdatedAt = now
+					cancelledNow = true
+				}
+			}
+			for _, lot := range tx.EarningLots {
+				if lot.OwnerAccountID == ownerID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
+					lot.Status = "available"
+					lot.PayoutID = ""
+				}
+			}
+			return nil
+		}); uErr != nil {
+			return nil, uErr
+		}
+		if cancelledNow {
 			sum.CancelledQueuedPayouts++
-			_ = st.WithLock(func(tx *store.Tx) error {
-				for i := range tx.Payouts {
-					if tx.Payouts[i].ID == qp.ID {
-						tx.Payouts[i].Status = "cancelled"
-						tx.Payouts[i].HoldReason = &reason
-						tx.Payouts[i].UpdatedAt = now
-					}
-				}
-				for _, lot := range tx.EarningLots {
-					if lot.OwnerAccountID == ownerID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
-						lot.Status = "available"
-						lot.PayoutID = ""
-					}
-				}
-				return nil
-			})
 		}
 	}
 

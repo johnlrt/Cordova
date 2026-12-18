@@ -4,6 +4,7 @@
 	import { generateQrMatrix, qrSvgPath } from '$lib/domain/qr';
 	import { formatUTC, formatXMR } from '$lib/format';
 	import { connectLive } from '$lib/live';
+	import { createDebouncedReloader } from '$lib/live/debounce';
 	import { sessionStore } from '$lib/state/session.svelte';
 	import type { Balance, Deposit, DepositAddress, LedgerView } from '$lib/types';
 
@@ -57,14 +58,15 @@
 		}
 	}
 
+	const reloader = createDebouncedReloader((signal) => load(signal), 250);
+
 	onMount(() => {
-		const ctrl = new AbortController();
-		void load(ctrl.signal);
+		reloader.runNow();
 		const stopLive = connectLive((topic) => {
-			if (topic === 'billing') void load();
+			if (topic === 'billing') reloader.schedule();
 		});
 		return () => {
-			ctrl.abort();
+			reloader.dispose();
 			stopLive();
 		};
 	});

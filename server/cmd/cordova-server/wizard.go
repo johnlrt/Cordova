@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -160,31 +162,48 @@ func baseExeDir() string {
 	return filepath.Dir(exe)
 }
 
-func promptLine(r *bufio.Reader, prompt string) string {
+func promptLine(r *bufio.Reader, prompt string) (string, error) {
 	fmt.Print(prompt)
-	line, _ := r.ReadString('\n')
-	return strings.TrimSpace(line)
+	line, err := r.ReadString('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) && strings.TrimSpace(line) != "" {
+			return strings.TrimSpace(line), nil
+		}
+		if errors.Is(err, io.EOF) {
+			return "", errors.New("input stream closed (EOF)")
+		}
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
 }
 
 func runInteractiveServerWizard() (wizardOverrides, error) {
-	r := bufio.NewReader(os.Stdin)
+	return runInteractiveServerWizardWithReader(bufio.NewReader(os.Stdin), baseExeDir())
+}
+
+func runInteractiveServerWizardWithReader(r *bufio.Reader, dir string) (wizardOverrides, error) {
 	detectedIP := detectLANIP()
 
 	fmt.Println("============================================================")
-	fmt.Println("  CORDOVA — ПК-1 (СЕРВЕР) — ПРОСТОЙ ЗАПУСК")
+	fmt.Println("  CORDOVA CONTROL PLANE - INTERACTIVE DEV WIZARD")
 	fmt.Println("============================================================")
-	fmt.Println("Этот сервер принимает запросы от ПК-3 и соединяет с ПК-2.")
-	fmt.Println("Docker, Redis, Kafka и реальная криптовалюта НЕ нужны.")
+	fmt.Println("This dev mode uses in-memory storage and MockWallet (no Redis/Kafka/XMR).")
 	fmt.Println()
 
-	ip := promptLine(r, fmt.Sprintf("1) IP этого ПК для сети [Enter = %s]: ", detectedIP))
+	ip, err := promptLine(r, fmt.Sprintf("1) Listen/public IP [Enter = %s]: ", detectedIP))
+	if err != nil {
+		return wizardOverrides{}, err
+	}
 	if ip == "" {
 		ip = detectedIP
 	}
 
 	port := 8443
 	for {
-		rawPort := promptLine(r, "2) Порт сервера [Enter = 8443]: ")
+		rawPort, err := promptLine(r, "2) Server port [Enter = 8443]: ")
+		if err != nil {
+			return wizardOverrides{}, err
+		}
 		if rawPort == "" {
 			break
 		}
@@ -193,31 +212,34 @@ func runInteractiveServerWizard() (wizardOverrides, error) {
 			port = p
 			break
 		}
-		fmt.Println("   [!] Введите число от 1 до 65535 (или просто нажмите Enter для 8443).")
+		fmt.Println("   [!] Enter a port number between 1 and 65535 (or press Enter for 8443).")
 	}
 
 	if runtime.GOOS == "windows" {
-		ans := strings.ToLower(promptLine(r, fmt.Sprintf("3) Открыть порт %d в брандмауэре Windows? [y/N] (появится окно прав Администратора; нужно 1 раз): ", port)))
-		if ans == "y" || ans == "yes" || ans == "д" || ans == "да" {
+		ansRaw, err := promptLine(r, fmt.Sprintf("3) Open TCP port %d in Windows Firewall? [y/N]: ", port))
+		if err != nil {
+			return wizardOverrides{}, err
+		}
+		ans := strings.ToLower(ansRaw)
+		if ans == "y" || ans == "yes" {
 			if err := tryOpenFirewallPort(port); err != nil {
-				fmt.Printf("   [!] Не удалось автоматически открыть порт (%v). При проблемах с сетью откройте TCP порт %d вручную.\n", err, port)
+				fmt.Printf("   [!] Failed to add firewall rule (%v). Open TCP port %d manually if needed.\n", err, port)
 			} else {
-				fmt.Printf("   [OK] Правило брандмауэра для порта %d добавлено.\n", port)
+				fmt.Printf("   [OK] Firewall rule added for port %d.\n", port)
 			}
 		}
 	}
 
-	dir := baseExeDir()
 	keysPath := filepath.Join(dir, ".dev-keys.json")
 	snapPath := filepath.Join(dir, ".local-state.json")
 	pepper, masterKey, jwtPrivKey, created, err := loadOrCreateDevKeys(keysPath)
 	if err != nil {
-		return wizardOverrides{}, fmt.Errorf("не удалось сохранить dev-ключи в %s: %w", keysPath, err)
+		return wizardOverrides{}, fmt.Errorf("failed to persist dev keys at %s: %w", keysPath, err)
 	}
 	if created {
-		fmt.Printf("[OK] Созданы постоянные dev-ключи: %s\n", keysPath)
+		fmt.Printf("[OK] Generated dev keys: %s\n", keysPath)
 	} else {
-		fmt.Printf("[OK] Загружены сохранённые dev-ключи: %s\n", keysPath)
+		fmt.Printf("[OK] Loaded existing dev keys: %s\n", keysPath)
 	}
 
 	origin := fmt.Sprintf("http://%s:%d", ip, port)
@@ -228,10 +250,9 @@ func runInteractiveServerWizard() (wizardOverrides, error) {
 
 	fmt.Println()
 	fmt.Println("============================================================")
-	fmt.Println("  СЕРВЕР ГОТОВ К РАБОТЕ!")
-	fmt.Printf("  Адрес для ПК-2 и ПК-3:  %s\n", origin)
-	fmt.Println("  Не закрывайте это окно, пока идёт проверка.")
-	fmt.Println("  Для остановки нажмите Ctrl+C.")
+	fmt.Println("  DEV SERVER READY")
+	fmt.Printf("  Origin:  %s\n", origin)
+	fmt.Println("  Press Ctrl+C to stop.")
 	fmt.Println("============================================================")
 	fmt.Println()
 
@@ -247,9 +268,9 @@ func runInteractiveServerWizard() (wizardOverrides, error) {
 }
 
 func waitEnterOnExit(interactive bool) {
-	if !interactive {
+	if !interactive || !isStdinTerminal() {
 		return
 	}
-	fmt.Print("\nНажмите Enter, чтобы закрыть окно...")
+	fmt.Print("\nPress Enter to exit...")
 	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 }

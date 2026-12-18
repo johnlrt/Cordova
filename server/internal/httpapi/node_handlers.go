@@ -15,12 +15,14 @@ import (
 )
 
 func (s *Server) serverOrigin(r *http.Request) string {
-	if s.PublicOrigin != "" {
+	if s.PublicOrigin != "" && (s.DevMode || strings.HasPrefix(strings.ToLower(s.PublicOrigin), "https://")) {
 		return s.PublicOrigin
 	}
 	scheme := "https"
-	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
-		scheme = "http"
+	if !s.isHTTPSRequest(r) {
+		if s.DevMode {
+			scheme = "http"
+		}
 	}
 	return scheme + "://" + r.Host
 }
@@ -90,7 +92,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	for _, n := range rawNodes {
 		out = append(out, s.toNodeDTO(n))
 	}
-	page, ok := paginateSlice(w, r, out, func(n types.Node) string { return n.ID })
+	page, ok := paginateWithKey(w, r, s.cursorHMACKey(), out, func(n types.Node) string { return n.ID })
 	if !ok {
 		return
 	}
@@ -303,10 +305,19 @@ func (s *Server) handlePollEnrollmentToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	dch := auth.SHA256Hex(req.DeviceCode)
+	if s.Limits != nil {
+		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
+		if err := s.Limits.CheckEnrollmentTokenRate(r.Context(), srcHash, dch); err != nil {
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, r, contracts.ErrCodeRateLimited, "too many enrollment poll requests", nil)
+			return
+		}
+	}
 	now := s.Store.Now()
 	var nodeID, nodeSecretEnc string
 	var status string
-	if err := s.Store.WithLock(func(tx *store.Tx) error {
+	var needsWipe bool
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		eid, ok := tx.DeviceCodeIdx[dch]
 		if !ok {
 			status = "not_found"
@@ -322,7 +333,7 @@ func (s *Server) handlePollEnrollmentToken(w http.ResponseWriter, r *http.Reques
 			return nil
 		}
 		if enr.TokenReadUntil != nil && now.After(*enr.TokenReadUntil) {
-			enr.NodeSecretEnc = nil
+			needsWipe = enr.NodeSecretEnc != nil
 			status = "not_found"
 			return nil
 		}
@@ -337,6 +348,17 @@ func (s *Server) handlePollEnrollmentToken(w http.ResponseWriter, r *http.Reques
 	}); err != nil {
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
+	}
+	if needsWipe {
+		_ = s.Store.WithLock(func(tx *store.Tx) error {
+			if eid, ok := tx.DeviceCodeIdx[dch]; ok {
+				if enr := tx.Enrollments[eid]; enr != nil && enr.TokenReadUntil != nil && now.After(*enr.TokenReadUntil) {
+					enr.NodeSecretEnc = nil
+					delete(tx.DeviceCodeIdx, dch)
+				}
+			}
+			return nil
+		})
 	}
 	switch status {
 	case "pending":

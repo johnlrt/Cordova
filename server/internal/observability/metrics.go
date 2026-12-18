@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -79,36 +80,6 @@ func (m *Metrics) RefreshFromStore(ctx context.Context, st store.Store) {
 		m.ReservationsActive.Store(int64(len(reqs)))
 	}
 
-	var onlineNodes, activeLeases, queued, prepared, unknown, ledgerCount int64
-	_ = st.WithReadLock(func(tx *store.Tx) error {
-		for _, n := range tx.Nodes {
-			if n == nil || n.RevokedAt != nil {
-				continue
-			}
-			if n.Status == "online" {
-				onlineNodes++
-			}
-			activeLeases += int64(n.ActiveSlots)
-		}
-		for _, p := range tx.Payouts {
-			switch p.Status {
-			case "queued":
-				queued++
-			case "prepared":
-				prepared++
-			case "unknown", "uncertain":
-				unknown++
-			}
-		}
-		ledgerCount = int64(len(tx.Ledger))
-		return nil
-	})
-	m.ActiveNodes.Store(onlineNodes)
-	m.LeasesActive.Store(activeLeases)
-	m.PayoutsQueued.Store(queued)
-	m.PayoutsPrepared.Store(prepared)
-	m.PayoutsUnknown.Store(unknown)
-
 	if rs, ok := st.(*store.RedisStore); ok && rs != nil {
 		rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -117,11 +88,87 @@ func (m *Metrics) RefreshFromStore(ctx context.Context, st store.Store) {
 		}
 		var outboxTotal int64
 		for _, s := range []string{"outbox:node", "outbox:usage", "outbox:financial"} {
-			if n, err := rs.Client().XLen(rCtx, rs.KeyPrefix()+s).Result(); err == nil {
+			sk := rs.KeyPrefix() + s
+			groups, gErr := rs.Client().XInfoGroups(rCtx, sk).Result()
+			if gErr == nil && len(groups) > 0 {
+				var streamLag int64
+				hasLag := false
+				for _, g := range groups {
+					l := g.Pending
+					if g.Lag >= 0 {
+						l += g.Lag
+						hasLag = true
+					}
+					if l > streamLag {
+						streamLag = l
+					}
+				}
+				if hasLag {
+					outboxTotal += streamLag
+					continue
+				}
+			}
+			if n, err := rs.Client().XLen(rCtx, sk).Result(); err == nil {
 				outboxTotal += n
 			}
 		}
 		m.OutboxLag.Store(outboxTotal)
+
+		var onlineNodes, activeLeases int64
+		if nodeIDs, err := rs.Client().SMembers(rCtx, rs.KeyPrefix()+"nodes:idx").Result(); err == nil && len(nodeIDs) > 0 {
+			keys := make([]string, len(nodeIDs))
+			for i, id := range nodeIDs {
+				keys[i] = rs.KeyPrefix() + "node:" + id
+			}
+			if vals, mErr := rs.Client().MGet(rCtx, keys...).Result(); mErr == nil {
+				for _, v := range vals {
+					raw, _ := v.(string)
+					if raw == "" {
+						continue
+					}
+					var nr store.NodeRecord
+					if json.Unmarshal([]byte(raw), &nr) == nil && nr.RevokedAt == nil {
+						if nr.Status == "online" {
+							onlineNodes++
+						}
+						activeLeases += int64(nr.ActiveSlots)
+					}
+				}
+			}
+		}
+		m.ActiveNodes.Store(onlineNodes)
+		m.LeasesActive.Store(activeLeases)
+
+		var queued, prepared, unknown int64
+		if payIDs, err := rs.Client().LRange(rCtx, rs.KeyPrefix()+"payouts:idx", 0, -1).Result(); err == nil && len(payIDs) > 0 {
+			keys := make([]string, len(payIDs))
+			for i, id := range payIDs {
+				keys[i] = rs.KeyPrefix() + "payout:" + id
+			}
+			if vals, mErr := rs.Client().MGet(rCtx, keys...).Result(); mErr == nil {
+				for _, v := range vals {
+					raw, _ := v.(string)
+					if raw == "" {
+						continue
+					}
+					var pr store.PayoutRecord
+					if json.Unmarshal([]byte(raw), &pr) == nil {
+						switch pr.Status {
+						case "queued":
+							queued++
+						case "prepared":
+							prepared++
+						case "unknown", "uncertain":
+							unknown++
+						}
+					}
+				}
+			}
+		}
+		m.PayoutsQueued.Store(queued)
+		m.PayoutsPrepared.Store(prepared)
+		m.PayoutsUnknown.Store(unknown)
+
 		if tsStr, err := rs.Client().Get(rCtx, rs.KeyPrefix()+"backup:last_ok_unix").Result(); err == nil {
 			if ts, pErr := strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64); pErr == nil && ts > 0 {
 				if age := st.Now().Unix() - ts; age >= 0 {
@@ -130,6 +177,35 @@ func (m *Metrics) RefreshFromStore(ctx context.Context, st store.Store) {
 			}
 		}
 	} else {
+		var onlineNodes, activeLeases, queued, prepared, unknown, ledgerCount int64
+		_ = st.WithReadLock(func(tx *store.Tx) error {
+			for _, n := range tx.Nodes {
+				if n == nil || n.RevokedAt != nil {
+					continue
+				}
+				if n.Status == "online" {
+					onlineNodes++
+				}
+				activeLeases += int64(n.ActiveSlots)
+			}
+			for _, p := range tx.Payouts {
+				switch p.Status {
+				case "queued":
+					queued++
+				case "prepared":
+					prepared++
+				case "unknown", "uncertain":
+					unknown++
+				}
+			}
+			ledgerCount = int64(len(tx.Ledger))
+			return nil
+		})
+		m.ActiveNodes.Store(onlineNodes)
+		m.LeasesActive.Store(activeLeases)
+		m.PayoutsQueued.Store(queued)
+		m.PayoutsPrepared.Store(prepared)
+		m.PayoutsUnknown.Store(unknown)
 		m.LedgerEntries.Store(ledgerCount)
 	}
 

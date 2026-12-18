@@ -70,16 +70,23 @@ run_restic_restore() {
     restic "$@"
     return
   fi
+  local restic_out_host="$restic_out"
+  if command -v cygpath >/dev/null 2>&1; then
+    restic_out_host="$(cygpath -m "$restic_out_host")"
+  fi
   local -a docker_args=(
     run --rm
     --user "$(id -u):$(id -g)"
     -e HOME=/tmp
     -e RESTIC_CACHE_DIR=/tmp/restic-cache
-    -v "$restic_out:/restore:rw"
+    -v "$restic_out_host:/restore:rw"
   )
   if [[ "$RESTIC_REPOSITORY" != *:* ]]; then
     local repo_abs
     repo_abs="$(cd "$RESTIC_REPOSITORY" && pwd)"
+    if command -v cygpath >/dev/null 2>&1; then
+      repo_abs="$(cygpath -m "$repo_abs")"
+    fi
     docker_args+=(-v "$repo_abs:/repo:rw" -e "RESTIC_REPOSITORY=/repo")
   else
     docker_args+=(-e "RESTIC_REPOSITORY=$RESTIC_REPOSITORY")
@@ -87,18 +94,27 @@ run_restic_restore() {
   if [ -n "${RESTIC_PASSWORD_FILE:-}" ] && [ -f "$RESTIC_PASSWORD_FILE" ]; then
     local pass_abs
     pass_abs="$(cd "$(dirname "$RESTIC_PASSWORD_FILE")" && pwd)/$(basename "$RESTIC_PASSWORD_FILE")"
+    if command -v cygpath >/dev/null 2>&1; then
+      pass_abs="$(cygpath -m "$pass_abs")"
+    fi
     docker_args+=(-v "$pass_abs:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
   else
-    local rp
+    local rp pass_host
     rp="$(resolve_backup_passphrase)"
-    docker_args+=(-e "RESTIC_PASSWORD=$rp")
+    printf '%s' "$rp" > "$WORK_DIR/restic-pass"
+    chmod 600 "$WORK_DIR/restic-pass"
+    pass_host="$WORK_DIR/restic-pass"
+    if command -v cygpath >/dev/null 2>&1; then
+      pass_host="$(cygpath -m "$pass_host")"
+    fi
+    docker_args+=(-v "$pass_host:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
   fi
   for env_key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REST_USERNAME RESTIC_REST_PASSWORD; do
     if [ -n "${!env_key:-}" ]; then
-      docker_args+=(-e "$env_key=${!env_key}")
+      docker_args+=(-e "$env_key")
     fi
   done
-  docker "${docker_args[@]}" "$RESTIC_IMAGE" "$@"
+  MSYS_NO_PATHCONV=1 docker "${docker_args[@]}" "$RESTIC_IMAGE" "$@"
 }
 
 if [[ "$SNAP_INPUT" == restic:* ]]; then

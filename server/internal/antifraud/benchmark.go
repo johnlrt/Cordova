@@ -13,6 +13,7 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
 
 const (
@@ -21,6 +22,7 @@ const (
 	MinVerifiedTPS        = 2.0
 	MaxVerifiedFirstTok   = 30 * time.Second
 	CapacityHeadroomRatio = 0.80 // 20% memory headroom per C6
+	MaxVerifiedCapBytes   = uint64(24) << 30
 )
 
 var (
@@ -86,6 +88,30 @@ func NewChallenge(nodeID, modelID, catalogVer string, requiredConcurrency int, l
 	}
 }
 
+func (b *BenchmarkTracker) EvaluateBenchmark(ctx context.Context, in ws.BenchmarkEvalInput) (*ws.BenchmarkEvalOutcome, error) {
+	ch := BenchmarkChallenge{
+		BenchmarkID:         in.BenchmarkID,
+		Version:             BenchmarkVersion,
+		NodeID:              in.NodeID,
+		ModelID:             in.ModelID,
+		CatalogVersion:      in.CatalogVersion,
+		MaxTokens:           BenchmarkMaxTokens,
+		RequiredConcurrency: in.RequiredConcurrency,
+	}
+	res, err := b.RecordResult(ctx, ch, in.CompletedSlots, in.VerifiedOutputTokens, in.TotalElapsed, in.FirstTokenElapsed, in.ReportedPeakVRAMBytes, in.EstimatedPerSlotBytes)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return &ws.BenchmarkEvalOutcome{
+		Passed:             res.Passed,
+		Disqualified:       res.Disqualified,
+		VerifiedTPS:        res.VerifiedTPS,
+		CalibratedMaxSlots: res.CalibratedMaxSlots,
+		SafeCapacityBytes:  res.SafeCapacityBytes,
+		FailureReason:      res.FailureReason,
+	}, nil
+}
+
 func (b *BenchmarkTracker) RecordResult(
 	ctx context.Context,
 	ch BenchmarkChallenge,
@@ -109,6 +135,15 @@ func (b *BenchmarkTracker) RecordResult(
 	out.VerifiedTPS = tps
 
 	safeCap := uint64(math.Floor(float64(reportedPeakVRAM) * CapacityHeadroomRatio))
+	if safeCap > MaxVerifiedCapBytes {
+		safeCap = MaxVerifiedCapBytes
+	}
+	if estimatedPerSlotBytes > 0 && completedSlots > 0 {
+		demonstratedCap := uint64(completedSlots) * estimatedPerSlotBytes
+		if safeCap > demonstratedCap {
+			safeCap = demonstratedCap
+		}
+	}
 	out.SafeCapacityBytes = safeCap
 
 	failReason := ""
@@ -155,6 +190,8 @@ func (b *BenchmarkTracker) RecordResult(
 				return nil
 			}
 			if out.Passed {
+				benchAt := now
+				rec.LastBenchmarkAt = &benchAt
 				capCopy := safeCap
 				rec.VerifiedCapacityBytes = &capCopy
 				tpsCopy := out.VerifiedTPS

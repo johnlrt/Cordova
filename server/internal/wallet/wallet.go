@@ -123,34 +123,26 @@ func decodeCryptonoteBase58(addr string) ([]byte, bool) {
 }
 
 // ValidateAddressFormat performs pure-Go Monero Cryptonote Base58 decoding, network tag checking, and Keccak-256 checksum verification.
+// Only 69-byte (95-char) primary addresses and subaddresses are accepted; 77-byte integrated addresses are rejected (SEC-L1).
 func ValidateAddressFormat(addr, network string) bool {
 	addr = strings.TrimSpace(addr)
+	if len(addr) != 95 {
+		return false
+	}
 	raw, ok := decodeCryptonoteBase58(addr)
-	if !ok || len(raw) < 69 {
+	if !ok || len(raw) != 69 {
 		return false
 	}
 	netTag := raw[0]
 	switch network {
 	case "stagenet":
-		// 24: stagenet primary ('5', 69B), 36: stagenet subaddress ('7', 69B), 25: stagenet integrated ('5', 77B)
-		if len(raw) == 69 && netTag != 24 && netTag != 36 {
-			return false
-		}
-		if len(raw) == 77 && netTag != 25 {
-			return false
-		}
-		if len(raw) != 69 && len(raw) != 77 {
+		// 24: stagenet primary ('5', 69B), 36: stagenet subaddress ('7', 69B)
+		if netTag != 24 && netTag != 36 {
 			return false
 		}
 	case "mainnet":
-		// 18: mainnet primary ('4', 69B), 42: mainnet subaddress ('8', 69B), 19: mainnet integrated ('4', 77B)
-		if len(raw) == 69 && netTag != 18 && netTag != 42 {
-			return false
-		}
-		if len(raw) == 77 && netTag != 19 {
-			return false
-		}
-		if len(raw) != 69 && len(raw) != 77 {
+		// 18: mainnet primary ('4', 69B), 42: mainnet subaddress ('8', 69B)
+		if netTag != 18 && netTag != 42 {
 			return false
 		}
 	default:

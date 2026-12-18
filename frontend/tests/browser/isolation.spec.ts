@@ -46,9 +46,22 @@ test('cross-account isolation across browser contexts prevents any balance, key,
 	await expect(pageB.getByTestId('live-status')).toContainText('Live: connected');
 	await expect(pageB.getByTestId('balance-available')).toContainText('0.0000 XMR');
 
-	// Account A deposits; Account B balance must remain 0.0000 XMR and keys list must stay empty
+	// Account A deposits via authenticated API; Account B balance must remain 0.0000 XMR and keys list must stay empty
 	await pageA.goto('/dashboard/billing');
-	await pageA.getByRole('button', { name: 'Credit dev deposit' }).click();
+	await expect(pageA.getByTestId('live-status')).toContainText('Live: connected');
+	await expect(pageA.getByTestId('balance-available')).toContainText('0.0000 XMR');
+	const sesRes = await ctxA.request.get('/api/session');
+	expect(sesRes.ok()).toBeTruthy();
+	const sesJson = (await sesRes.json()) as { csrf_token: string };
+	const origin = new URL(pageA.url()).origin;
+	const depRes = await ctxA.request.post('/api/dev/deposit', {
+		headers: {
+			Origin: origin,
+			'X-CSRF-Token': sesJson.csrf_token
+		},
+		data: { amount_piconero: '100000000000' }
+	});
+	expect(depRes.status()).toBe(201);
 	await expect(pageA.getByTestId('balance-available')).toContainText('0.1000 XMR');
 
 	await pageB.waitForTimeout(500);

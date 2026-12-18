@@ -635,13 +635,14 @@ func clampLatencyMS(v uint64) int64 {
 }
 
 type nodeCandidate struct {
-	nodeID         string
-	ownerID        string
-	sessionID      string
-	rank           int
-	p50MS          int64
-	tier           int
-	implicitLegacy bool
+	nodeID             string
+	ownerID            string
+	sessionID          string
+	rank               int
+	p50MS              int64
+	calibratedMaxSlots int
+	tier               int
+	implicitLegacy     bool
 }
 
 func (r *Router) sortCandidates(cands []nodeCandidate) {
@@ -740,6 +741,10 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 	}
 
 	var tier1, tier2, tier3, tier4Absent, tier4Warming []nodeCandidate
+	now := time.Now().UTC()
+	if r.store != nil {
+		now = r.store.Now().UTC()
+	}
 
 	_ = r.store.WithReadLock(func(tx *store.Tx) error {
 		for nodeID, sid := range connected {
@@ -756,6 +761,13 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 			if rec.Rank != nil && *rec.Rank == 0 {
 				continue // Quarantined rank 0
 			}
+			// C6 routing gates: enforce <45s heartbeat freshness and <24h benchmark validity.
+			if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
+				continue
+			}
+			if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
+				continue
+			}
 			rank := 10
 			if rec.Rank != nil {
 				rank = *rec.Rank
@@ -765,11 +777,12 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				p50 = clampLatencyMS(*rec.LatencyMS)
 			}
 			base := nodeCandidate{
-				nodeID:    nodeID,
-				ownerID:   rec.OwnerAccountID,
-				sessionID: sid,
-				rank:      rank,
-				p50MS:     p50,
+				nodeID:             nodeID,
+				ownerID:            rec.OwnerAccountID,
+				sessionID:          sid,
+				rank:               rank,
+				p50MS:              p50,
+				calibratedMaxSlots: 1,
 			}
 
 			if len(rec.Models) == 0 {
@@ -796,6 +809,9 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				c.tier = 4
 				tier4Absent = append(tier4Absent, c)
 				continue
+			}
+			if found.MaxSlots > 0 {
+				base.calibratedMaxSlots = found.MaxSlots
 			}
 			switch found.State {
 			case "loaded":
@@ -900,9 +916,12 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				continue
 			}
 			if stResp.State == "loaded" {
-				maxS := stResp.MaxSlots
+				maxS := c.calibratedMaxSlots
 				if maxS <= 0 {
 					maxS = 1
+				}
+				if stResp.MaxSlots > 0 && stResp.MaxSlots < maxS {
+					maxS = stResp.MaxSlots
 				}
 				convErr := r.leases.ConvertLoadToInference(loadCtx, c.nodeID, c.sessionID, req.ModelID, loadLeaseID, leaseID, req.RequestID, attemptID, maxS, ttl)
 				cancelLoad()
@@ -929,7 +948,14 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				relCancel()
 				continue
 			}
-			convErr := r.leases.ConvertLoadToInference(ctx, c.nodeID, c.sessionID, req.ModelID, loadLeaseID, leaseID, req.RequestID, attemptID, readyResp.MaxSlots, ttl)
+			maxS := c.calibratedMaxSlots
+			if maxS <= 0 {
+				maxS = 1
+			}
+			if readyResp.MaxSlots > 0 && readyResp.MaxSlots < maxS {
+				maxS = readyResp.MaxSlots
+			}
+			convErr := r.leases.ConvertLoadToInference(ctx, c.nodeID, c.sessionID, req.ModelID, loadLeaseID, leaseID, req.RequestID, attemptID, maxS, ttl)
 			if convErr == nil {
 				return &ClaimedRoute{
 					NodeID:         c.nodeID,
@@ -968,6 +994,7 @@ func (r *Router) triggerBackgroundDownloads(cands []nodeCandidate, modelID strin
 	if r.store != nil {
 		now = r.store.Now()
 	}
+	triggered := 0
 	for _, c := range cands {
 		key := c.nodeID + ":" + modelID
 		r.dlMu.Lock()
@@ -986,8 +1013,80 @@ func (r *Router) triggerBackgroundDownloads(cands []nodeCandidate, modelID strin
 			defer cancel()
 			_ = r.hub.DownloadModel(dlCtx, nodeID, modelID, cmdID)
 		}()
-		break // Trigger warming on top ranked eligible node first
+		triggered++
+		if triggered >= 2 {
+			break
+		}
 	}
+}
+
+// ClaimNodeLease directly claims a loaded slot on targetNodeID (used by targeted T02 canaries).
+func (r *Router) ClaimNodeLease(ctx context.Context, targetNodeID string, req RouteRequest) (*ClaimedRoute, error) {
+	if r == nil || r.hub == nil || r.store == nil || targetNodeID == "" {
+		return nil, ErrNoCapacity
+	}
+	connected := r.hub.ConnectedNodes()
+	sid, ok := connected[targetNodeID]
+	if !ok || sid == "" {
+		return nil, ErrNoCapacity
+	}
+	leaseID := req.LeaseID
+	if leaseID == "" {
+		leaseID = uuid.NewString()
+	}
+	attemptID := req.AttemptID
+	if attemptID == "" {
+		attemptID = uuid.NewString()
+	}
+	ttl := req.LeaseTTL
+	if ttl <= 0 {
+		ttl = 120 * time.Second
+	}
+	now := r.store.Now().UTC()
+	var ownerID string
+	var eligible bool
+	_ = r.store.WithReadLock(func(tx *store.Tx) error {
+		rec, exists := tx.Nodes[targetNodeID]
+		if !exists || rec == nil || rec.RevokedAt != nil || isUnavailableStatus(rec.Status) {
+			return nil
+		}
+		if rec.Rank != nil && *rec.Rank == 0 {
+			return nil
+		}
+		if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
+			return nil
+		}
+		if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
+			return nil
+		}
+		for _, m := range rec.Models {
+			if m.ModelID == req.ModelID && m.State == "loaded" && m.MaxSlots > 0 && m.ActiveSlots < m.MaxSlots {
+				ownerID = rec.OwnerAccountID
+				eligible = true
+				break
+			}
+		}
+		return nil
+	})
+	if !eligible {
+		return nil, ErrNoCapacity
+	}
+	err := r.leases.ClaimInferenceLease(ctx, targetNodeID, sid, req.ModelID, leaseID, req.RequestID, attemptID, ttl)
+	if err != nil && strings.Contains(err.Error(), "session_stale") {
+		if r.syncNodeFromStore(ctx, targetNodeID, sid, req.ModelID, false) == nil {
+			err = r.leases.ClaimInferenceLease(ctx, targetNodeID, sid, req.ModelID, leaseID, req.RequestID, attemptID, ttl)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &ClaimedRoute{
+		NodeID:         targetNodeID,
+		OwnerAccountID: ownerID,
+		SessionID:      sid,
+		LeaseID:        leaseID,
+		Tier:           1,
+	}, nil
 }
 
 func (r *Router) ReleaseLease(ctx context.Context, leaseID string) error {

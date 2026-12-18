@@ -12,7 +12,7 @@ use cordova_node::backend::{
     BackendChunk, InferenceBackend, InferenceRequest, LlamaConfig, LlamaMode, LlamaServerBackend,
 };
 use cordova_node::config::NodeConfig;
-use cordova_node::ws::{run_one_session, Envelope};
+use cordova_node::ws::{run_one_session_with_options, ClientOptions, Envelope};
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -213,8 +213,20 @@ async fn test_fake_llama_readiness_retries_503_then_ready() {
     })
     .await;
 
-    let cfg = LlamaConfig::from_args(Some(url), None, None, 8081, "llama-3-8b-instruct".into(), 5)
-        .unwrap();
+    let cfg_missing_key = LlamaConfig::from_args(
+        Some(url.clone()),
+        None,
+        None,
+        8081,
+        "llama-3-8b-instruct".into(),
+        5,
+    )
+    .unwrap();
+    assert!(LlamaServerBackend::start_from_config(&cfg_missing_key)
+        .await
+        .is_err());
+
+    let cfg = cfg_missing_key.with_llama_api_key(Some("test-llama-key".into()));
     let bk = LlamaServerBackend::start_from_config(&cfg).await.unwrap();
     assert!(attempts.load(Ordering::SeqCst) >= 3);
     bk.check_ready().await.unwrap();
@@ -324,9 +336,10 @@ async fn test_fake_llama_http_error_response() {
     match chunk {
         BackendChunk::Error(msg) => {
             assert!(msg.contains("500"), "expected HTTP 500 in error: {msg}");
+            // SEC-H3: raw llama-server error bodies must never be forwarded.
             assert!(
-                msg.contains("simulated slot failure"),
-                "expected body detail in error: {msg}"
+                !msg.contains("simulated slot failure"),
+                "raw llama-server error body leaked: {msg}"
             );
         }
         other => panic!("expected BackendChunk::Error, got {:?}", other),
@@ -429,7 +442,14 @@ async fn test_fake_llama_cancel_and_error_via_node_ws_session() {
             session_id: Some("sess-cancel".into()),
             seq: 1,
             sent_at: chrono::Utc::now().to_rfc3339(),
-            payload: serde_json::json!({"session_id": "sess-cancel"}),
+            payload: serde_json::json!({
+                "session_id": "sess-cancel",
+                "heartbeat_interval_ms": 15000,
+                "heartbeat_timeout_ms": 45000,
+                "catalog_version": "00000000-0000-4000-8000-000000000001",
+                "max_frame_bytes": 1048576,
+                "connection_expires_at": "2099-01-01T00:00:00Z"
+            }),
             error: None,
         };
         ws.send(Message::Text(serde_json::to_string(&welcome).unwrap()))
@@ -440,18 +460,22 @@ async fn test_fake_llama_cancel_and_error_via_node_ws_session() {
             v: 1,
             msg_type: "inference.start".into(),
             message_id: uuid::Uuid::new_v4().to_string(),
-            request_id: Some("req-cancel-1".into()),
+            request_id: Some("00000000-0000-4000-8000-0000000000a0".into()),
             session_id: Some("sess-cancel".into()),
             seq: 2,
             sent_at: chrono::Utc::now().to_rfc3339(),
             payload: serde_json::json!({
-                "attempt_id": "att-cancel-1",
-                "lease_id": "lease-cancel-1",
+                "attempt_id": "00000000-0000-4000-8000-0000000000a1",
+                "lease_id": "00000000-0000-4000-8000-0000000000a2",
                 "model_id": "llama-3-8b-instruct",
+                "catalog_version": "00000000-0000-4000-8000-000000000001",
                 "input_token_ids": [1, 2, 3],
+                "input_tokens": 3,
                 "tokenization_verified": true,
                 "max_tokens": 32,
-                "parameters": {"temperature": 0.7, "top_p": 1.0, "stop": []}
+                "parameters": {"temperature": 0.7, "top_p": 1.0, "stop": [], "seed": null},
+                "deadline_at": "2099-01-01T00:00:00Z",
+                "kind": "user"
             }),
             error: None,
         };
@@ -470,11 +494,11 @@ async fn test_fake_llama_cancel_and_error_via_node_ws_session() {
                     v: 1,
                     msg_type: "inference.cancel".into(),
                     message_id: uuid::Uuid::new_v4().to_string(),
-                    request_id: Some("req-cancel-1".into()),
+                    request_id: Some("00000000-0000-4000-8000-0000000000a0".into()),
                     session_id: Some("sess-cancel".into()),
                     seq: 3,
                     sent_at: chrono::Utc::now().to_rfc3339(),
-                    payload: serde_json::json!({"attempt_id": "att-cancel-1"}),
+                    payload: serde_json::json!({"attempt_id": "00000000-0000-4000-8000-0000000000a1", "lease_id": "00000000-0000-4000-8000-0000000000a2", "reason": "client_cancelled"}),
                     error: None,
                 };
                 ws.send(Message::Text(serde_json::to_string(&cancel).unwrap()))
@@ -505,7 +529,17 @@ async fn test_fake_llama_cancel_and_error_via_node_ws_session() {
 
     let session_res = tokio::time::timeout(
         Duration::from_secs(10),
-        run_one_session(&http, &cfg, bk, &mut shut_rx),
+        run_one_session_with_options(
+            &http,
+            &cfg,
+            bk,
+            None,
+            &ClientOptions {
+                allow_insecure_transport: true,
+                ..Default::default()
+            },
+            &mut shut_rx,
+        ),
     )
     .await
     .expect("ws session timed out");
@@ -693,7 +727,14 @@ async fn test_ws_rejects_inference_start_with_invalid_tokenization_verified_type
             session_id: Some("sess-bad-type".into()),
             seq: 1,
             sent_at: chrono::Utc::now().to_rfc3339(),
-            payload: serde_json::json!({}),
+            payload: serde_json::json!({
+                "session_id": "sess-bad-type",
+                "heartbeat_interval_ms": 15000,
+                "heartbeat_timeout_ms": 45000,
+                "catalog_version": "00000000-0000-4000-8000-000000000001",
+                "max_frame_bytes": 1048576,
+                "connection_expires_at": "2099-01-01T00:00:00Z"
+            }),
             error: None,
         };
         ws.send(Message::Text(serde_json::to_string(&welcome).unwrap()))
@@ -750,7 +791,7 @@ async fn test_ws_rejects_inference_start_with_invalid_tokenization_verified_type
             session_id: Some("sess-bad-type".into()),
             seq: 3,
             sent_at: chrono::Utc::now().to_rfc3339(),
-            payload: serde_json::json!({}),
+            payload: serde_json::json!({"deadline_at": "2099-01-01T00:00:00Z", "reason": "maintenance"}),
             error: None,
         };
         let _ = ws
@@ -779,7 +820,19 @@ async fn test_ws_rejects_inference_start_with_invalid_tokenization_verified_type
     let http = reqwest::Client::new();
     let (_tx, mut rx) = tokio::sync::watch::channel(false);
 
-    run_one_session(&http, &cfg, bk, &mut rx).await.unwrap();
+    run_one_session_with_options(
+        &http,
+        &cfg,
+        bk,
+        None,
+        &ClientOptions {
+            allow_insecure_transport: true,
+            ..Default::default()
+        },
+        &mut rx,
+    )
+    .await
+    .unwrap();
     server_task.await.unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),

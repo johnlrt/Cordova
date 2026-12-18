@@ -134,16 +134,17 @@ func seedAndConnectNode(
 			return encErr
 		}
 		tx.Nodes[nodeID] = &store.NodeRecord{
-			ID:             nodeID,
-			OwnerAccountID: ownerID,
-			Name:           "node-" + nodeID[:6],
-			SecretHash:     encSecret,
-			SecretVersion:  1,
-			Rank:           &rCopy,
-			LatencyMS:      &lCopy,
-			Models:         models,
-			Status:         "offline",
-			CreatedAt:      st.Now(),
+			ID:              nodeID,
+			OwnerAccountID:  ownerID,
+			Name:            "node-" + nodeID[:6],
+			SecretHash:      encSecret,
+			SecretVersion:   1,
+			Rank:            &rCopy,
+			LatencyMS:       &lCopy,
+			Models:          models,
+			Status:          "offline",
+			LastBenchmarkAt: func() *time.Time { t := st.Now().UTC(); return &t }(),
+			CreatedAt:       st.Now(),
 		}
 		return nil
 	}); err != nil {
@@ -680,4 +681,68 @@ func TestEmptyModelNodeRejectedByDefault(t *testing.T) {
 	}); !errors.Is(err, router.ErrNoCapacity) {
 		t.Fatalf("expected empty-model node to be rejected with ErrNoCapacity by default, got %v", err)
 	}
+}
+
+func TestRouteAndClaimEnforcesHeartbeatAndBenchmarkFreshness(t *testing.T) {
+	nowVal := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clk := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return nowVal
+	}
+	st, _, rtr, ts, authCfg := setupRouterHarness(t, "", clk)
+	modelID := "cordova-chat-small-v1"
+	n := seedAndConnectNode(t, st, authCfg, ts, uuid.NewString(), 80, 20, []types.NodeModel{
+		{ModelID: modelID, State: "loaded", ActiveSlots: 0, MaxSlots: 2, UpdatedAt: nowVal.Format(time.RFC3339)},
+	}, nil)
+
+	// 1. Stale heartbeat (>45s old) must be rejected.
+	staleHB := nowVal.Add(-46 * time.Second)
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Nodes[n.NodeID].LastSeenAt = &staleHB
+		return nil
+	})
+	if _, err := rtr.RouteAndClaim(context.Background(), router.RouteRequest{
+		ModelID: modelID, RequestID: uuid.NewString(), LeaseTTL: time.Minute,
+	}); !errors.Is(err, router.ErrNoCapacity) {
+		t.Fatalf("expected stale-heartbeat node rejected with ErrNoCapacity, got %v", err)
+	}
+
+	// 2. Fresh heartbeat + stale benchmark (>24h old) or nil benchmark must be rejected.
+	freshHB := nowVal.Add(-10 * time.Second)
+	staleBench := nowVal.Add(-25 * time.Hour)
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Nodes[n.NodeID].LastSeenAt = &freshHB
+		tx.Nodes[n.NodeID].LastBenchmarkAt = &staleBench
+		return nil
+	})
+	if _, err := rtr.RouteAndClaim(context.Background(), router.RouteRequest{
+		ModelID: modelID, RequestID: uuid.NewString(), LeaseTTL: time.Minute,
+	}); !errors.Is(err, router.ErrNoCapacity) {
+		t.Fatalf("expected stale-benchmark node rejected with ErrNoCapacity, got %v", err)
+	}
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Nodes[n.NodeID].LastBenchmarkAt = nil
+		return nil
+	})
+	if _, err := rtr.RouteAndClaim(context.Background(), router.RouteRequest{
+		ModelID: modelID, RequestID: uuid.NewString(), LeaseTTL: time.Minute,
+	}); !errors.Is(err, router.ErrNoCapacity) {
+		t.Fatalf("expected unbenchmarked node rejected with ErrNoCapacity, got %v", err)
+	}
+
+	// 3. Fresh heartbeat (<45s) + fresh benchmark (<24h) routes successfully; ClaimNodeLease targets exact node.
+	freshBench := nowVal.Add(-1 * time.Hour)
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Nodes[n.NodeID].LastBenchmarkAt = &freshBench
+		return nil
+	})
+	c, err := rtr.ClaimNodeLease(context.Background(), n.NodeID, router.RouteRequest{
+		ModelID: modelID, RequestID: uuid.NewString(), LeaseTTL: time.Minute,
+	})
+	if err != nil || c == nil || c.NodeID != n.NodeID {
+		t.Fatalf("expected ClaimNodeLease to succeed for %s, got c=%+v err=%v", n.NodeID, c, err)
+	}
+	_ = rtr.ReleaseLease(context.Background(), c.LeaseID)
 }

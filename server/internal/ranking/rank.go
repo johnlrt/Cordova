@@ -250,6 +250,28 @@ func NewProcessor(st store.Store, bus events.Bus, group string) *Processor {
 	}
 }
 
+func cloneNodeMetrics(m *NodeMetrics) *NodeMetrics {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.LatenciesMS = append([]int64(nil), m.LatenciesMS...)
+	cp.HeartbeatSamples = append([]time.Time(nil), m.HeartbeatSamples...)
+	cp.AttemptSamples = append([]AttemptSample(nil), m.AttemptSamples...)
+	cp.LatencySamples = append([]LatencySample(nil), m.LatencySamples...)
+	return &cp
+}
+
+func appendDedupHeartbeat(samples []time.Time, ts time.Time, interval time.Duration) []time.Time {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	if len(samples) > 0 && ts.Sub(samples[len(samples)-1]) < interval {
+		return samples
+	}
+	return append(samples, ts)
+}
+
 // HandleRawEvent processes one Kafka record (validating envelope/sequence, updating rank + offset, emitting rank_changed or DLQ).
 func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition int32, offset int64, raw []byte) (applied bool, newRank int, err error) {
 	now := time.Now().UTC()
@@ -284,39 +306,40 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 	}
 
 	p.mu.Lock()
-	m := p.state[nodeID]
-	if m == nil {
-		if redisLoaded != nil {
-			m = redisLoaded
-			m.NodeID = nodeID
-		} else {
-			m = &NodeMetrics{NodeID: nodeID}
-		}
-		p.state[nodeID] = m
+	base := p.state[nodeID]
+	var cand *NodeMetrics
+	if base != nil {
+		cand = cloneNodeMetrics(base)
+	} else if redisLoaded != nil {
+		cand = cloneNodeMetrics(redisLoaded)
+		cand.NodeID = nodeID
+	} else {
+		cand = &NodeMetrics{NodeID: nodeID}
 	}
+	p.mu.Unlock()
 
 	// Sync quarantine/revoked flags and persisted ranking state from authoritative store if present.
 	if p.st != nil {
 		_ = p.st.WithReadLock(func(tx *store.Tx) error {
 			if rec, ok := tx.Nodes[nodeID]; ok {
-				if redisLoaded == nil && len(rec.RankStateJSON) > 0 && m.WindowStart.IsZero() && len(m.HeartbeatSamples) == 0 && len(m.AttemptSamples) == 0 {
+				if base == nil && redisLoaded == nil && len(rec.RankStateJSON) > 0 && cand.WindowStart.IsZero() && len(cand.HeartbeatSamples) == 0 && len(cand.AttemptSamples) == 0 {
 					var persisted NodeMetrics
 					if json.Unmarshal(rec.RankStateJSON, &persisted) == nil {
-						*m = persisted
-						m.NodeID = nodeID
+						cand = &persisted
+						cand.NodeID = nodeID
 					}
 				}
-				if m.WindowStart.IsZero() && !rec.CreatedAt.IsZero() {
-					m.WindowStart = rec.CreatedAt.UTC()
+				if cand.WindowStart.IsZero() && !rec.CreatedAt.IsZero() {
+					cand.WindowStart = rec.CreatedAt.UTC()
 				}
-				m.Quarantined = rec.Status == "quarantined"
-				m.Revoked = rec.RevokedAt != nil
-				if rec.VerifiedCapacityBytes != nil && *rec.VerifiedCapacityBytes > m.TestedCapacityBytes {
-					m.TestedCapacityBytes = *rec.VerifiedCapacityBytes
-					m.Benchmarked = true
+				cand.Quarantined = cand.Quarantined || rec.Status == "quarantined"
+				cand.Revoked = cand.Revoked || rec.RevokedAt != nil
+				if rec.VerifiedCapacityBytes != nil && *rec.VerifiedCapacityBytes > cand.TestedCapacityBytes {
+					cand.TestedCapacityBytes = *rec.VerifiedCapacityBytes
+					cand.Benchmarked = true
 				}
-				if rec.ThroughputTPS != nil && *rec.ThroughputTPS > m.MeasuredTPS {
-					m.MeasuredTPS = *rec.ThroughputTPS
+				if rec.ThroughputTPS != nil && *rec.ThroughputTPS > cand.MeasuredTPS {
+					cand.MeasuredTPS = *rec.ThroughputTPS
 				}
 			}
 			return nil
@@ -324,77 +347,80 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 	}
 
 	// Reject out-of-order stale sequences for the same session.
-	if sessID != "" && m.SessionID == sessID && env.Sequence > 0 && env.Sequence <= m.LastSeq {
-		p.mu.Unlock()
-		return false, ComputeC6Rank(*m), nil
+	if sessID != "" && cand.SessionID == sessID && env.Sequence > 0 && env.Sequence <= cand.LastSeq {
+		return false, ComputeC6Rank(*cand), nil
 	}
 	if sessID != "" {
-		if m.SessionID != sessID {
-			m.SessionID = sessID
-			m.LastSeq = 0
+		if cand.SessionID != sessID {
+			cand.SessionID = sessID
+			cand.LastSeq = 0
 		}
-		if env.Sequence > m.LastSeq {
-			m.LastSeq = env.Sequence
+		if env.Sequence > cand.LastSeq {
+			cand.LastSeq = env.Sequence
 		}
 	}
 
 	var succInc, finInc, hbInc bool
 	var latSample int64 = -1
 	hbInterval := time.Duration(contracts.HeartbeatIntervalMS) * time.Millisecond
+	if hbInterval <= 0 {
+		hbInterval = 15 * time.Second
+	}
 
 	switch env.EventType {
 	case "node.join":
-		m.HeartbeatSamples = append(m.HeartbeatSamples, now)
-		hbInc = true
+		prevLen := len(cand.HeartbeatSamples)
+		cand.HeartbeatSamples = appendDedupHeartbeat(cand.HeartbeatSamples, now, hbInterval)
+		hbInc = len(cand.HeartbeatSamples) > prevLen
 	case "node.heartbeat":
-		m.HeartbeatSamples = append(m.HeartbeatSamples, now)
-		hbInc = true
+		prevLen := len(cand.HeartbeatSamples)
+		cand.HeartbeatSamples = appendDedupHeartbeat(cand.HeartbeatSamples, now, hbInterval)
+		hbInc = len(cand.HeartbeatSamples) > prevLen
 		if l, ok := asFloat(env.Payload["latency_ms"]); ok && l >= 0 {
 			latSample = int64(l)
-			m.LatencySamples = append(m.LatencySamples, LatencySample{At: now, MS: latSample})
+			cand.LatencySamples = append(cand.LatencySamples, LatencySample{At: now, MS: latSample})
 		}
 	case "node.benchmark":
 		passed, _ := env.Payload["passed"].(bool)
 		if capB, ok := asFloat(env.Payload["tested_capacity_bytes"]); ok && capB > 0 {
-			m.TestedCapacityBytes = uint64(capB)
+			cand.TestedCapacityBytes = uint64(capB)
 		}
 		if tok, ok := asFloat(env.Payload["verified_output_tokens"]); ok {
 			if el, ok2 := asFloat(env.Payload["elapsed_ms"]); ok2 && el > 0 {
-				m.MeasuredTPS = (tok * 1000.0) / el
+				cand.MeasuredTPS = (tok * 1000.0) / el
 			}
 		}
 		if passed {
-			m.Benchmarked = true
+			cand.Benchmarked = true
 		}
 	case "node.request_outcome":
 		outcome, _ := env.Payload["outcome"].(string)
 		switch outcome {
 		case "success":
-			m.AttemptSamples = append(m.AttemptSamples, AttemptSample{At: now, Success: true})
+			cand.AttemptSamples = append(cand.AttemptSamples, AttemptSample{At: now, Success: true})
 			finInc = true
 			succInc = true
 		case "failure":
-			m.AttemptSamples = append(m.AttemptSamples, AttemptSample{At: now, Success: false})
+			cand.AttemptSamples = append(cand.AttemptSamples, AttemptSample{At: now, Success: false})
 			finInc = true
 		}
 		if ft, ok := asFloat(env.Payload["first_token_ms"]); ok && ft >= 0 {
 			latSample = int64(ft)
-			m.LatencySamples = append(m.LatencySamples, LatencySample{At: now, MS: latSample})
+			cand.LatencySamples = append(cand.LatencySamples, LatencySample{At: now, MS: latSample})
 		}
 		if claimDev, _ := env.Payload["claim_deviation"].(bool); claimDev {
-			m.Quarantined = true
+			cand.Quarantined = true
 		}
 	case "node.quarantined":
-		m.Quarantined = true
+		cand.Quarantined = true
 	case "node.leave":
 		// Preserve metrics on clean disconnect.
 	}
 
-	m.syncRolling24h(now, hbInterval)
-	rank := ComputeC6Rank(*m)
-	snap := *m
+	cand.syncRolling24h(now, hbInterval)
+	rank := ComputeC6Rank(*cand)
+	snap := *cloneNodeMetrics(cand)
 	stateBytes, _ := json.Marshal(snap)
-	p.mu.Unlock()
 
 	nowISO := now.Format(time.RFC3339)
 
@@ -431,9 +457,28 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 			if code, ok := arr[0].(int64); ok && code == 0 {
 				return false, rank, nil
 			}
+			if len(arr) >= 2 {
+				if effRankStr, ok := arr[1].(string); ok {
+					if effRank, pErr := strconv.Atoi(effRankStr); pErr == nil {
+						rank = effRank
+						if rank == 0 && cand.Quarantined == false {
+							// Respect sticky Redis quarantine
+							if qVal, _ := p.rs.Client().HGet(ctx, rankKey, "quarantined").Result(); qVal == "1" {
+								cand.Quarantined = true
+								snap.Quarantined = true
+								stateBytes, _ = json.Marshal(snap)
+							}
+						}
+					}
+				}
+			}
 		}
 		_ = p.rs.Client().Set(ctx, p.rs.KeyPrefix()+"rank-state:"+nodeID, stateBytes, rankingWindowDuration).Err()
 	}
+
+	p.mu.Lock()
+	p.state[nodeID] = cand
+	p.mu.Unlock()
 
 	if p.st != nil {
 		_ = p.st.WithLock(func(tx *store.Tx) error {
@@ -444,6 +489,10 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 				rec.RankUpdatedAt = &t
 				rec.RankScore = float64(rank)
 				rec.RankStateJSON = stateBytes
+				if snap.Quarantined {
+					rec.Status = "quarantined"
+					rec.ActiveSlots = 0
+				}
 				if snap.Benchmarked && snap.TestedCapacityBytes > 0 {
 					capCopy := snap.TestedCapacityBytes
 					rec.VerifiedCapacityBytes = &capCopy
@@ -487,6 +536,162 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 		_ = p.bus.Publish(ctx, events.TopicNodeRank, nodeID, rankEnv)
 	}
 	return true, rank, nil
+}
+
+// DecayAll periodically recomputes 24h rolling windows and decayed C6 ranks for nodes
+// even when no new Kafka events arrive (for example while offline).
+func (p *Processor) DecayAll(ctx context.Context) error {
+	if p == nil || p.st == nil {
+		return nil
+	}
+	now := p.st.Now().UTC()
+	hbInterval := time.Duration(contracts.HeartbeatIntervalMS) * time.Millisecond
+	if hbInterval <= 0 {
+		hbInterval = 15 * time.Second
+	}
+
+	nodeSet := make(map[string]bool)
+	_ = p.st.WithReadLock(func(tx *store.Tx) error {
+		for id := range tx.Nodes {
+			nodeSet[id] = true
+		}
+		return nil
+	})
+	p.mu.Lock()
+	for id := range p.state {
+		nodeSet[id] = true
+	}
+	p.mu.Unlock()
+
+	type decayedUpdate struct {
+		nodeID     string
+		rank       int
+		uptime     float64
+		succRatio  float64
+		hasUptime  bool
+		hasSucc    bool
+		quar       bool
+		stateBytes []byte
+		cand       *NodeMetrics
+	}
+	var updates []decayedUpdate
+
+	for id := range nodeSet {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p.mu.Lock()
+		base := p.state[id]
+		var cand *NodeMetrics
+		if base != nil {
+			cand = cloneNodeMetrics(base)
+		}
+		p.mu.Unlock()
+
+		var storeRankScore float64
+		var existsInStore bool
+		_ = p.st.WithReadLock(func(tx *store.Tx) error {
+			if rec, ok := tx.Nodes[id]; ok && rec != nil {
+				existsInStore = true
+				storeRankScore = rec.RankScore
+				if cand == nil {
+					if len(rec.RankStateJSON) > 0 {
+						var parsed NodeMetrics
+						if json.Unmarshal(rec.RankStateJSON, &parsed) == nil {
+							cand = &parsed
+						}
+					}
+					if cand == nil {
+						cand = &NodeMetrics{NodeID: id}
+					}
+					cand.NodeID = id
+				}
+				if cand.WindowStart.IsZero() && !rec.CreatedAt.IsZero() {
+					cand.WindowStart = rec.CreatedAt.UTC()
+				}
+				cand.Quarantined = cand.Quarantined || rec.Status == "quarantined"
+				cand.Revoked = cand.Revoked || rec.RevokedAt != nil
+				if rec.VerifiedCapacityBytes != nil && *rec.VerifiedCapacityBytes > cand.TestedCapacityBytes {
+					cand.TestedCapacityBytes = *rec.VerifiedCapacityBytes
+					cand.Benchmarked = true
+				}
+				if rec.ThroughputTPS != nil && *rec.ThroughputTPS > cand.MeasuredTPS {
+					cand.MeasuredTPS = *rec.ThroughputTPS
+				}
+			}
+			return nil
+		})
+		if !existsInStore || cand == nil {
+			continue
+		}
+		cand.syncRolling24h(now, hbInterval)
+		rank := ComputeC6Rank(*cand)
+		b, _ := json.Marshal(cand)
+		u := decayedUpdate{
+			nodeID:     id,
+			rank:       rank,
+			quar:       cand.Quarantined,
+			stateBytes: b,
+			cand:       cand,
+		}
+		if cand.ExpectedIntervals > 0 {
+			u.uptime = float64(cand.ConnectedIntervals) / float64(cand.ExpectedIntervals)
+			u.hasUptime = true
+		}
+		if cand.FinishedAttempts > 0 {
+			u.succRatio = float64(cand.SuccessfulAttempts) / float64(cand.FinishedAttempts)
+			u.hasSucc = true
+		}
+		_ = storeRankScore
+		updates = append(updates, u)
+	}
+
+	if len(updates) == 0 {
+		return nil
+	}
+	nowISO := now.Format(time.RFC3339)
+	for _, u := range updates {
+		p.mu.Lock()
+		p.state[u.nodeID] = u.cand
+		p.mu.Unlock()
+		if p.rs != nil {
+			rankKey := p.rs.KeyPrefix() + "rank:" + u.nodeID
+			_ = p.rs.Client().HSet(ctx, rankKey,
+				"rank", strconv.Itoa(u.rank),
+				"updated_at", nowISO,
+				"quarantined", boolStr(u.quar),
+				"uptime_connected", strconv.Itoa(u.cand.ConnectedIntervals),
+				"uptime_expected", strconv.Itoa(u.cand.ExpectedIntervals),
+			).Err()
+			_ = p.rs.Client().Set(ctx, p.rs.KeyPrefix()+"rank-state:"+u.nodeID, u.stateBytes, rankingWindowDuration).Err()
+		}
+	}
+	return p.st.WithLock(func(tx *store.Tx) error {
+		for _, u := range updates {
+			if rec, ok := tx.Nodes[u.nodeID]; ok && rec != nil {
+				r := u.rank
+				rec.Rank = &r
+				t := now
+				rec.RankUpdatedAt = &t
+				rec.RankScore = ComputeRankScore(rec, now)
+				rec.RankStateJSON = u.stateBytes
+				if u.quar {
+					rec.Status = "quarantined"
+					rec.ActiveSlots = 0
+					rec.RankScore = 0
+				}
+				if u.hasUptime {
+					up := u.uptime
+					rec.UptimeRatio = &up
+				}
+				if u.hasSucc {
+					sr := u.succRatio
+					rec.SuccessRatio = &sr
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (p *Processor) sendDLQ(ctx context.Context, topic string, partition int32, offset int64, errCode, srcID string, now time.Time) error {

@@ -10,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestMetricsRefreshFromStoreAndHandler(t *testing.T) {
@@ -67,5 +70,43 @@ func TestMetricsRefreshFromStoreAndHandler(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected metric line %q in body:\n%s", want, body)
 		}
+	}
+}
+
+func TestP2RedisMetricsNoFullDBAndOutboxLag(t *testing.T) {
+	addr := os.Getenv("REDIS_ADDR")
+	if addr == "" {
+		t.Skip("REDIS_ADDR not set")
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	rdb := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("REDIS_PASSWORD")})
+	prefix := "test:metrics:" + uuid.NewString() + ":"
+	rs := store.NewRedisStoreFromClient(rdb, prefix, false, func() time.Time { return now })
+	ctx := context.Background()
+	t.Cleanup(func() {
+		keys, _ := rdb.Keys(ctx, prefix+"*").Result()
+		if len(keys) > 0 {
+			_ = rdb.Del(ctx, keys...).Err()
+		}
+		_ = rdb.Close()
+	})
+
+	_ = rs.WithLock(func(tx *store.Tx) error {
+		tx.Nodes["n1"] = &store.NodeRecord{ID: "n1", Status: "online", ActiveSlots: 3}
+		tx.Payouts = append(tx.Payouts, store.PayoutRecord{ID: "p1", Status: "queued"})
+		return nil
+	})
+	pub := events.NewOutboxPublisher(rs, events.NewMemoryBus(), events.DefaultOutboxGroup, "m1")
+	_ = pub.EnsureGroups(ctx)
+	_ = rdb.XAdd(ctx, &redis.XAddArgs{
+		Stream: prefix + events.StreamOutboxNode,
+		Values: map[string]any{"topic": events.TopicNodeEvents, "key": "n1", "event_id": "e1", "payload": `{"v":1}`},
+	}).Err()
+
+	m := &observability.Metrics{}
+	m.RefreshFromStore(ctx, rs)
+	if m.ActiveNodes.Load() != 1 || m.LeasesActive.Load() != 3 || m.PayoutsQueued.Load() != 1 || m.OutboxLag.Load() != 1 {
+		t.Fatalf("unexpected targeted Redis metrics: nodes=%d leases=%d queued=%d lag=%d",
+			m.ActiveNodes.Load(), m.LeasesActive.Load(), m.PayoutsQueued.Load(), m.OutboxLag.Load())
 	}
 }

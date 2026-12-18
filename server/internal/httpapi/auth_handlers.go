@@ -68,6 +68,24 @@ func pruneTransientAuthStateLocked(tx *store.Tx, now time.Time) {
 			delete(tx.NodeChallenges, k)
 		}
 	}
+	for eid, enr := range tx.Enrollments {
+		if enr == nil {
+			delete(tx.Enrollments, eid)
+			continue
+		}
+		if enr.TokenReadUntil != nil && !enr.TokenReadUntil.After(now) {
+			enr.NodeSecretEnc = nil
+			delete(tx.DeviceCodeIdx, enr.DeviceCodeHash)
+		}
+		if enr.ApprovedBy == nil && now.After(enr.ExpiresAt) {
+			enr.NodeSecretEnc = nil
+			delete(tx.DeviceCodeIdx, enr.DeviceCodeHash)
+			delete(tx.Enrollments, eid)
+		} else if now.Sub(enr.CreatedAt) > 24*time.Hour {
+			delete(tx.DeviceCodeIdx, enr.DeviceCodeHash)
+			delete(tx.Enrollments, eid)
+		}
+	}
 }
 
 func (s *Server) createSessionLocked(tx *store.Tx, accountID string, now time.Time) (rawToken string, ses *store.Session, err error) {
@@ -260,7 +278,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var totpPlain string
 	if totpEnabled {
 		if strings.TrimSpace(req.TOTPCode) == "" {
-			writeErr(w, r, contracts.ErrCodeUnauthenticated, "totp code required", types.ErrPtr("totp_code"))
+			if s.Limits != nil {
+				s.Limits.RecordAuthFailure(r.Context(), srcHash, unameHash)
+			}
+			writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid credentials", nil)
 			return
 		}
 		secret, err := s.decryptSecretOrLegacy(totpSecretEnc)
@@ -392,6 +413,9 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 			return store.ErrNotFound
 		}
 		acc := tx.Accounts[id]
+		if acc == nil {
+			return store.ErrNotFound
+		}
 		matchedIdx := -1
 		for i, h := range acc.RecoveryCodeHashes {
 			if subtle.ConstantTimeCompare([]byte(h), []byte(pepperedHash)) == 1 ||
@@ -590,8 +614,8 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	uri := auth.BuildOTPAuthURI(username, secret)
 	if err := s.Store.WithLock(func(tx *store.Tx) error {
 		acc := tx.Accounts[ses.AccountID]
-		if acc == nil {
-			return store.ErrNotFound
+		if acc == nil || acc.TOTPEnabled != curEnabled || acc.TOTPSecret != curSecretEnc {
+			return store.ErrConflict
 		}
 		if curEnabled {
 			tKey := totpStepKey(ses.AccountID, curPlain)
@@ -738,6 +762,10 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	exp := now.Add(5 * time.Minute)
 	err = s.Store.WithLock(func(tx *store.Tx) error {
 		pruneTransientAuthStateLocked(tx, now)
+		acc := tx.Accounts[ses.AccountID]
+		if acc == nil || !acc.TOTPEnabled || acc.TOTPSecret != totpSecretEnc {
+			return store.ErrConflict
+		}
 		tKey := totpStepKey(ses.AccountID, secretPlain)
 		if prev, seen := tx.UsedTOTPSteps[tKey]; seen && step <= prev {
 			return store.ErrConflict
@@ -816,7 +844,7 @@ func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
 			RevokedAt:             types.FormatTSPtr(k.RevokedAt),
 		})
 	}
-	page, ok := paginateSlice(w, r, out, func(k types.APIKey) string { return k.ID })
+	page, ok := paginateWithKey(w, r, s.cursorHMACKey(), out, func(k types.APIKey) string { return k.ID })
 	if !ok {
 		return
 	}
@@ -853,11 +881,11 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		switch p {
 		case "chat:write", "models:read", "usage:read":
 		default:
-			writeErr(w, r, contracts.ErrCodeInvalidRequest, "unsupported permission: "+p, types.ErrPtr("permissions"))
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "unsupported permission", types.ErrPtr("permissions"))
 			return
 		}
 		if _, dup := permSeen[p]; dup {
-			writeErr(w, r, contracts.ErrCodeInvalidRequest, "duplicate permission: "+p, types.ErrPtr("permissions"))
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "duplicate permission", types.ErrPtr("permissions"))
 			return
 		}
 		permSeen[p] = struct{}{}
@@ -871,11 +899,11 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	cleanModels := make([]string, 0, len(req.ModelIDs))
 	for _, mid := range req.ModelIDs {
 		if _, ok := s.findCatalogModel(mid); !ok {
-			writeErr(w, r, contracts.ErrCodeInvalidRequest, "unknown model_id: "+mid, types.ErrPtr("model_ids"))
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "unknown model_id", types.ErrPtr("model_ids"))
 			return
 		}
 		if _, dup := modelSeen[mid]; dup {
-			writeErr(w, r, contracts.ErrCodeInvalidRequest, "duplicate model_id: "+mid, types.ErrPtr("model_ids"))
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "duplicate model_id", types.ErrPtr("model_ids"))
 			return
 		}
 		modelSeen[mid] = struct{}{}

@@ -22,6 +22,9 @@ class FakeSocket implements LiveSocketLike {
 	emitFrame(frame: Record<string, unknown>): void {
 		this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(frame) }));
 	}
+	emitClose(code = 1000, reason = ''): void {
+		this.onclose?.({ code, reason } as CloseEvent);
+	}
 }
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -314,6 +317,104 @@ describe('C4 LiveConnection protocol and deduplication', () => {
 		expect(ws.closed).toBe(true);
 		expect(conn.getState()).toBe('reconnecting');
 		expect(invalidations).toHaveLength(0);
+		conn.stop();
+	});
+
+	it('stops reconnecting and polling on close code 4001 and invokes onUnauthorized', async () => {
+		const sockets: FakeSocket[] = [];
+		let unauthorizedCalls = 0;
+		let pollCalls = 0;
+		let ticketCalls = 0;
+
+		const conn = new LiveConnection({
+			getTicket: async () => {
+				ticketCalls += 1;
+				return {
+					ticket: 't'.repeat(32),
+					expires_at: '2026-10-10T10:00:30Z'
+				};
+			},
+			createSocket: () => {
+				const s = new FakeSocket();
+				sockets.push(s);
+				return s;
+			},
+			wsUrl: () => 'wss://localhost:8443/api/live',
+			onInvalidate: () => {},
+			onResync: () => {},
+			onPollFallback: () => {
+				pollCalls += 1;
+			},
+			onUnauthorized: () => {
+				unauthorizedCalls += 1;
+			},
+			randomFn: () => 0.5
+		});
+
+		conn.start();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(ticketCalls).toBe(1);
+		const ws = sockets[0];
+		ws.emitOpen();
+		ws.emitFrame({
+			v: 1,
+			type: 'live.ready',
+			message_id: MID,
+			request_id: null,
+			session_id: SID,
+			seq: 1,
+			sent_at: '2026-10-10T10:00:00Z',
+			payload: { session_id: SID, account_id: AID, heartbeat_interval_ms: 15000 },
+			error: null
+		});
+		expect(conn.getState()).toBe('connected');
+
+		ws.emitClose(4001, 'unauthenticated');
+		expect(conn.getState()).toBe('offline');
+		expect(unauthorizedCalls).toBe(1);
+
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(ticketCalls).toBe(1);
+		expect(pollCalls).toBe(0);
+		expect(conn.getState()).toBe('offline');
+	});
+
+	it('rejects live.ready with null session_id as protocol error', async () => {
+		const sockets: FakeSocket[] = [];
+		const conn = new LiveConnection({
+			getTicket: async () => ({
+				ticket: 't'.repeat(32),
+				expires_at: '2026-10-10T10:00:30Z'
+			}),
+			createSocket: () => {
+				const s = new FakeSocket();
+				sockets.push(s);
+				return s;
+			},
+			wsUrl: () => 'wss://localhost:8443/api/live',
+			onInvalidate: () => {},
+			onResync: () => {},
+			randomFn: () => 0.5
+		});
+
+		conn.start();
+		await vi.advanceTimersByTimeAsync(0);
+		const ws = sockets[0];
+		ws.emitOpen();
+		ws.emitFrame({
+			v: 1,
+			type: 'live.ready',
+			message_id: MID,
+			request_id: null,
+			session_id: null,
+			seq: 1,
+			sent_at: '2026-10-10T10:00:00Z',
+			payload: { session_id: SID, account_id: AID, heartbeat_interval_ms: 15000 },
+			error: null
+		});
+
+		expect(ws.closed).toBe(true);
+		expect(conn.getState()).toBe('reconnecting');
 		conn.stop();
 	});
 });

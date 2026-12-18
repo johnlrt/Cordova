@@ -6,6 +6,7 @@ use rustls_pki_types::pem::PemObject;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -43,6 +44,34 @@ impl fmt::Display for ProxyConfig {
     }
 }
 
+const SOCKS5_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn percent_decode_component(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                bail!("invalid percent-encoding in proxy credential");
+            }
+            let h1 = char::from(bytes[i + 1]).to_digit(16);
+            let h2 = char::from(bytes[i + 2]).to_digit(16);
+            match (h1, h2) {
+                (Some(a), Some(b)) => {
+                    out.push(((a << 4) | b) as u8);
+                    i += 3;
+                    continue;
+                }
+                _ => bail!("invalid hex escape in proxy credential"),
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).context("proxy credential is not valid UTF-8")
+}
+
 pub fn parse_socks5h_url(raw: &str) -> Result<ProxyConfig> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).context("invalid proxy URL")?;
@@ -63,9 +92,12 @@ pub fn parse_socks5h_url(raw: &str) -> Result<ProxyConfig> {
     let username = if parsed.username().is_empty() {
         None
     } else {
-        Some(parsed.username().to_string())
+        Some(percent_decode_component(parsed.username())?)
     };
-    let password = parsed.password().map(|s| s.to_string());
+    let password = match parsed.password() {
+        Some(p) => Some(percent_decode_component(p)?),
+        None => None,
+    };
 
     let mut red = parsed.clone();
     if username.is_some() || password.is_some() {
@@ -170,19 +202,32 @@ pub async fn socks5h_connect(
         bail!("target hostname length invalid for SOCKS5h ATYP=0x03");
     }
 
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
-        .await
-        .with_context(|| format!("fail-closed: unable to reach SOCKS5h proxy {}", proxy))?;
+    let mut stream = tokio::time::timeout(
+        SOCKS5_IO_TIMEOUT,
+        TcpStream::connect((proxy.host.as_str(), proxy.port)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("fail-closed: SOCKS5h TCP connect timed out for {}", proxy))?
+    .with_context(|| format!("fail-closed: unable to reach SOCKS5h proxy {}", proxy))?;
 
     // 1. Greeting
     let has_auth = proxy.username.is_some();
     if has_auth {
-        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+        tokio::time::timeout(
+            SOCKS5_IO_TIMEOUT,
+            stream.write_all(&[0x05, 0x02, 0x00, 0x02]),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5h greeting write timed out"))??;
     } else {
-        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+        tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.write_all(&[0x05, 0x01, 0x00]))
+            .await
+            .map_err(|_| anyhow::anyhow!("SOCKS5h greeting write timed out"))??;
     }
     let mut method_rep = [0u8; 2];
-    stream.read_exact(&mut method_rep).await?;
+    tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut method_rep))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5h greeting read timed out"))??;
     if method_rep[0] != 0x05 {
         bail!(
             "invalid SOCKS version {} from proxy {}",
@@ -205,9 +250,13 @@ pub async fn socks5h_connect(
             auth_req.extend_from_slice(user.as_bytes());
             auth_req.push(pass.len() as u8);
             auth_req.extend_from_slice(pass.as_bytes());
-            stream.write_all(&auth_req).await?;
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.write_all(&auth_req))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5h auth write timed out"))??;
             let mut auth_rep = [0u8; 2];
-            stream.read_exact(&mut auth_rep).await?;
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut auth_rep))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5h auth read timed out"))??;
             if auth_rep[1] != 0x00 {
                 bail!("SOCKS5h proxy {} rejected credentials", proxy);
             }
@@ -224,10 +273,14 @@ pub async fn socks5h_connect(
     conn_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
     conn_req.extend_from_slice(host_bytes);
     conn_req.extend_from_slice(&target_port.to_be_bytes());
-    stream.write_all(&conn_req).await?;
+    tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.write_all(&conn_req))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5h connect write timed out"))??;
 
     let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr).await?;
+    tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut hdr))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5h connect read timed out"))??;
     if hdr[0] != 0x05 || hdr[1] != 0x00 {
         bail!(
             "SOCKS5h proxy {} failed to tunnel connect (reply=0x{:02x})",
@@ -238,17 +291,25 @@ pub async fn socks5h_connect(
     match hdr[3] {
         0x01 => {
             let mut skip = [0u8; 6];
-            stream.read_exact(&mut skip).await?;
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut skip))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5h bind read timed out"))??;
         }
         0x03 => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await?;
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut len))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5h bind read timed out"))??;
             let mut skip = vec![0u8; len[0] as usize + 2];
-            stream.read_exact(&mut skip).await?;
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut skip))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5h bind read timed out"))??;
         }
         0x04 => {
             let mut skip = [0u8; 18];
-            stream.read_exact(&mut skip).await?;
+            tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut skip))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5h bind read timed out"))??;
         }
         other => bail!(
             "SOCKS5h proxy {} returned invalid ATYP 0x{:02x}",
@@ -266,6 +327,16 @@ pub async fn connect_ws_stream(
     ca_cert: Option<&Path>,
     proxy_url: Option<&str>,
 ) -> Result<WsSocket> {
+    connect_ws_stream_with_options(ws_url, auth_bearer, ca_cert, proxy_url, false).await
+}
+
+pub async fn connect_ws_stream_with_options(
+    ws_url: &str,
+    auth_bearer: &str,
+    ca_cert: Option<&Path>,
+    proxy_url: Option<&str>,
+    allow_insecure_transport: bool,
+) -> Result<WsSocket> {
     let parsed = Url::parse(ws_url).context("invalid websocket URL")?;
     let host = parsed
         .host_str()
@@ -273,7 +344,14 @@ pub async fn connect_ws_stream(
         .to_string();
     let is_tls = match parsed.scheme() {
         "wss" => true,
-        "ws" => false,
+        "ws" => {
+            if !allow_insecure_transport {
+                bail!(
+                    "plaintext ws:// transport refused unless --dev-insecure-transport is enabled"
+                );
+            }
+            false
+        }
         other => bail!("unsupported websocket scheme: {}", other),
     };
     let port = parsed
@@ -399,5 +477,18 @@ mod tests {
             .unwrap();
         srv.await.unwrap();
         assert_eq!(*observed_host.lock().await, "nonexistent.cordova.onion");
+    }
+
+    #[tokio::test]
+    async fn test_percent_decoded_socks5h_and_ws_rejects_cleartext_by_default() {
+        let px = parse_socks5h_url("socks5h://user%40ex:p%3Ass%251@127.0.0.1:9050").unwrap();
+        assert_eq!(px.username.as_deref(), Some("user@ex"));
+        assert_eq!(px.password.as_deref(), Some("p:ss%1"));
+
+        let err = connect_ws_stream("ws://127.0.0.1:9999/api/node/ws", "tok", None, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("ws://"));
     }
 }

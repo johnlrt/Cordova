@@ -1,52 +1,29 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use cordova_node::{auth, backend, config, ws};
 use cordova_node_credentials::{load_proxy_password, store_proxy_password};
 use cordova_node_model_manager::{parse_catalog_verifying_key, DownloadPolicy, ModelManager};
 use cordova_node_proxy::{build_http_client, parse_socks5h_url};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use url::Url;
 
-const NODE_BEGINNER_GUIDE: &str = r#"=== МИНИ-ГАЙД ДЛЯ ЧАЙНИКОВ: cordova-node.exe (ПК-2: Нода с LLM) ===
+const NODE_BEGINNER_GUIDE: &str = r#"=== CORDOVA NODE GUIDE (cordova-node) ===
 
-ЧТО ЭТО ТАКОЕ:
-  Это программа для ПК-2 с нейросетью. Она подключается к серверу (ПК-1) по WebSocket
-  и крутит модель deepseek-r1:1.5b через llama-server.exe (или в тестовом mock-режиме).
+1. Enroll this node with a Cordova server:
+   cordova-node login --server https://cordova.example.invalid --name my-node
 
-ВАЖНО ПРО OLLAMA И LLAMA-SERVER.EXE:
-  --backend llama работает только по протоколу llama.cpp (llama-server.exe), НЕ через API Ollama!
-  1) Скачайте llama-server.exe (+ все .dll из архива) из релизов ggml-org/llama.cpp на GitHub.
-  2) Возьмите файл модели .gguf (например с HuggingFace: bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF)
-     или вытащите путь к уже скачанному blob-файлу Ollama командой:
-       ollama show deepseek-r1:1.5b --modelfile | Select-String "^FROM "
+2. Run with a local llama.cpp backend:
+   cordova-node run --backend llama --llama-bin ./llama-server --llama-model ./model.gguf --model cordova-chat-small-v1
 
-ШАГ 1. Зарегистрируйте ноду на сервере (один раз; подставьте IP ПК-1):
-  $env:CORDOVA_FORCE_FILE_CREDENTIALS="1"
-  .\cordova-node.exe --config .\node-config.json login --server http://192.168.1.10:8443 --name node-pc2
-  (или просто: .\enroll-node.ps1 -ServerUrl http://192.168.1.10:8443)
-  Когда появится код вида XXXX-YYYY — подтвердите его на ПК-3 командой:
-  .\cordova-user-test.exe --server http://192.168.1.10:8443 --approve-device-code XXXX-YYYY --node-name node-pc2
+3. Run with an existing loopback llama-server endpoint:
+   cordova-node run --backend llama --llama-url http://127.0.0.1:8081 --llama-api-key <key> --model cordova-chat-small-v1
 
-ШАГ 2. Запустите ноду (выберите один из 3 вариантов):
-  А) С реальным llama-server.exe и GGUF (рекомендуется для полной проверки):
-     .\cordova-node.exe --config .\node-config.json run --backend llama --llama-bin .\llama-server.exe --llama-model .\DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf --model deepseek-r1:1.5b --llama-ready-timeout-secs 60 --dev-allow-unverified-prompt
-     (или: .\start-node.ps1 -LlamaBin .\llama-server.exe -LlamaModel .\DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf)
-
-  Б) Если llama-server.exe уже запущен у вас отдельно на порту 8081:
-     .\cordova-node.exe --config .\node-config.json run --backend llama --llama-url http://127.0.0.1:8081 --model deepseek-r1:1.5b --dev-allow-unverified-prompt
-
-  В) Быстрая проверка сети без весов нейросети (заглушка):
-     .\cordova-node.exe --config .\node-config.json run --backend mock --model deepseek-r1:1.5b
-
-ШАГ 3. Что должно появиться в логах при успехе:
-  - llama-server ready at http://127.0.0.1:8081...
-  - Connected to coordinator (node_id=..., session_id=...)
-  - inference.start received: ... model=deepseek-r1:1.5b ...
-  - inference.complete: ... finish_reason=stop
+4. Development-only insecure transport (http:// / ws://):
+   Pass --dev-insecure-transport explicitly on localhost/LAN dev servers.
 "#;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -61,7 +38,7 @@ enum BackendMode {
 #[command(
     name = "cordova-node",
     about = "Cordova community inference node",
-    after_help = "Подсказка: выполните `cordova-node.exe guide` (или `--help`) для мини-гайда для чайников (ПК-2).",
+    after_help = "Run `cordova-node guide` for quick usage examples or `cordova-node wizard` for interactive setup.",
     after_long_help = NODE_BEGINNER_GUIDE
 )]
 struct Cli {
@@ -118,6 +95,15 @@ struct Cli {
     )]
     dev_insecure_catalog: bool,
 
+    /// Allow plaintext http:// and ws:// coordinator transport (development only)
+    #[arg(
+        long,
+        env = "CORDOVA_DEV_INSECURE_TRANSPORT",
+        global = true,
+        default_value_t = false
+    )]
+    dev_insecure_transport: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -126,7 +112,7 @@ struct Cli {
 enum Commands {
     /// Enroll this node using device-code flow
     Login {
-        #[arg(long, default_value = "http://127.0.0.1:8443")]
+        #[arg(long, default_value = "https://127.0.0.1:8443")]
         server: String,
         #[arg(long, default_value = "my-node")]
         name: String,
@@ -141,6 +127,9 @@ enum Commands {
         /// Existing llama-server HTTP endpoint (mutually exclusive with --llama-bin/--llama-model)
         #[arg(long)]
         llama_url: Option<String>,
+        /// API key for existing loopback llama-server endpoint (required with --llama-url)
+        #[arg(long, env = "CORDOVA_LLAMA_API_KEY")]
+        llama_api_key: Option<String>,
         /// Path to local llama-server executable (must be paired with --llama-model)
         #[arg(long)]
         llama_bin: Option<PathBuf>,
@@ -176,8 +165,10 @@ enum Commands {
     },
     /// Remove local node credentials and advise on server revocation
     Logout,
-    /// Показать мини-гайд для чайников (ПК-2: нода с LLM)
+    /// Print operator guide
     Guide,
+    /// Explicit interactive setup wizard (requires TTY)
+    Wizard,
 }
 
 fn prepare_proxy_url(
@@ -211,28 +202,44 @@ fn prepare_proxy_url(
     Ok(Some(raw))
 }
 
+fn escape_xml_attr_or_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn escape_systemd_arg(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn generate_user_service_definition(os: &str, cfg_path: &Path) -> (PathBuf, String) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    let raw_cfg = cfg_path.display().to_string();
+    let xml_cfg = escape_xml_attr_or_text(&raw_cfg);
     match os {
         "macos" => (
             PathBuf::from(&home).join("Library/LaunchAgents/io.cordova.node.plist"),
             format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>io.cordova.node</string><key>ProgramArguments</key><array><string>cordova-node</string><string>--config</string><string>{}</string><string>run</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
-                cfg_path.display()
+                xml_cfg
             ),
         ),
         "windows" => (
             cfg_path.with_file_name("cordova-node-task.xml"),
             format!(
-                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions><Exec><Command>cordova-node.exe</Command><Arguments>--config \"{}\" run</Arguments></Exec></Actions></Task>\n",
-                cfg_path.display()
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions><Exec><Command>cordova-node.exe</Command><Arguments>--config &quot;{}&quot; run</Arguments></Exec></Actions></Task>\n",
+                xml_cfg
             ),
         ),
         _ => (
             PathBuf::from(&home).join(".config/systemd/user/cordova-node.service"),
             format!(
-                "[Unit]\nDescription=Cordova Community Inference Node\nAfter=network-online.target\n\n[Service]\nExecStart=cordova-node --config {} run\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
-                cfg_path.display()
+                "[Unit]\nDescription=Cordova Community Inference Node\nAfter=network-online.target\n\n[Service]\nExecStart=cordova-node --config \"{}\" run\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+                escape_systemd_arg(&raw_cfg)
             ),
         ),
     }
@@ -261,16 +268,30 @@ fn normalize_server_url(raw: &str) -> String {
     if s.is_empty() {
         return s;
     }
-    if !s.starts_with("http://") && !s.starts_with("https://") {
-        s = format!("http://{}", s);
+    let had_scheme = s.starts_with("http://") || s.starts_with("https://");
+    if !had_scheme {
+        s = format!("https://{}", s);
     }
     if let Ok(mut u) = Url::parse(&s) {
-        if u.port().is_none() && u.scheme() == "http" {
+        if !had_scheme && u.port().is_none() {
             let _ = u.set_port(Some(8443));
         }
         return u.to_string().trim_end_matches('/').to_string();
     }
     s
+}
+
+fn validate_transport_url(raw: &str, allow_insecure: bool) -> Result<()> {
+    let u = Url::parse(raw).map_err(|e| anyhow::anyhow!("invalid server URL: {e}"))?;
+    match u.scheme() {
+        "https" | "wss" => Ok(()),
+        "http" | "ws" if allow_insecure => Ok(()),
+        "http" | "ws" => bail!(
+            "insecure transport scheme {}:// requires explicit --dev-insecure-transport",
+            u.scheme()
+        ),
+        other => bail!("unsupported server URL scheme: {}", other),
+    }
 }
 
 fn clean_path_input(raw: &str) -> PathBuf {
@@ -296,16 +317,9 @@ fn prompt_line(prompt: &str) -> Result<String> {
     let mut line = String::new();
     let n = io::stdin().read_line(&mut line)?;
     if n == 0 {
-        bail!("входной поток закрыт (EOF)");
+        bail!("input stream closed (EOF)");
     }
     Ok(line.trim().to_string())
-}
-
-fn wait_enter_before_close() {
-    print!("\nНажмите Enter, чтобы закрыть окно...");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
 }
 
 fn auto_detect_llama_bin(base_dir: &Path) -> Option<PathBuf> {
@@ -376,38 +390,42 @@ async fn enroll_node_interactive(
     cfg_path: &Path,
     ca_cert: Option<&Path>,
     proxy_url: Option<&str>,
+    allow_insecure_transport: bool,
 ) -> Result<config::NodeConfig> {
     let server_raw = loop {
-        let inp = prompt_line("Введите IP или адрес сервера ПК-1 (например 192.168.1.10): ")?;
+        let inp = prompt_line("Coordinator host or URL (e.g. https://127.0.0.1:8443): ")?;
         let norm = normalize_server_url(&inp);
-        if !norm.is_empty() && Url::parse(&norm).is_ok() {
+        if !norm.is_empty() && validate_transport_url(&norm, allow_insecure_transport).is_ok() {
             break norm;
         }
-        println!("   [!] Введите корректный IP или URL, например 192.168.1.10");
+        println!("   [!] Enter a valid https:// URL (or http:// with --dev-insecure-transport)");
     };
-    let mut name = prompt_line("Имя этого компьютера / ноды [Enter = node-pc2]: ")?;
+    let mut name = prompt_line("Node display name [Enter = node-1]: ")?;
     if name.is_empty() {
-        name = "node-pc2".to_string();
+        name = "node-1".to_string();
     }
 
     let salt = config::generate_or_load_salt(cfg_path);
     let hwid = config::compute_hwid_hash(&salt);
     let http = build_http_client(ca_cert, proxy_url)?;
-    println!("\nПодключаюсь к {} ...", server_raw);
+    println!("\nConnecting to {} ...", server_raw);
     let enr = auth::start_enrollment(&http, &server_raw, &hwid, &name).await?;
 
     println!("\n====================================================");
-    println!("  КОД ПОДКЛЮЧЕНИЯ НОДЫ:  {}", enr.user_code);
+    println!("  USER ENROLLMENT CODE:  {}", enr.user_code);
     println!("====================================================");
-    println!("Откройте на ПК-3 программу cordova-user-test.exe,");
-    println!("выберите пункт [1] и введите этот код: {}", enr.user_code);
-    println!("Жду подтверждения с ПК-3 (до {})...\n", enr.expires_at);
+    println!(
+        "Open {} and approve code: {}",
+        enr.verification_uri, enr.user_code
+    );
+    println!("Waiting for approval (expires at {})...\n", enr.expires_at);
 
-    let tok = auth::poll_enrollment_token(
+    let tok = auth::poll_enrollment_token_until(
         &http,
         &server_raw,
         &enr.device_code,
         enr.poll_interval_seconds,
+        Some(&enr.expires_at),
     )
     .await?;
 
@@ -419,13 +437,14 @@ async fn enroll_node_interactive(
     };
     config::save_config(cfg_path, &node_cfg)?;
     println!(
-        "\n[OK] Нода {} успешно привязана и сохранена в {}\n",
+        "\n[OK] Enrolled node {} and saved credentials to {}\n",
         node_cfg.node_id,
         cfg_path.display()
     );
     Ok(node_cfg)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_interactive_node_wizard(
     cfg_path: &Path,
     ca_cert: Option<PathBuf>,
@@ -433,22 +452,28 @@ async fn run_interactive_node_wizard(
     catalog_pubkey: Option<String>,
     allowed_model_hosts: String,
     dev_insecure_catalog: bool,
+    dev_insecure_transport: bool,
     settings: &config::NodeSettings,
 ) -> Result<()> {
-    std::env::set_var("CORDOVA_FORCE_FILE_CREDENTIALS", "1");
-
     let base_dir = exe_dir_or_cwd();
     println!("============================================================");
-    println!("  CORDOVA — ПК-2 (НОДА С НЕЙРОСЕТЬЮ) — ПРОСТОЙ ЗАПУСК");
+    println!("  CORDOVA NODE - INTERACTIVE SETUP WIZARD");
     println!("============================================================\n");
 
     let mut cfg = match config::load_config(cfg_path) {
         Ok(c) => c,
         Err(_) => {
-            println!("Нода ещё не привязана к серверу ПК-1. Начнём быструю привязку:\n");
-            enroll_node_interactive(cfg_path, ca_cert.as_deref(), proxy_url.as_deref()).await?
+            println!("Node is not enrolled yet. Starting device-code enrollment:\n");
+            enroll_node_interactive(
+                cfg_path,
+                ca_cert.as_deref(),
+                proxy_url.as_deref(),
+                dev_insecure_transport,
+            )
+            .await?
         }
     };
+    validate_transport_url(&cfg.server_origin, dev_insecure_transport)?;
 
     let model_dir = settings
         .model_dir
@@ -477,43 +502,51 @@ async fn run_interactive_node_wizard(
         proxy_url.clone(),
     ));
 
+    let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shut_tx.send(true);
+    });
+
     loop {
         println!("============================================================");
         println!(
-            "  Сервер ПК-1: {} | Нода: {}",
+            "  Coordinator: {} | Node: {}",
             cfg.server_origin, cfg.node_id
         );
         println!("============================================================");
-        println!("  [1] Запустить с реальной нейросетью (llama-server.exe + .gguf)");
-        println!("  [2] Подключиться к уже запущенному llama-server (http://127.0.0.1:8081)");
-        println!("  [3] Быстрый тест сети БЕЗ нейросети (режим заглушки / Mock)");
-        println!("  [4] Перепривязать ноду к другому серверу ПК-1");
-        println!("  [0] Выход");
+        println!("  [1] Run with local llama-server + .gguf");
+        println!("  [2] Connect to existing loopback llama-server (http://127.0.0.1:8081)");
+        println!("  [3] Run mock backend (no model weights)");
+        println!("  [4] Re-enroll node");
+        println!("  [0] Exit");
         println!("------------------------------------------------------------");
 
-        let choice = prompt_line("Выберите режим [Enter = 1]: ")?;
+        let choice = prompt_line("Select mode [Enter = 1]: ")?;
         let choice = if choice.is_empty() {
             "1".to_string()
         } else {
             choice
         };
 
-        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = shut_tx.send(true);
-        });
         let opts = ws::ClientOptions {
             ca_cert: ca_cert.clone(),
             proxy_url: proxy_url.clone(),
+            allow_insecure_transport: dev_insecure_transport,
+            max_concurrency: settings.max_concurrency.max(1),
             ..Default::default()
         };
 
         match choice.as_str() {
             "0" => return Ok(()),
             "4" => {
-                cfg = enroll_node_interactive(cfg_path, ca_cert.as_deref(), proxy_url.as_deref())
-                    .await?;
+                cfg = enroll_node_interactive(
+                    cfg_path,
+                    ca_cert.as_deref(),
+                    proxy_url.as_deref(),
+                    dev_insecure_transport,
+                )
+                .await?;
                 continue;
             }
             "1" => {
@@ -521,18 +554,16 @@ async fn run_interactive_node_wizard(
                 let llama_bin = loop {
                     let msg = match &detected_bin {
                         Some(p) => {
-                            format!("1) Путь к llama-server.exe [Enter = {}]: ", p.display())
+                            format!("1) Path to llama-server [Enter = {}]: ", p.display())
                         }
-                        None => {
-                            "1) Перетащите сюда llama-server.exe (или введите путь): ".to_string()
-                        }
+                        None => "1) Path to llama-server executable: ".to_string(),
                     };
                     let raw = prompt_line(&msg)?;
                     let cand = if raw.is_empty() {
                         match &detected_bin {
                             Some(p) => p.clone(),
                             None => {
-                                println!("   [!] Путь не указан. Скачайте llama-server.exe из релизов llama.cpp.");
+                                println!("   [!] Path required.");
                                 continue;
                             }
                         }
@@ -542,24 +573,21 @@ async fn run_interactive_node_wizard(
                     if cand.is_file() {
                         break cand;
                     }
-                    println!("   [!] Файл не найден: {}", cand.display());
+                    println!("   [!] File not found: {}", cand.display());
                 };
 
                 let detected_gguf = auto_detect_gguf(&base_dir);
                 let llama_model = loop {
                     let msg = match &detected_gguf {
-                        Some(p) => format!(
-                            "2) Путь к файлу модели .gguf [Enter = {}]: ",
-                            p.display()
-                        ),
-                        None => "2) Перетащите сюда файл .gguf (например DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf): ".to_string(),
+                        Some(p) => format!("2) Path to .gguf model [Enter = {}]: ", p.display()),
+                        None => "2) Path to .gguf model file: ".to_string(),
                     };
                     let raw = prompt_line(&msg)?;
                     let cand = if raw.is_empty() {
                         match &detected_gguf {
                             Some(p) => p.clone(),
                             None => {
-                                println!("   [!] Путь к .gguf не указан.");
+                                println!("   [!] Path to .gguf required.");
                                 continue;
                             }
                         }
@@ -569,12 +597,13 @@ async fn run_interactive_node_wizard(
                     if cand.is_file() {
                         break cand;
                     }
-                    println!("   [!] Файл не найден: {}", cand.display());
+                    println!("   [!] File not found: {}", cand.display());
                 };
 
-                let mut model = prompt_line("3) Имя модели в сети [Enter = deepseek-r1:1.5b]: ")?;
+                let mut model =
+                    prompt_line("3) Catalog model ID [Enter = cordova-chat-small-v1]: ")?;
                 if model.is_empty() {
-                    model = "deepseek-r1:1.5b".to_string();
+                    model = "cordova-chat-small-v1".to_string();
                 }
 
                 let llama_cfg = backend::LlamaConfig::from_args(
@@ -585,51 +614,56 @@ async fn run_interactive_node_wizard(
                     model,
                     60,
                 )?
-                .with_dev_unverified_prompt(true);
+                .with_max_slots(settings.max_concurrency);
 
                 println!(
-                    "\nЗапускаю llama-server.exe для модели {} (жду готовности /health)...",
+                    "\nStarting llama-server for {} (waiting for /health)...",
                     llama_cfg.model_id
                 );
                 let bk =
                     Arc::new(backend::LlamaServerBackend::start_from_config(&llama_cfg).await?);
                 println!(
-                    "[OK] llama-server готов на {}; подключаюсь к {} ...\n(Не закрывайте окно. Для остановки нажмите Ctrl+C)",
+                    "[OK] llama-server ready at {}; connecting to {} ...\n(Press Ctrl+C to stop)",
                     bk.endpoint, cfg.server_origin
                 );
                 ws::run_node_loop_with_options(cfg, bk, Some(model_mgr), opts, shut_rx).await?;
                 return Ok(());
             }
             "2" => {
-                let mut llama_url = prompt_line(
-                    "1) Адрес уже запущенного llama-server [Enter = http://127.0.0.1:8081]: ",
-                )?;
+                let mut llama_url =
+                    prompt_line("1) Loopback llama-server URL [Enter = http://127.0.0.1:8081]: ")?;
                 if llama_url.is_empty() {
                     llama_url = "http://127.0.0.1:8081".to_string();
                 }
-                let mut model = prompt_line("2) Имя модели в сети [Enter = deepseek-r1:1.5b]: ")?;
+                let llama_api_key = prompt_line("2) Loopback llama-server API key: ")?;
+                if llama_api_key.trim().is_empty() {
+                    bail!("--llama-url requires an API key (set CORDOVA_LLAMA_API_KEY or pass it here)");
+                }
+                let mut model =
+                    prompt_line("3) Catalog model ID [Enter = cordova-chat-small-v1]: ")?;
                 if model.is_empty() {
-                    model = "deepseek-r1:1.5b".to_string();
+                    model = "cordova-chat-small-v1".to_string();
                 }
                 let llama_cfg =
                     backend::LlamaConfig::from_args(Some(llama_url), None, None, 8081, model, 30)?
-                        .with_dev_unverified_prompt(true);
+                        .with_llama_api_key(Some(llama_api_key))
+                        .with_max_slots(settings.max_concurrency);
                 let bk =
                     Arc::new(backend::LlamaServerBackend::start_from_config(&llama_cfg).await?);
                 println!(
-                    "[OK] llama-server готов на {}; подключаюсь к {} ...\n(Не закрывайте окно. Для остановки нажмите Ctrl+C)",
+                    "[OK] llama-server ready at {}; connecting to {} ...\n(Press Ctrl+C to stop)",
                     bk.endpoint, cfg.server_origin
                 );
                 ws::run_node_loop_with_options(cfg, bk, Some(model_mgr), opts, shut_rx).await?;
                 return Ok(());
             }
             "3" => {
-                let mut model = prompt_line("Имя модели для теста [Enter = deepseek-r1:1.5b]: ")?;
+                let mut model = prompt_line("Catalog model ID [Enter = cordova-chat-small-v1]: ")?;
                 if model.is_empty() {
-                    model = "deepseek-r1:1.5b".to_string();
+                    model = "cordova-chat-small-v1".to_string();
                 }
                 println!(
-                    "\n[OK] Запускаю ноду {} в тестовом MOCK-режиме -> {}\n(Не закрывайте окно. Для остановки нажмите Ctrl+C)",
+                    "\n[OK] Starting node {} (mock backend) -> {}\n(Press Ctrl+C to stop)",
                     cfg.node_id, cfg.server_origin
                 );
                 let bk = Arc::new(backend::MockBackend {
@@ -640,7 +674,7 @@ async fn run_interactive_node_wizard(
                 return Ok(());
             }
             _ => {
-                println!("   [!] Неверный выбор, введите цифру от 0 до 4.\n");
+                println!("   [!] Invalid selection, choose 0..4.\n");
             }
         }
     }
@@ -650,14 +684,7 @@ async fn run_interactive_node_wizard(
 async fn main() -> Result<()> {
     init_console_utf8();
     let cli = Cli::parse();
-    let interactive = cli.command.is_none();
-    let cfg_path = cli.config.unwrap_or_else(|| {
-        if interactive {
-            exe_dir_or_cwd().join("node-config.json")
-        } else {
-            config::default_config_path()
-        }
-    });
+    let cfg_path = cli.config.unwrap_or_else(config::default_config_path);
     let mut settings = config::load_settings(&cfg_path);
 
     if let Some(md) = cli.model_dir {
@@ -681,35 +708,37 @@ async fn main() -> Result<()> {
 
     let ca_cert = cli.ca_cert;
     let proxy_url = prepare_proxy_url(cli.proxy.as_deref(), &settings, &cfg_path)?;
+    let allow_insecure_transport = cli.dev_insecure_transport;
 
     let Some(command) = cli.command else {
-        if let Err(e) = run_interactive_node_wizard(
-            &cfg_path,
-            ca_cert,
-            proxy_url,
-            cli.catalog_pubkey,
-            cli.allowed_model_hosts,
-            cli.dev_insecure_catalog,
-            &settings,
-        )
-        .await
-        {
-            let msg = format!("{e:#}");
-            eprintln!("\n[ОШИБКА] {msg}");
-            if !msg.contains("EOF") {
-                wait_enter_before_close();
-            }
-            std::process::exit(1);
-        }
-        return Ok(());
+        let _ = Cli::command().print_help();
+        eprintln!();
+        bail!("subcommand required (run `cordova-node wizard` for interactive setup)");
     };
 
     match command {
+        Commands::Wizard => {
+            if !std::io::stdin().is_terminal() {
+                bail!("interactive wizard requires a terminal (TTY)");
+            }
+            run_interactive_node_wizard(
+                &cfg_path,
+                ca_cert,
+                proxy_url,
+                cli.catalog_pubkey,
+                cli.allowed_model_hosts,
+                cli.dev_insecure_catalog,
+                allow_insecure_transport,
+                &settings,
+            )
+            .await?;
+        }
         Commands::Login {
             server,
             name,
             install_service,
         } => {
+            validate_transport_url(&server, allow_insecure_transport)?;
             if let Some(px) = &proxy_url {
                 settings.proxy_url = Some(config::strip_proxy_password(px));
                 config::save_settings(&cfg_path, &settings)?;
@@ -723,11 +752,12 @@ async fn main() -> Result<()> {
                 enr.verification_uri, enr.user_code
             );
             println!("Waiting for approval (expires at {})...", enr.expires_at);
-            let tok = auth::poll_enrollment_token(
+            let tok = auth::poll_enrollment_token_until(
                 &http,
                 &server,
                 &enr.device_code,
                 enr.poll_interval_seconds,
+                Some(&enr.expires_at),
             )
             .await?;
             config::save_config(
@@ -760,6 +790,7 @@ async fn main() -> Result<()> {
         Commands::Run {
             backend,
             llama_url,
+            llama_api_key,
             llama_bin,
             llama_model,
             llama_port,
@@ -768,6 +799,7 @@ async fn main() -> Result<()> {
             dev_allow_unverified_prompt,
         } => {
             let cfg = config::load_config(&cfg_path)?;
+            validate_transport_url(&cfg.server_origin, allow_insecure_transport)?;
             let model_dir = settings
                 .model_dir
                 .clone()
@@ -807,6 +839,9 @@ async fn main() -> Result<()> {
             let opts = ws::ClientOptions {
                 ca_cert,
                 proxy_url,
+                allow_insecure_transport,
+                allow_dev_unverified_prompt: dev_allow_unverified_prompt,
+                max_concurrency: settings.max_concurrency.max(1),
                 ..Default::default()
             };
 
@@ -820,6 +855,8 @@ async fn main() -> Result<()> {
                         model,
                         llama_ready_timeout_secs,
                     )?
+                    .with_llama_api_key(llama_api_key)
+                    .with_max_slots(settings.max_concurrency)
                     .with_dev_unverified_prompt(dev_allow_unverified_prompt);
                     println!(
                         "Starting llama.cpp backend for model {} (waiting for /health readiness)...",
@@ -1158,7 +1195,7 @@ mod tests {
     fn test_wizard_url_and_path_helpers() {
         assert_eq!(
             normalize_server_url("192.168.1.10"),
-            "http://192.168.1.10:8443"
+            "https://192.168.1.10:8443"
         );
         assert_eq!(
             normalize_server_url("http://192.168.1.10:9000/"),
@@ -1168,6 +1205,11 @@ mod tests {
             normalize_server_url(" https://cordova.example/ "),
             "https://cordova.example"
         );
+        assert!(validate_transport_url("https://192.168.1.10:8443", false).is_ok());
+        assert!(validate_transport_url("http://192.168.1.10:8443", false).is_err());
+        assert!(validate_transport_url("http://192.168.1.10:8443", true).is_ok());
+        let no_cmd = Cli::try_parse_from(["cordova-node"]).unwrap();
+        assert!(no_cmd.command.is_none());
         assert_eq!(
             clean_path_input(r#"  "C:\Models\deepseek-r1.gguf"  "#),
             PathBuf::from(r#"C:\Models\deepseek-r1.gguf"#)

@@ -3,6 +3,7 @@
 	import { api } from '$lib/api';
 	import { formatUTC, formatXMR } from '$lib/format';
 	import { connectLive } from '$lib/live';
+	import { createDebouncedReloader } from '$lib/live/debounce';
 	import { sessionStore } from '$lib/state/session.svelte';
 	import type { Balance, Node, UsageRow } from '$lib/types';
 
@@ -36,16 +37,17 @@
 		}
 	}
 
+	const reloader = createDebouncedReloader((signal) => load(signal), 250);
+
 	onMount(() => {
-		const ctrl = new AbortController();
-		void load(ctrl.signal);
+		reloader.runNow();
 		const stopLive = connectLive((topic) => {
 			if (topic === 'billing' || topic === 'nodes' || topic === 'usage') {
-				void load();
+				reloader.schedule();
 			}
 		});
 		return () => {
-			ctrl.abort();
+			reloader.dispose();
 			stopLive();
 		};
 	});

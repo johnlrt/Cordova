@@ -370,3 +370,64 @@ func TestRedisStorePersistsHoldsAndSkipsFullLedgerScan(t *testing.T) {
 		}
 	}
 }
+
+func TestRedisStoreP16FrozenPreserveCorruptParseAndReadTimeout(t *testing.T) {
+	opts, err := store.BuildRedisOptions("127.0.0.1:6379", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.ReadTimeout != 6*time.Second {
+		t.Fatalf("expected ReadTimeout=6s to exceed 3s WAITAOF window, got %v", opts.ReadTimeout)
+	}
+
+	srv := startFakeRESPStore(t)
+	rdb := redis.NewClient(&redis.Options{Addr: srv.ln.Addr().String(), Protocol: 2})
+	defer rdb.Close()
+
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	rs := store.NewRedisStoreFromClient(rdb, "cv:v1:", false, func() time.Time { return now })
+	ctx := context.Background()
+
+	// Seed account with Frozen=false, then simulate Lua setting balance:u1.frozen = "1" in Redis.
+	if err := rs.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "u1", BalanceUpdatedAt: now}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.HSet(ctx, "cv:v1:balance:u1", "available", "5000", "frozen", "1").Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating unrelated Account fields while holding Frozen unmodified must NOT clear frozen if it was changed concurrently,
+	// or if read before Lua, must only write frozen when Account.Frozen changed in this Go tx.
+	srv.mu.Lock()
+	srv.cmds = nil
+	srv.mu.Unlock()
+	if err := rs.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"].TOTPEnabled = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotFrozen, _ := rdb.HGetAll(ctx, "cv:v1:balance:u1").Result()
+	if gotFrozen["frozen"] != "1" {
+		t.Fatalf("expected balance:u1.frozen to stay 1, got %q", gotFrozen["frozen"])
+	}
+	srv.mu.Lock()
+	for _, c := range srv.cmds {
+		if strings.Contains(c, "balance:u1 frozen") {
+			srv.mu.Unlock()
+			t.Fatalf("diffPersistTx must not touch balance:u1 frozen when Account.Frozen did not change: %s", c)
+		}
+	}
+	srv.mu.Unlock()
+
+	// Corrupt balance string must fail closed (never coerce to 0).
+	if err := rdb.HSet(ctx, "cv:v1:balance:u1", "available", "not-a-money-int").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rs.WithReadLock(func(tx *store.Tx) error { return nil }); err == nil || !strings.Contains(err.Error(), "corrupt available balance") {
+		t.Fatalf("expected strict parse error on corrupt balance hash, got %v", err)
+	}
+}

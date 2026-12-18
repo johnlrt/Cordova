@@ -78,6 +78,23 @@ type Config struct {
 	InsecureCookies bool
 }
 
+// CursorHMACKey derives a domain-separated 32-byte key for signing pagination cursors (SEC-M2).
+func (c *Config) CursorHMACKey() []byte {
+	if c == nil {
+		return nil
+	}
+	seed := c.Pepper
+	if len(seed) == 0 {
+		seed = c.NodeMasterKey
+	}
+	if len(seed) == 0 {
+		return nil
+	}
+	mac := hmac.New(sha256.New, seed)
+	mac.Write([]byte("cordova-cursor-v1"))
+	return mac.Sum(nil)
+}
+
 // ReadSecretEnv reads an environment secret from ENV_NAME or ENV_NAME_FILE.
 func ReadSecretEnv(key string) (string, error) {
 	if p := strings.TrimSpace(os.Getenv(key + "_FILE")); p != "" {
@@ -344,6 +361,11 @@ func VerifyPasswordCtx(ctx context.Context, pw, stored string) (bool, error) {
 	if err1 != nil || err2 != nil {
 		return false, nil
 	}
+	release, err := AcquireArgonSlot(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	dk, err := scrypt.Key([]byte(pw), salt, 32768, 8, 1, len(want))
 	if err != nil {
 		return false, nil
@@ -459,8 +481,8 @@ func (c *Config) VerifyNodeJWT(token string, now time.Time) (*NodeJWTClaims, err
 	if err := json.Unmarshal(cb, &claims); err != nil {
 		return nil, err
 	}
-	if claims.Iss != "cordova" || claims.Aud != "cordova-node-ws" {
-		return nil, errors.New("invalid iss/aud")
+	if claims.Iss != "cordova" || claims.Aud != "cordova-node-ws" || strings.TrimSpace(claims.Sub) == "" || strings.TrimSpace(claims.JTI) == "" {
+		return nil, errors.New("invalid iss/aud/sub/jti")
 	}
 	const skew = 30
 	if now.Unix() > claims.Exp+skew || now.Unix() < claims.Iat-skew {

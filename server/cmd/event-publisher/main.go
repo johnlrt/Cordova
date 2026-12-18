@@ -91,29 +91,37 @@ func main() {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			var batch []store.LedgerEntry
+			startIdx := lastIdx
 			_ = st.WithReadLock(func(tx *store.Tx) error {
-				for lastIdx < len(tx.Ledger) {
-					e := tx.Ledger[lastIdx]
-					env := events.EventEnvelope{
-						V:          1,
-						EventID:    uuid.NewSHA1(uuid.NameSpaceOID, []byte("ledger:"+e.OperationID)).String(),
-						EventType:  "financial." + e.Kind,
-						OccurredAt: e.CreatedAt.UTC().Format(time.RFC3339Nano),
-						ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
-						RequestID:  e.RequestID,
-						AttemptID:  e.AttemptID,
-						Sequence:   int64(lastIdx + 1),
-						Payload: map[string]any{
-							"ledger_id":    e.LedgerID,
-							"operation_id": e.OperationID,
-							"kind":         e.Kind,
-						},
-					}
-					_ = bus.Publish(ctx, events.TopicAccountUsage, e.OperationID, env)
-					lastIdx++
+				if startIdx < len(tx.Ledger) {
+					batch = append(batch, tx.Ledger[startIdx:]...)
 				}
 				return nil
 			})
+			for i, e := range batch {
+				seq := int64(startIdx + i + 1)
+				env := events.EventEnvelope{
+					V:          1,
+					EventID:    uuid.NewSHA1(uuid.NameSpaceOID, []byte("ledger:"+e.OperationID)).String(),
+					EventType:  "financial." + e.Kind,
+					OccurredAt: e.CreatedAt.UTC().Format(time.RFC3339Nano),
+					ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+					RequestID:  e.RequestID,
+					AttemptID:  e.AttemptID,
+					Sequence:   seq,
+					Payload: map[string]any{
+						"ledger_id":    e.LedgerID,
+						"operation_id": e.OperationID,
+						"kind":         e.Kind,
+					},
+				}
+				if pErr := bus.Publish(ctx, events.TopicAccountUsage, e.OperationID, env); pErr != nil {
+					log.Printf("event-publisher memory publish error (will retry at idx=%d): %v", lastIdx, pErr)
+					break
+				}
+				lastIdx++
+			}
 		}
 	}
 }

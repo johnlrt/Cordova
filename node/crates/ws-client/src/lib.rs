@@ -2,15 +2,18 @@
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use cordova_node_credentials::{compute_hwid_hash, NodeConfig};
-use cordova_node_hardware::probe_hardware;
+use cordova_node_credentials::{redact_proxy_url, NodeConfig};
+use cordova_node_hardware::{compute_hwid_hash, probe_hardware};
 use cordova_node_inference::{BackendChunk, ChatMessage, InferenceBackend, InferenceRequest};
 use cordova_node_model_manager::ModelManager;
 use cordova_node_protocol::{
-    parse_and_validate_frame, sanitize_error_message, validate_delta_text, BenchmarkLease,
-    BenchmarkSlotResult, Envelope, EnvelopeError, Hardware,
+    decode_payload, is_valid_uuid_v4, parse_and_validate_frame, sanitize_error_message,
+    validate_delta_text, BenchmarkSlotResult, BenchmarkStartPayload, CatalogSnapshotPayload,
+    DrainPayload, Envelope, EnvelopeError, Hardware, InferenceCancelPayload, InferenceStartPayload,
+    ModelCommandPayload, ModelRefPayload, NodeModelState, WelcomePayload, OUTGOING_QUEUE_MAX_BYTES,
+    OUTGOING_QUEUE_MAX_FRAMES,
 };
-use cordova_node_proxy::{build_http_client, connect_ws_stream};
+use cordova_node_proxy::{build_http_client, connect_ws_stream_with_options};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use rand::Rng;
@@ -18,15 +21,34 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
+const MAX_WS_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+#[derive(Debug)]
+struct RetryAfterError {
+    delay: Duration,
+    msg: String,
+}
+
+impl fmt::Display for RetryAfterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.msg)
+    }
+}
+
+impl std::error::Error for RetryAfterError {}
 
 #[derive(Debug, Deserialize)]
 pub struct EnrollmentCreated {
@@ -39,11 +61,21 @@ pub struct EnrollmentCreated {
     pub poll_interval_seconds: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct EnrollmentToken {
     pub node_id: String,
     pub node_secret: String,
     pub server_origin: String,
+}
+
+impl fmt::Debug for EnrollmentToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollmentToken")
+            .field("node_id", &self.node_id)
+            .field("node_secret", &"[REDACTED]")
+            .field("server_origin", &self.server_origin)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,12 +88,35 @@ struct TokenResp {
     access_token: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientOptions {
     pub ca_cert: Option<std::path::PathBuf>,
     pub proxy_url: Option<String>,
     pub receive_timeout: Duration,
     pub heartbeat_interval: Duration,
+    pub allow_insecure_transport: bool,
+    pub allow_dev_unverified_prompt: bool,
+    pub max_concurrency: u32,
+}
+
+impl fmt::Debug for ClientOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientOptions")
+            .field("ca_cert", &self.ca_cert)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
+            .field("receive_timeout", &self.receive_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("allow_insecure_transport", &self.allow_insecure_transport)
+            .field(
+                "allow_dev_unverified_prompt",
+                &self.allow_dev_unverified_prompt,
+            )
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
 }
 
 impl Default for ClientOptions {
@@ -71,6 +126,9 @@ impl Default for ClientOptions {
             proxy_url: None,
             receive_timeout: Duration::from_secs(45),
             heartbeat_interval: Duration::from_secs(15),
+            allow_insecure_transport: false,
+            allow_dev_unverified_prompt: false,
+            max_concurrency: 1,
         }
     }
 }
@@ -135,6 +193,16 @@ pub async fn poll_enrollment_token(
     device_code: &str,
     interval_secs: u64,
 ) -> Result<EnrollmentToken> {
+    poll_enrollment_token_until(client, server, device_code, interval_secs, None).await
+}
+
+pub async fn poll_enrollment_token_until(
+    client: &Client,
+    server: &str,
+    device_code: &str,
+    interval_secs: u64,
+    expires_at: Option<&str>,
+) -> Result<EnrollmentToken> {
     #[derive(Serialize)]
     struct Req<'a> {
         device_code: &'a str,
@@ -143,21 +211,29 @@ pub async fn poll_enrollment_token(
         "{}/api/node/enrollments/token",
         server.trim_end_matches('/')
     );
-    let interval = Duration::from_secs(interval_secs.max(1));
+    let interval = Duration::from_secs(interval_secs.clamp(1, MAX_RETRY_AFTER_SECS));
+    let deadline = expires_at
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
     loop {
+        if let Some(dl) = deadline {
+            if Utc::now() >= dl {
+                bail!("enrollment device code expired before operator approval");
+            }
+        }
         let resp = client.post(&url).json(&Req { device_code }).send().await?;
         if resp.status().as_u16() == 428 {
             tokio::time::sleep(interval).await;
             continue;
         }
-        if resp.status().as_u16() == 503 {
+        if resp.status().as_u16() == 503 || resp.status().as_u16() == 429 {
             let retry_after = resp
                 .headers()
                 .get("Retry-After")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(interval.as_secs())
-                .max(1);
+                .clamp(interval.as_secs(), MAX_RETRY_AFTER_SECS);
             tokio::time::sleep(Duration::from_secs(retry_after)).await;
             continue;
         }
@@ -180,6 +256,20 @@ pub async fn fetch_ws_access_token(
         .json(&serde_json::json!({ "node_id": node_id }))
         .send()
         .await?;
+    if chal_resp.status().as_u16() == 503 || chal_resp.status().as_u16() == 429 {
+        let secs = chal_resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .clamp(1, MAX_RETRY_AFTER_SECS);
+        return Err(RetryAfterError {
+            delay: Duration::from_secs(secs),
+            msg: format!("challenge deferred ({})", chal_resp.status()),
+        }
+        .into());
+    }
     if !chal_resp.status().is_success() {
         bail!("challenge failed: {}", chal_resp.status());
     }
@@ -194,6 +284,20 @@ pub async fn fetch_ws_access_token(
         }))
         .send()
         .await?;
+    if tok_resp.status().as_u16() == 503 || tok_resp.status().as_u16() == 429 {
+        let secs = tok_resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .clamp(1, MAX_RETRY_AFTER_SECS);
+        return Err(RetryAfterError {
+            delay: Duration::from_secs(secs),
+            msg: format!("auth token deferred ({})", tok_resp.status()),
+        }
+        .into());
+    }
     if !tok_resp.status().is_success() {
         bail!("auth token failed: {}", tok_resp.status());
     }
@@ -242,6 +346,7 @@ pub async fn run_node_loop_with_options<B: InferenceBackend + 'static>(
 
     loop {
         if *shutdown.borrow() {
+            backend.shutdown().await;
             return Ok(());
         }
         let session_started = Instant::now();
@@ -255,29 +360,284 @@ pub async fn run_node_loop_with_options<B: InferenceBackend + 'static>(
         )
         .await;
         if *shutdown.borrow() {
+            backend.shutdown().await;
             return Ok(());
         }
         if session_started.elapsed() >= Duration::from_secs(60) {
             attempt = 0;
         }
+        let mut retry_delay: Option<Duration> = None;
         match res {
             Ok(()) => attempt = 0,
             Err(e) => {
-                eprintln!("ws session ended: {e:#}");
+                if let Some(ra) = e.downcast_ref::<RetryAfterError>() {
+                    retry_delay = Some(ra.delay);
+                }
+                eprintln!(
+                    "ws session ended: {}",
+                    sanitize_error_message(&format!("{e:#}"))
+                );
                 attempt = attempt.saturating_add(1);
             }
         }
-        let max_ms = (1000u64.saturating_mul(1u64 << attempt.min(6))).min(60_000);
-        let jitter = rand::thread_rng().gen_range(0..=max_ms);
+        let sleep_dur = if let Some(ra) = retry_delay {
+            ra
+        } else {
+            let max_ms = (1000u64.saturating_mul(1u64 << attempt.min(6))).min(60_000);
+            let jitter = rand::thread_rng().gen_range(0..=max_ms);
+            Duration::from_millis(jitter)
+        };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(jitter)) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    backend.shutdown().await;
                     return Ok(());
                 }
             }
         }
     }
+}
+
+struct QueuedFrame {
+    msg_type: String,
+    request_id: Option<String>,
+    payload: Value,
+    error: Option<EnvelopeError>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct QueueInner {
+    items: VecDeque<QueuedFrame>,
+    total_bytes: usize,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct OutboundQueue {
+    inner: Arc<Mutex<QueueInner>>,
+    notify: Arc<Notify>,
+}
+
+impl OutboundQueue {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(QueueInner::default())),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn send(
+        &self,
+        msg_type: String,
+        request_id: Option<String>,
+        payload: Value,
+        error: Option<EnvelopeError>,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&payload)
+            .map(|v| v.len())
+            .unwrap_or(1024)
+            .saturating_add(256);
+        loop {
+            {
+                let mut g = self.inner.lock().await;
+                if g.closed {
+                    bail!("outbound queue closed");
+                }
+                if g.items.len() < OUTGOING_QUEUE_MAX_FRAMES
+                    && g.total_bytes.saturating_add(bytes) <= OUTGOING_QUEUE_MAX_BYTES
+                {
+                    g.total_bytes = g.total_bytes.saturating_add(bytes);
+                    g.items.push_back(QueuedFrame {
+                        msg_type,
+                        request_id,
+                        payload,
+                        error,
+                        bytes,
+                    });
+                    self.notify.notify_waiters();
+                    return Ok(());
+                }
+            }
+            self.notify.notified().await;
+        }
+    }
+
+    async fn try_send(
+        &self,
+        msg_type: String,
+        request_id: Option<String>,
+        payload: Value,
+        error: Option<EnvelopeError>,
+    ) -> bool {
+        let bytes = serde_json::to_vec(&payload)
+            .map(|v| v.len())
+            .unwrap_or(1024)
+            .saturating_add(256);
+        let mut g = self.inner.lock().await;
+        if g.closed
+            || g.items.len() >= OUTGOING_QUEUE_MAX_FRAMES
+            || g.total_bytes.saturating_add(bytes) > OUTGOING_QUEUE_MAX_BYTES
+        {
+            return false;
+        }
+        g.total_bytes = g.total_bytes.saturating_add(bytes);
+        g.items.push_back(QueuedFrame {
+            msg_type,
+            request_id,
+            payload,
+            error,
+            bytes,
+        });
+        self.notify.notify_waiters();
+        true
+    }
+
+    async fn pop(&self) -> Option<QueuedFrame> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut g = self.inner.lock().await;
+                if let Some(item) = g.items.pop_front() {
+                    g.total_bytes = g.total_bytes.saturating_sub(item.bytes);
+                    self.notify.notify_waiters();
+                    return Some(item);
+                }
+                if g.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn close(&self) {
+        let mut g = self.inner.lock().await;
+        g.closed = true;
+        self.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    async fn try_pop_for_test(&self) -> Option<QueuedFrame> {
+        let mut g = self.inner.lock().await;
+        if let Some(item) = g.items.pop_front() {
+            g.total_bytes = g.total_bytes.saturating_sub(item.bytes);
+            Some(item)
+        } else {
+            None
+        }
+    }
+}
+
+struct ActiveTask {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+    leases: Vec<String>,
+}
+
+struct LeaseReleaseGuard {
+    model_mgr: Option<Arc<ModelManager>>,
+    model_id: String,
+    leases: Vec<String>,
+}
+
+impl Drop for LeaseReleaseGuard {
+    fn drop(&mut self) {
+        let Some(mgr) = self.model_mgr.take() else {
+            return;
+        };
+        let model_id = std::mem::take(&mut self.model_id);
+        let leases = std::mem::take(&mut self.leases);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                for l in leases {
+                    mgr.release_lease(&model_id, &l).await;
+                }
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_c3_error(
+    out_tx: &OutboundQueue,
+    request_id: Option<String>,
+    op_type: &str,
+    attempt_id: Option<String>,
+    lease_id: Option<String>,
+    command_id: Option<String>,
+    code: &str,
+    message: &str,
+    retryable: bool,
+) {
+    let _ = out_tx
+        .send(
+            "error".to_string(),
+            request_id,
+            serde_json::json!({
+                "operation_type": op_type,
+                "attempt_id": attempt_id,
+                "lease_id": lease_id,
+                "command_id": command_id,
+            }),
+            Some(EnvelopeError {
+                code: code.to_string(),
+                message: sanitize_error_message(message),
+                retryable,
+            }),
+        )
+        .await;
+}
+
+async fn cancel_all_tasks(
+    tasks_map: &Arc<Mutex<HashMap<String, ActiveTask>>>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    let mut g = tasks_map.lock().await;
+    for (_, task) in g.drain() {
+        let _ = task.cancel_tx.send(true);
+        handles.push(task.handle);
+    }
+    handles
+}
+
+async fn drain_or_cancel_tasks(
+    tasks_map: &Arc<Mutex<HashMap<String, ActiveTask>>>,
+    max_wait: Duration,
+) {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let empty = {
+            let mut g = tasks_map.lock().await;
+            g.retain(|_, t| !t.handle.is_finished());
+            g.is_empty()
+        };
+        if empty || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let handles = cancel_all_tasks(tasks_map).await;
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+    }
+}
+
+fn compute_session_deadline(connection_expires_at: &str) -> tokio::time::Instant {
+    let max_dl = tokio::time::Instant::now() + MAX_WS_LIFETIME;
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(connection_expires_at) else {
+        return max_dl;
+    };
+    let delta = dt.with_timezone(&Utc).signed_duration_since(Utc::now());
+    if delta <= chrono::Duration::zero() {
+        return tokio::time::Instant::now();
+    }
+    let dur = delta
+        .to_std()
+        .unwrap_or(MAX_WS_LIFETIME)
+        .min(MAX_WS_LIFETIME);
+    tokio::time::Instant::now() + dur
 }
 
 pub async fn run_one_session<B: InferenceBackend + 'static>(
@@ -314,17 +674,18 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
         .replacen("http://", "ws://", 1);
     let ws_url = format!("{}/api/node/ws", ws_base);
 
-    let ws_stream = connect_ws_stream(
+    let ws_stream = connect_ws_stream_with_options(
         &ws_url,
         &jwt,
         opts.ca_cert.as_deref(),
         opts.proxy_url.as_deref(),
+        opts.allow_insecure_transport,
     )
     .await?;
     let (mut sink, mut stream) = ws_stream.split();
 
     let hw = local_hardware();
-    let hwid = compute_hwid_hash(&cfg.install_salt);
+    let hwid = compute_hwid_hash(&cfg.install_salt, &hw);
 
     let hello = Envelope {
         v: 1,
@@ -357,37 +718,49 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
     if welcome.msg_type != "welcome" {
         bail!("expected welcome, got {}", welcome.msg_type);
     }
-    let session_id = welcome
-        .session_id
-        .ok_or_else(|| anyhow::anyhow!("welcome missing session_id"))?;
+    let wp: WelcomePayload = decode_payload(&welcome.payload).context("invalid welcome payload")?;
+    if welcome.session_id.as_deref() != Some(wp.session_id.as_str()) || wp.session_id.is_empty() {
+        bail!("welcome envelope and payload session_id mismatch");
+    }
+    let session_id = wp.session_id.clone();
+    let mut active_catalog_version = wp.catalog_version.clone();
     let mut in_seq = welcome.seq;
+    let hb_dur = Duration::from_millis(wp.heartbeat_interval_ms.clamp(1000, 60_000))
+        .min(opts.heartbeat_interval.max(Duration::from_secs(1)));
+    let session_deadline = compute_session_deadline(&wp.connection_expires_at);
+    let session_sleep = tokio::time::sleep_until(session_deadline);
+    tokio::pin!(session_sleep);
+
     println!(
         "Connected to coordinator (node_id={}, session_id={})",
         cfg.node_id, session_id
     );
 
-    let (out_tx, mut out_rx) =
-        mpsc::channel::<(String, Option<String>, Value, Option<EnvelopeError>)>(64);
-
-    let active_tasks: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
+    let out_tx = OutboundQueue::new();
+    let active_tasks: Arc<Mutex<HashMap<String, ActiveTask>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let draining = Arc::new(AtomicBool::new(false));
+    let seen_terminal_attempts = Arc::new(Mutex::new(HashSet::<String>::new()));
 
     let sid_clone = session_id.clone();
+    let out_rx_q = out_tx.clone();
     let writer = tokio::spawn(async move {
         let mut seq: u32 = 1; // hello was seq=1
-        while let Some((msg_type, req_id, payload, error)) = out_rx.recv().await {
-            seq = seq.saturating_add(1);
+        while let Some(item) = out_rx_q.pop().await {
+            let Some(next_seq) = seq.checked_add(1) else {
+                break;
+            };
+            seq = next_seq;
             let env = Envelope {
                 v: 1,
-                msg_type,
+                msg_type: item.msg_type,
                 message_id: Uuid::new_v4().to_string(),
-                request_id: req_id,
+                request_id: item.request_id,
                 session_id: Some(sid_clone.clone()),
                 seq,
                 sent_at: Utc::now().to_rfc3339(),
-                payload,
-                error,
+                payload: item.payload,
+                error: item.error,
             };
             if let Ok(txt) = serde_json::to_string(&env) {
                 if sink.send(Message::Text(txt)).await.is_err() {
@@ -395,32 +768,48 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                 }
             }
         }
+        let _ = sink.close().await;
     });
 
-    let mut hb = tokio::time::interval(opts.heartbeat_interval);
+    let mut hb = tokio::time::interval(hb_dur);
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut session_err: Option<anyhow::Error> = None;
 
     loop {
         tokio::select! {
+            _ = &mut session_sleep => {
+                draining.store(true, Ordering::SeqCst);
+                let handles = cancel_all_tasks(&active_tasks).await;
+                for h in handles {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+                }
+                let _ = out_tx.send("goodbye".to_string(), None, serde_json::json!({
+                    "reason": "upgrade",
+                    "active_leases": Vec::<String>::new(),
+                }), None).await;
+                break;
+            }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    draining.store(true, Ordering::SeqCst);
+                    drain_or_cancel_tasks(&active_tasks, GRACEFUL_DRAIN_TIMEOUT).await;
                     let leases: Vec<String> = {
                         let map = active_tasks.lock().await;
-                        for tx in map.values() {
-                            let _ = tx.send(true);
-                        }
-                        map.keys().cloned().collect()
+                        map.values().flat_map(|t| t.leases.clone()).collect()
                     };
-                    let _ = out_tx.send(("goodbye".to_string(), None, serde_json::json!({
+                    let _ = out_tx.send("goodbye".to_string(), None, serde_json::json!({
                         "reason": "shutdown",
                         "active_leases": leases,
-                    }), None)).await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    }), None).await;
                     break;
                 }
             }
             _ = hb.tick() => {
-                let leases: Vec<String> = active_tasks.lock().await.keys().cloned().collect();
+                let leases: Vec<String> = {
+                    let mut map = active_tasks.lock().await;
+                    map.retain(|_, t| !t.handle.is_finished());
+                    map.values().flat_map(|t| t.leases.clone()).collect()
+                };
                 let mut models = backend.models();
                 if let Some(mgr) = &model_mgr {
                     let managed = mgr.list_node_models().await;
@@ -432,62 +821,44 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         }
                     }
                 }
-                let _ = out_tx.send(("heartbeat".to_string(), None, serde_json::json!({
+                let _ = out_tx.try_send("heartbeat".to_string(), None, serde_json::json!({
                     "active_leases": leases,
                     "hardware": local_hardware(),
                     "models": models,
-                }), None)).await;
+                }), None).await;
             }
             frame_res = tokio::time::timeout(opts.receive_timeout, stream.next()) => {
                 let frame = match frame_res {
                     Ok(f) => f,
                     Err(_) => {
-                        writer.abort();
-                        bail!("websocket receive timeout ({:?})", opts.receive_timeout);
+                        session_err = Some(anyhow::anyhow!("websocket receive timeout ({:?})", opts.receive_timeout));
+                        break;
                     }
                 };
                 let msg = match frame {
                     Some(Ok(Message::Text(t))) => t,
                     Some(Ok(Message::Binary(_))) => {
-                        let _ = out_tx.send(("error".to_string(), None, serde_json::json!({
-                            "operation_type": "transport",
-                            "attempt_id": Value::Null,
-                            "lease_id": Value::Null,
-                            "command_id": Value::Null,
-                        }), Some(EnvelopeError {
-                            code: "invalid_message".to_string(),
-                            message: "binary frames forbidden".to_string(),
-                            retryable: false,
-                        }))).await;
-                        writer.abort();
-                        bail!("binary frames forbidden by C3");
+                        send_c3_error(&out_tx, None, "transport", None, None, None, "invalid_message", "binary frames forbidden", false).await;
+                        session_err = Some(anyhow::anyhow!("binary frames forbidden by C3"));
+                        break;
                     }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => continue,
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(tokio_tungstenite::tungstenite::Error::Protocol(
                         tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                    ))) if draining.load(std::sync::atomic::Ordering::SeqCst) => break,
+                    ))) if draining.load(Ordering::SeqCst) => break,
                     Some(Err(e)) => {
-                        writer.abort();
-                        return Err(e.into());
+                        session_err = Some(e.into());
+                        break;
                     }
                 };
 
                 let env = match parse_and_validate_frame(&msg, Some(&session_id), in_seq) {
                     Ok(e) => e,
                     Err(e) => {
-                        let _ = out_tx.send(("error".to_string(), None, serde_json::json!({
-                            "operation_type": "transport",
-                            "attempt_id": Value::Null,
-                            "lease_id": Value::Null,
-                            "command_id": Value::Null,
-                        }), Some(EnvelopeError {
-                            code: "invalid_message".to_string(),
-                            message: sanitize_error_message(&e.to_string()),
-                            retryable: false,
-                        }))).await;
-                        writer.abort();
-                        return Err(e.into());
+                        send_c3_error(&out_tx, None, "transport", None, None, None, "invalid_message", &e.to_string(), false).await;
+                        session_err = Some(e.into());
+                        break;
                     }
                 };
                 in_seq = env.seq;
@@ -495,48 +866,39 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                 match env.msg_type.as_str() {
                     "heartbeat.ack" => {}
                     "catalog.snapshot" => {
+                        let snap: CatalogSnapshotPayload = match decode_payload(&env.payload) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                send_c3_error(&out_tx, env.request_id.clone(), "catalog.snapshot", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                continue;
+                            }
+                        };
                         if let Some(mgr) = &model_mgr {
-                            let ver = env.payload["version"].as_str().unwrap_or_default().to_string();
-                            if let Ok(manifests) = serde_json::from_value(env.payload["models"].clone()) {
-                                if let Err(e) = mgr.apply_catalog_snapshot(&ver, manifests).await {
-                                    let _ = out_tx.send(("error".to_string(), env.request_id.clone(), serde_json::json!({
-                                        "operation_type": "catalog.snapshot",
-                                        "attempt_id": Value::Null,
-                                        "lease_id": Value::Null,
-                                        "command_id": Value::Null,
-                                    }), Some(EnvelopeError {
-                                        code: "catalog_mismatch".to_string(),
-                                        message: sanitize_error_message(&e.to_string()),
-                                        retryable: false,
-                                    }))).await;
-                                }
+                            if let Err(e) = mgr.apply_catalog_snapshot(&snap.version, snap.models).await {
+                                send_c3_error(&out_tx, env.request_id.clone(), "catalog.snapshot", None, None, None, "catalog_mismatch", &e.to_string(), false).await;
+                                continue;
                             }
                         }
+                        active_catalog_version = snap.version;
                     }
                     "model.query" => {
-                        let mid = env.payload["model_id"].as_str().unwrap_or_default().to_string();
-                        let state = if let Some(mgr) = &model_mgr {
-                            let s = mgr.query_model_state(&mid).await;
-                            if s.state == "absent" {
-                                if let Some(m) = backend.models().into_iter().find(|x| x.model_id == mid) {
-                                    serde_json::json!({
-                                        "model_id": mid,
-                                        "state": "loaded",
-                                        "artifact_sha256": Value::Null,
-                                        "active_slots": m.active_slots,
-                                        "max_slots": m.max_slots,
-                                        "reason_code": Value::Null,
-                                    })
-                                } else {
-                                    serde_json::to_value(s)?
-                                }
-                            } else {
-                                serde_json::to_value(s)?
+                        let q: ModelRefPayload = match decode_payload(&env.payload) {
+                            Ok(q) => q,
+                            Err(e) => {
+                                send_c3_error(&out_tx, env.request_id.clone(), "model.query", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                continue;
                             }
-                        } else if let Some(m) = backend.models().into_iter().find(|x| x.model_id == mid) {
+                        };
+                        let state = if let Some(mgr) = &model_mgr {
+                            serde_json::to_value(mgr.query_model_state(&q.model_id).await)?
+                        } else if let Some(m) = backend.models().into_iter().find(|x| x.model_id == q.model_id) {
                             serde_json::json!({
-                                "model_id": mid,
-                                "state": "loaded",
+                                "model_id": q.model_id,
+                                "state": match m.state {
+                                    NodeModelState::Loaded => "loaded",
+                                    NodeModelState::OnDisk => "on_disk",
+                                    _ => "absent",
+                                },
                                 "artifact_sha256": Value::Null,
                                 "active_slots": m.active_slots,
                                 "max_slots": m.max_slots,
@@ -544,7 +906,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             })
                         } else {
                             serde_json::json!({
-                                "model_id": mid,
+                                "model_id": q.model_id,
                                 "state": "absent",
                                 "artifact_sha256": Value::Null,
                                 "active_slots": 0,
@@ -552,177 +914,239 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 "reason_code": Value::Null,
                             })
                         };
-                        let _ = out_tx.send(("model.state".to_string(), env.request_id.clone(), state, None)).await;
+                        let _ = out_tx.send("model.state".to_string(), env.request_id.clone(), state, None).await;
                     }
                     "model.download" | "model.load" => {
-                        let mid = env.payload["model_id"].as_str().unwrap_or_default().to_string();
-                        let cat_ver = env.payload["catalog_version"].as_str().unwrap_or_default().to_string();
-                        let cmd_id = env.payload["command_id"].as_str().unwrap_or_default().to_string();
+                        let op_type = env.msg_type.clone();
+                        let op_name = if op_type == "model.load" { "load" } else { "download" };
+                        let cmd: ModelCommandPayload = match decode_payload(&env.payload) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                send_c3_error(&out_tx, env.request_id.clone(), &op_type, None, None, None, "invalid_message", &e.to_string(), false).await;
+                                continue;
+                            }
+                        };
                         if let Some(mgr) = &model_mgr {
+                            let (manifest, accepted) = match mgr
+                                .validate_and_begin_command(&cmd.model_id, &cmd.catalog_version, &cmd.command_id, op_name)
+                                .await
+                            {
+                                Ok(v) => v,
+                                Err(rej) => {
+                                    let _ = out_tx.send("model.reject".to_string(), env.request_id.clone(), serde_json::to_value(rej)?, None).await;
+                                    continue;
+                                }
+                            };
+                            let _ = out_tx.send("model.accepted".to_string(), env.request_id.clone(), serde_json::to_value(accepted)?, None).await;
                             let out = out_tx.clone();
                             let mgr = mgr.clone();
+                            let bk = backend.clone();
                             let req_id = env.request_id.clone();
-                            let op_name = if env.msg_type == "model.load" { "load" } else { "download" }.to_string();
-                            tokio::spawn(async move {
-                                let _ = out.send(("model.accepted".to_string(), req_id.clone(), serde_json::json!({
-                                    "model_id": mid,
-                                    "command_id": cmd_id,
-                                    "operation": op_name,
-                                }), None)).await;
+                            let task_key = format!("model:{}", cmd.command_id);
+                            let (ct, _crx) = tokio::sync::watch::channel(false);
+                            let is_load_only = op_name == "load";
+                            let max_slots_cap = opts.max_concurrency.max(1);
+                            let handle = tokio::spawn(async move {
                                 let out_p = out.clone();
                                 let req_p = req_id.clone();
-                                match mgr.handle_model_download(&mid, &cat_ver, &cmd_id, |prog| {
-                                    let _ = out_p.try_send(("model.progress".to_string(), req_p.clone(), serde_json::to_value(prog).unwrap_or_default(), None));
-                                }).await {
-                                    Ok((_acc, ready)) => {
-                                        let _ = out.send(("model.ready".to_string(), req_id, serde_json::to_value(ready).unwrap_or_default(), None)).await;
+                                let _ = manifest; // already stored inside mgr state
+                                if !is_load_only {
+                                    if let Err(rej) = mgr
+                                        .handle_model_download_after_accept(&cmd.model_id, &cmd.catalog_version, &cmd.command_id, |prog| {
+                                            let out_c = out_p.clone();
+                                            let req_c = req_p.clone();
+                                            let val = serde_json::to_value(prog).unwrap_or_default();
+                                            tokio::spawn(async move {
+                                                let _ = out_c.try_send("model.progress".to_string(), req_c, val, None).await;
+                                            });
+                                        })
+                                        .await
+                                    {
+                                        let _ = out.send("model.reject".to_string(), req_id, serde_json::to_value(rej).unwrap_or_default(), None).await;
+                                        return;
+                                    }
+                                }
+                                let bk_match = bk.models().into_iter().find(|m| m.model_id == cmd.model_id && matches!(m.state, NodeModelState::Loaded) && !bk.is_quarantined());
+                                let backend_loaded = bk_match.is_some();
+                                let bk_slots = bk_match.map(|m| m.max_slots).unwrap_or(max_slots_cap).max(1);
+                                match mgr
+                                    .handle_model_load(&cmd.model_id, &cmd.catalog_version, &cmd.command_id, backend_loaded, bk_slots, |prog| {
+                                        let out_c = out_p.clone();
+                                        let req_c = req_p.clone();
+                                        let val = serde_json::to_value(prog).unwrap_or_default();
+                                        tokio::spawn(async move {
+                                            let _ = out_c.try_send("model.progress".to_string(), req_c, val, None).await;
+                                        });
+                                    })
+                                    .await
+                                {
+                                    Ok(ready) => {
+                                        let _ = out.send("model.ready".to_string(), req_id, serde_json::to_value(ready).unwrap_or_default(), None).await;
                                     }
                                     Err(rej) => {
-                                        let _ = out.send(("model.reject".to_string(), req_id, serde_json::to_value(rej).unwrap_or_default(), None)).await;
+                                        let _ = out.send("model.reject".to_string(), req_id, serde_json::to_value(rej).unwrap_or_default(), None).await;
                                     }
                                 }
                             });
-                        } else if let Some(m) = backend.models().into_iter().find(|x| x.model_id == mid) {
-                            let _ = out_tx.send(("model.accepted".to_string(), env.request_id.clone(), serde_json::json!({
-                                "model_id": mid,
-                                "command_id": cmd_id,
-                                "operation": if env.msg_type == "model.load" { "load" } else { "download" },
-                            }), None)).await;
-                            let _ = out_tx.send(("model.ready".to_string(), env.request_id.clone(), serde_json::json!({
-                                "model_id": mid,
-                                "command_id": cmd_id,
+                            active_tasks.lock().await.insert(task_key, ActiveTask { cancel_tx: ct, handle, leases: vec![] });
+                        } else if let Some(m) = backend.models().into_iter().find(|x| x.model_id == cmd.model_id) {
+                            let _ = out_tx.send("model.accepted".to_string(), env.request_id.clone(), serde_json::json!({
+                                "model_id": cmd.model_id,
+                                "command_id": cmd.command_id,
+                                "operation": op_name,
+                            }), None).await;
+                            let _ = out_tx.send("model.ready".to_string(), env.request_id.clone(), serde_json::json!({
+                                "model_id": cmd.model_id,
+                                "command_id": cmd.command_id,
                                 "artifact_sha256": "0".repeat(64),
                                 "tokenizer_sha256": "0".repeat(64),
                                 "template_sha256": "0".repeat(64),
                                 "max_slots": m.max_slots.max(1),
                                 "verified_capacity_bytes": m.verified_capacity_bytes,
-                            }), None)).await;
+                            }), None).await;
                         } else {
-                            let _ = out_tx.send(("model.reject".to_string(), env.request_id.clone(), serde_json::json!({
-                                "model_id": mid,
-                                "command_id": cmd_id,
+                            let _ = out_tx.send("model.reject".to_string(), env.request_id.clone(), serde_json::json!({
+                                "model_id": cmd.model_id,
+                                "command_id": cmd.command_id,
                                 "code": "catalog_mismatch",
                                 "retryable": false,
-                            }), None)).await;
+                            }), None).await;
                         }
                     }
                     "inference.start" => {
-                        let attempt_id = env.payload["attempt_id"].as_str().unwrap_or_default().to_string();
-                        let lease_id = env.payload["lease_id"].as_str().unwrap_or_default().to_string();
-                        let model_id = env.payload["model_id"].as_str().unwrap_or_default().to_string();
-                        let max_tokens = env.payload["max_tokens"].as_u64().unwrap_or(256) as u32;
-                        let input_token_ids: Vec<i64> = env.payload["input_token_ids"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-                            .unwrap_or_default();
+                        let mut raw_payload = env.payload.clone();
+                        let dev_messages: Vec<ChatMessage> = if opts.allow_dev_unverified_prompt {
+                            if let Some(obj) = raw_payload.as_object_mut() {
+                                if let Some(dm) = obj.remove("dev_messages") {
+                                    match serde_json::from_value::<Vec<ChatMessage>>(dm) {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", None, None, None, "invalid_message", "invalid dev_messages payload", false).await;
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
 
-                        if draining.load(std::sync::atomic::Ordering::SeqCst) {
-                            let _ = out_tx.send(("error".to_string(), env.request_id.clone(), serde_json::json!({
-                                "operation_type": "inference.start",
-                                "attempt_id": attempt_id,
-                                "lease_id": lease_id,
-                                "command_id": Value::Null,
-                            }), Some(EnvelopeError {
-                                code: "no_capacity".to_string(),
-                                message: "node is draining".to_string(),
-                                retryable: true,
-                            }))).await;
+                        let start: InferenceStartPayload = match decode_payload(&raw_payload) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let aid = env.payload.get("attempt_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                let lid = env.payload.get("lease_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                send_c3_error(&out_tx, env.request_id.clone(), "inference.start", aid, lid, None, "invalid_message", &e.to_string(), false).await;
+                                continue;
+                            }
+                        };
+
+                        if draining.load(Ordering::SeqCst) {
+                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "no_capacity", "node is draining", true).await;
+                            continue;
+                        }
+                        if !is_valid_uuid_v4(&start.attempt_id) || !is_valid_uuid_v4(&start.lease_id) {
+                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "invalid_message", "invalid UUIDv4 attempt_id or lease_id", false).await;
+                            continue;
+                        }
+                        if !active_catalog_version.is_empty() && start.catalog_version != active_catalog_version {
+                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "catalog_mismatch", "catalog_version mismatch", false).await;
+                            continue;
+                        }
+                        if start.max_tokens == 0
+                            || start.max_tokens > 32_768
+                            || !start.parameters.temperature.is_finite()
+                            || !(0.0..=2.0).contains(&start.parameters.temperature)
+                            || !start.parameters.top_p.is_finite()
+                            || start.parameters.top_p <= 0.0
+                            || start.parameters.top_p > 1.0
+                            || (!start.tokenization_verified && (!opts.allow_dev_unverified_prompt || dev_messages.is_empty()))
+                            || (start.tokenization_verified && (start.input_token_ids.is_empty() || start.input_tokens as usize != start.input_token_ids.len()))
+                        {
+                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "invalid_message", "invalid inference bounds or tokenization", false).await;
                             continue;
                         }
 
-                        let deadline_instant = match parse_lease_duration(
-                            env.payload.get("deadline_at").and_then(|v| v.as_str()),
-                            Some(env.sent_at.as_str()),
-                        ) {
-                            Some(dur) => tokio::time::Instant::now() + dur,
-                            None => {
-                                let _ = out_tx.send(("error".to_string(), env.request_id.clone(), serde_json::json!({
-                                    "operation_type": "inference.start",
-                                    "attempt_id": attempt_id,
-                                    "lease_id": lease_id,
-                                    "command_id": Value::Null,
-                                }), Some(EnvelopeError {
-                                    code: "timeout".to_string(),
-                                    message: "request deadline already expired".to_string(),
-                                    retryable: true,
-                                }))).await;
-                                continue;
-                            }
+                        let Some(dur) = parse_lease_duration(Some(start.deadline_at.as_str()), Some(env.sent_at.as_str())) else {
+                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "timeout", "request deadline already expired", true).await;
+                            continue;
                         };
+                        let deadline_instant = tokio::time::Instant::now() + dur;
 
-                        let tokenization_verified = match env
-                            .payload
-                            .get("tokenization_verified")
-                            .and_then(|v| v.as_bool())
+                        let backend_ok = !backend.is_quarantined()
+                            && backend
+                                .models()
+                                .into_iter()
+                                .any(|m| m.model_id == start.model_id && matches!(m.state, NodeModelState::Loaded));
+                        if !backend_ok {
+                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "model_not_found", "requested model not loaded", false).await;
+                            continue;
+                        }
+
                         {
-                            Some(v) => v,
-                            None => {
-                                let _ = out_tx.send((
-                                    "error".to_string(),
-                                    env.request_id.clone(),
-                                    serde_json::json!({
-                                        "operation_type": "inference.start",
-                                        "attempt_id": if attempt_id.is_empty() { Value::Null } else { Value::String(attempt_id) },
-                                        "lease_id": if lease_id.is_empty() { Value::Null } else { Value::String(lease_id) },
-                                        "command_id": Value::Null,
-                                    }),
-                                    Some(EnvelopeError {
-                                        code: "invalid_message".to_string(),
-                                        message: "inference.start requires boolean tokenization_verified".to_string(),
-                                        retryable: false,
-                                    }),
-                                )).await;
+                            let mut map = active_tasks.lock().await;
+                            map.retain(|_, t| !t.handle.is_finished());
+                            let seen = seen_terminal_attempts.lock().await;
+                            if map.contains_key(&start.attempt_id) || seen.contains(&start.attempt_id) {
+                                send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "replayed_message", "duplicate attempt_id", false).await;
                                 continue;
                             }
+                        }
+
+                        if let Some(mgr) = &model_mgr {
+                            if let Some(bm) = backend.models().into_iter().find(|m| m.model_id == start.model_id) {
+                                mgr.register_backend_model(&start.model_id, bm.max_slots).await;
+                            }
+                            if let Err(e) = mgr.acquire_lease(&start.model_id, &start.lease_id).await {
+                                let code = if e.to_string().contains("no spare slot") { "no_capacity" } else { "model_not_found" };
+                                send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, code, &e.to_string(), code == "no_capacity").await;
+                                continue;
+                            }
+                        }
+
+                        let lease_guard = LeaseReleaseGuard {
+                            model_mgr: model_mgr.clone(),
+                            model_id: start.model_id.clone(),
+                            leases: vec![start.lease_id.clone()],
                         };
-
-                        let temperature = env.payload["parameters"]["temperature"].as_f64().unwrap_or(0.7);
-                        let top_p = env.payload["parameters"]["top_p"].as_f64().unwrap_or(1.0);
-                        let stop: Vec<String> = env.payload["parameters"]["stop"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                            .unwrap_or_default();
-                        let dev_messages: Vec<ChatMessage> = env
-                            .payload
-                            .get("dev_messages")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok())
-                            .unwrap_or_default();
-                        println!(
-                            "inference.start received: attempt_id={} model={} verified={} max_tokens={} dev_msgs={}",
-                            attempt_id,
-                            model_id,
-                            tokenization_verified,
-                            max_tokens,
-                            dev_messages.len()
-                        );
-
+                        let attempt_id = start.attempt_id.clone();
+                        let lease_id = start.lease_id.clone();
+                        let input_token_ids: Vec<i64> = start.input_token_ids.into_iter().map(i64::from).collect();
                         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-                        active_tasks.lock().await.insert(attempt_id.clone(), cancel_tx);
+
+                        let _ = out_tx.send("inference.accepted".to_string(), env.request_id.clone(), serde_json::json!({
+                            "attempt_id": attempt_id,
+                            "lease_id": lease_id,
+                        }), None).await;
 
                         let out = out_tx.clone();
                         let bk = backend.clone();
                         let tasks_map = active_tasks.clone();
+                        let seen_set = seen_terminal_attempts.clone();
                         let req_id = env.request_id.clone();
+                        let attempt_key = attempt_id.clone();
+                        let lease_for_map = lease_id.clone();
 
-                        tokio::spawn(async move {
-                            let _ = out.send(("inference.accepted".to_string(), req_id.clone(), serde_json::json!({
-                                "attempt_id": attempt_id,
-                                "lease_id": lease_id,
-                            }), None)).await;
-
-                            let (chunk_tx, mut chunk_rx) = mpsc::channel::<BackendChunk>(32);
+                        let handle = tokio::spawn(async move {
+                            let _lease_guard = lease_guard;
+                            let (chunk_tx, mut chunk_rx) =
+                                tokio::sync::mpsc::channel::<BackendChunk>(32);
                             let gen_req = InferenceRequest {
-                                model_id,
+                                model_id: start.model_id,
                                 input_token_ids,
-                                tokenization_verified,
+                                tokenization_verified: start.tokenization_verified,
                                 dev_messages,
-                                max_tokens,
-                                temperature,
-                                top_p,
-                                stop,
+                                max_tokens: start.max_tokens,
+                                temperature: start.parameters.temperature,
+                                top_p: start.parameters.top_p,
+                                stop: start.parameters.stop,
                             };
                             let (gen_cancel_tx, gen_cancel_rx) = tokio::sync::watch::channel(false);
-                            let mut gen_fut = tokio::spawn(async move {
+                            let gen_fut = tokio::spawn(async move {
                                 let _ = bk.generate_cancellable(gen_req, chunk_tx, gen_cancel_rx).await;
                             });
 
@@ -737,31 +1161,18 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 tokio::select! {
                                     _ = &mut deadline_sleep => {
                                         let _ = gen_cancel_tx.send(true);
-                                        if tokio::time::timeout(Duration::from_secs(2), &mut gen_fut).await.is_err() {
-                                            gen_fut.abort();
-                                        }
-                                        let _ = out.send(("error".to_string(), req_id.clone(), serde_json::json!({
-                                            "operation_type": "inference.start",
-                                            "attempt_id": attempt_id,
-                                            "lease_id": lease_id,
-                                            "command_id": Value::Null,
-                                        }), Some(EnvelopeError {
-                                            code: "timeout".to_string(),
-                                            message: "inference lease deadline exceeded".to_string(),
-                                            retryable: true,
-                                        }))).await;
+                                        let _ = gen_fut.await;
+                                        send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "timeout", "inference lease deadline exceeded", true).await;
                                         break;
                                     }
                                     _ = cancel_rx.changed() => {
                                         if *cancel_rx.borrow() {
                                             let _ = gen_cancel_tx.send(true);
-                                            if tokio::time::timeout(Duration::from_secs(2), &mut gen_fut).await.is_err() {
-                                                gen_fut.abort();
-                                            }
-                                            let _ = out.send(("inference.cancelled".to_string(), req_id.clone(), serde_json::json!({
+                                            let _ = gen_fut.await;
+                                            let _ = out.send("inference.cancelled".to_string(), req_id.clone(), serde_json::json!({
                                                 "attempt_id": attempt_id,
                                                 "lease_id": lease_id,
-                                            }), None)).await;
+                                            }), None).await;
                                             break;
                                         }
                                     }
@@ -770,129 +1181,164 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                             Some(BackendChunk::Delta(text)) => {
                                                 if validate_delta_text(&text).is_err() {
                                                     let _ = gen_cancel_tx.send(true);
-                                                    if tokio::time::timeout(Duration::from_secs(2), &mut gen_fut).await.is_err() {
-                                                        gen_fut.abort();
-                                                    }
-                                                    let _ = out.send(("error".to_string(), req_id.clone(), serde_json::json!({
-                                                        "operation_type": "inference.start",
-                                                        "attempt_id": attempt_id,
-                                                        "lease_id": lease_id,
-                                                        "command_id": Value::Null,
-                                                    }), Some(EnvelopeError {
-                                                        code: "output_limit".to_string(),
-                                                        message: "delta exceeded 16 KiB limit".to_string(),
-                                                        retryable: false,
-                                                    }))).await;
+                                                    let _ = gen_fut.await;
+                                                    send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "output_limit", "delta exceeded 16 KiB limit", false).await;
                                                     break;
                                                 }
                                                 out_bytes = out_bytes.saturating_add(text.len());
-                                                let _ = out.send(("inference.delta".to_string(), req_id.clone(), serde_json::json!({
+                                                let _ = out.send("inference.delta".to_string(), req_id.clone(), serde_json::json!({
                                                     "attempt_id": attempt_id,
                                                     "lease_id": lease_id,
                                                     "chunk_index": chunk_idx,
                                                     "text": text,
-                                                }), None)).await;
+                                                }), None).await;
                                                 last_idx = Some(chunk_idx);
-                                                chunk_idx += 1;
+                                                chunk_idx = chunk_idx.saturating_add(1);
                                             }
                                             Some(BackendChunk::TokenCount(toks)) => {
                                                 predicted_tokens = Some(toks);
                                             }
                                             Some(BackendChunk::Done { finish_reason }) => {
+                                                let _ = gen_fut.await;
                                                 let claimed = predicted_tokens.unwrap_or_else(|| {
                                                     u32::try_from(out_bytes.saturating_add(3) / 4).unwrap_or(u32::MAX)
                                                 });
-                                                println!(
-                                                    "inference.complete: attempt_id={} finish_reason={} claimed_tokens={}",
-                                                    attempt_id, finish_reason, claimed
-                                                );
-                                                let _ = out.send(("inference.complete".to_string(), req_id.clone(), serde_json::json!({
+                                                let _ = out.send("inference.complete".to_string(), req_id.clone(), serde_json::json!({
                                                     "attempt_id": attempt_id,
                                                     "lease_id": lease_id,
                                                     "last_chunk_index": last_idx,
                                                     "finish_reason": finish_reason,
-                                                    "claimed_input_tokens": 0,
+                                                    "claimed_input_tokens": start.input_tokens,
                                                     "claimed_output_tokens": claimed,
-                                                }), None)).await;
+                                                }), None).await;
                                                 break;
                                             }
                                             Some(BackendChunk::Error(e)) => {
-                                                eprintln!("inference.error: attempt_id={} err={}", attempt_id, e);
+                                                let _ = gen_fut.await;
+                                                let safe_err = sanitize_error_message(&e);
+                                                eprintln!("inference.error: attempt_id={} err={}", attempt_id, safe_err);
                                                 // C3 contract: emit error frame with code="inference_failed", NEVER inference.complete
-                                                let _ = out.send(("error".to_string(), req_id.clone(), serde_json::json!({
-                                                    "operation_type": "inference.start",
-                                                    "attempt_id": attempt_id,
-                                                    "lease_id": lease_id,
-                                                    "command_id": Value::Null,
-                                                }), Some(EnvelopeError {
-                                                    code: "inference_failed".to_string(),
-                                                    message: sanitize_error_message(&e),
-                                                    retryable: true,
-                                                }))).await;
+                                                send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", &safe_err, true).await;
                                                 break;
                                             }
                                             None => {
-                                                let _ = out.send(("error".to_string(), req_id.clone(), serde_json::json!({
-                                                    "operation_type": "inference.start",
-                                                    "attempt_id": attempt_id,
-                                                    "lease_id": lease_id,
-                                                    "command_id": Value::Null,
-                                                }), Some(EnvelopeError {
-                                                    code: "inference_failed".to_string(),
-                                                    message: "inference stream ended unexpectedly".to_string(),
-                                                    retryable: true,
-                                                }))).await;
+                                                let _ = gen_fut.await;
+                                                send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", "inference stream ended unexpectedly", true).await;
                                                 break;
                                             }
                                         }
                                     }
                                 }
                             }
+                            seen_set.lock().await.insert(attempt_id.clone());
                             tasks_map.lock().await.remove(&attempt_id);
                         });
+                        active_tasks.lock().await.insert(attempt_key, ActiveTask { cancel_tx, handle, leases: vec![lease_for_map] });
                     }
                     "inference.cancel" => {
-                        let attempt_id = env.payload["attempt_id"].as_str().unwrap_or_default().to_string();
-                        if let Some(tx) = active_tasks.lock().await.get(&attempt_id) {
-                            let _ = tx.send(true);
+                        let c: InferenceCancelPayload = match decode_payload(&env.payload) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                send_c3_error(&out_tx, env.request_id.clone(), "inference.cancel", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                continue;
+                            }
+                        };
+                        if let Some(t) = active_tasks.lock().await.get(&c.attempt_id) {
+                            let _ = t.cancel_tx.send(true);
                         }
                     }
                     "benchmark.start" => {
-                        let benchmark_id = env.payload["benchmark_id"].as_str().unwrap_or_default().to_string();
-                        let model_id = env.payload["model_id"].as_str().unwrap_or_default().to_string();
-                        let max_tokens = env.payload["max_tokens"].as_u64().unwrap_or(256) as u32;
-                        let input_token_ids: Vec<i64> = env.payload["input_token_ids"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-                            .unwrap_or_default();
-                        let leases: Vec<BenchmarkLease> = serde_json::from_value(env.payload["leases"].clone()).unwrap_or_default();
+                        let bp: BenchmarkStartPayload = match decode_payload(&env.payload) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                continue;
+                            }
+                        };
+                        if !is_valid_uuid_v4(&bp.benchmark_id)
+                            || bp.required_concurrency == 0
+                            || bp.leases.len() != bp.required_concurrency as usize
+                            || bp.leases.iter().enumerate().any(|(i, l)| l.slot_index as usize != i || !is_valid_uuid_v4(&l.lease_id))
+                            || bp.input_token_ids.is_empty()
+                        {
+                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "invalid_message", "invalid benchmark parameters", false).await;
+                            continue;
+                        }
+                        if !active_catalog_version.is_empty() && bp.catalog_version != active_catalog_version {
+                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "catalog_mismatch", "catalog_version mismatch", false).await;
+                            continue;
+                        }
+                        if draining.load(Ordering::SeqCst) {
+                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "no_capacity", "node is draining", true).await;
+                            continue;
+                        }
+                        let mut acquired = Vec::new();
+                        if let Some(mgr) = &model_mgr {
+                            for bm in backend.models() {
+                                if bm.model_id == bp.model_id {
+                                    mgr.register_backend_model(&bm.model_id, bm.max_slots.max(bp.required_concurrency)).await;
+                                }
+                            }
+                            let mut acquire_err = None;
+                            for l in &bp.leases {
+                                if let Err(e) = mgr.acquire_lease(&bp.model_id, &l.lease_id).await {
+                                    acquire_err = Some(e);
+                                    break;
+                                }
+                                acquired.push(l.lease_id.clone());
+                            }
+                            if let Some(e) = acquire_err {
+                                for l in acquired {
+                                    mgr.release_lease(&bp.model_id, &l).await;
+                                }
+                                let code = if e.to_string().contains("no spare slot") { "no_capacity" } else { "model_not_found" };
+                                send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, code, &e.to_string(), code == "no_capacity").await;
+                                continue;
+                            }
+                        } else {
+                            for l in &bp.leases {
+                                acquired.push(l.lease_id.clone());
+                            }
+                        }
+                        let lease_guard = LeaseReleaseGuard {
+                            model_mgr: model_mgr.clone(),
+                            model_id: bp.model_id.clone(),
+                            leases: acquired.clone(),
+                        };
+                        let task_key = format!("bench:{}", bp.benchmark_id);
+                        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                         let out = out_tx.clone();
                         let bk = backend.clone();
                         let req_id = env.request_id.clone();
+                        let tasks_map = active_tasks.clone();
+                        let tk_clone = task_key.clone();
 
-                        tokio::spawn(async move {
-                            let mut handles = Vec::with_capacity(leases.len());
-                            for l in leases {
+                        let handle = tokio::spawn(async move {
+                            let _lease_guard = lease_guard;
+                            let input_tokens: Vec<i64> = bp.input_token_ids.into_iter().map(i64::from).collect();
+                            let mut handles = Vec::with_capacity(bp.leases.len());
+                            for l in bp.leases {
                                 let out_s = out.clone();
                                 let bk_s = bk.clone();
-                                let bid = benchmark_id.clone();
-                                let mid = model_id.clone();
-                                let toks = input_token_ids.clone();
+                                let bid = bp.benchmark_id.clone();
+                                let mid = bp.model_id.clone();
+                                let toks = input_tokens.clone();
                                 let rid = req_id.clone();
+                                let c_rx = cancel_rx.clone();
                                 handles.push(tokio::spawn(async move {
-                                    let (ctx, mut crx) = mpsc::channel::<BackendChunk>(32);
+                                    let (ctx, mut crx) = tokio::sync::mpsc::channel::<BackendChunk>(32);
                                     let req = InferenceRequest {
                                         model_id: mid,
                                         input_token_ids: toks,
                                         tokenization_verified: true,
                                         dev_messages: vec![],
-                                        max_tokens,
+                                        max_tokens: bp.max_tokens,
                                         temperature: 0.0,
                                         top_p: 1.0,
                                         stop: vec![],
                                     };
-                                    tokio::spawn(async move {
-                                        let _ = bk_s.generate(req, ctx).await;
+                                    let gf = tokio::spawn(async move {
+                                        let _ = bk_s.generate_cancellable(req, ctx, c_rx).await;
                                     });
                                     let mut idx = 0u32;
                                     let mut out_bytes: usize = 0;
@@ -903,14 +1349,14 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         match c {
                                             BackendChunk::Delta(text) => {
                                                 out_bytes = out_bytes.saturating_add(text.len());
-                                                let _ = out_s.send(("benchmark.delta".to_string(), rid.clone(), serde_json::json!({
+                                                let _ = out_s.send("benchmark.delta".to_string(), rid.clone(), serde_json::json!({
                                                     "benchmark_id": bid,
                                                     "slot_index": l.slot_index,
                                                     "lease_id": l.lease_id,
                                                     "chunk_index": idx,
                                                     "text": text,
-                                                }), None)).await;
-                                                idx += 1;
+                                                }), None).await;
+                                                idx = idx.saturating_add(1);
                                             }
                                             BackendChunk::TokenCount(toks) => {
                                                 predicted_tokens = Some(toks);
@@ -923,6 +1369,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                             BackendChunk::Error(_) => break,
                                         }
                                     }
+                                    let _ = gf.await;
                                     let claimed_tok = predicted_tokens.unwrap_or_else(|| {
                                         u32::try_from(out_bytes.saturating_add(3) / 4).unwrap_or(u32::MAX)
                                     });
@@ -934,6 +1381,8 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     })
                                 }));
                             }
+                            // Slot tasks observe `cancel_rx` clones and finish their own slot cleanup;
+                            // never abort them mid-erase (SEC-H2).
                             let mut slot_results = Vec::new();
                             let mut completed_slots = 0u32;
                             for h in handles {
@@ -944,22 +1393,37 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     slot_results.push(sr);
                                 }
                             }
-                            let hw = local_hardware();
-                            let reported_peak = hw.reported_total_vram_bytes.saturating_sub(hw.reported_free_vram_bytes);
-                            let _ = out.send(("benchmark.result".to_string(), req_id, serde_json::json!({
-                                "benchmark_id": benchmark_id,
-                                "slots": slot_results,
-                                "reported_peak_vram_bytes": reported_peak,
-                                "completed_slots": completed_slots,
-                            }), None)).await;
+                            if !*cancel_rx.borrow() {
+                                let hw = local_hardware();
+                                let reported_peak = hw.reported_total_vram_bytes.saturating_sub(hw.reported_free_vram_bytes);
+                                let _ = out.send("benchmark.result".to_string(), req_id, serde_json::json!({
+                                    "benchmark_id": bp.benchmark_id,
+                                    "slots": slot_results,
+                                    "reported_peak_vram_bytes": reported_peak,
+                                    "completed_slots": completed_slots,
+                                }), None).await;
+                            }
+                            tasks_map.lock().await.remove(&tk_clone);
                         });
+                        active_tasks.lock().await.insert(task_key, ActiveTask { cancel_tx, handle, leases: acquired });
                     }
                     "drain" => {
-                        draining.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let leases: Vec<String> = active_tasks.lock().await.keys().cloned().collect();
-                        let _ = out_tx.send(("drain.ack".to_string(), env.request_id.clone(), serde_json::json!({
+                        let d: DrainPayload = match decode_payload(&env.payload) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                send_c3_error(&out_tx, env.request_id.clone(), "drain", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                continue;
+                            }
+                        };
+                        let _ = &d;
+                        draining.store(true, Ordering::SeqCst);
+                        let leases: Vec<String> = {
+                            let map = active_tasks.lock().await;
+                            map.values().flat_map(|t| t.leases.clone()).collect()
+                        };
+                        let _ = out_tx.send("drain.ack".to_string(), env.request_id.clone(), serde_json::json!({
                             "active_leases": leases,
-                        }), None)).await;
+                        }), None).await;
                     }
                     _ => {}
                 }
@@ -967,6 +1431,71 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
         }
     }
 
-    writer.abort();
+    let handles = cancel_all_tasks(&active_tasks).await;
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+    }
+    out_tx.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    if let Some(err) = session_err {
+        return Err(err);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn outbound_queue_enforces_frame_and_byte_caps() {
+        let q = OutboundQueue::new();
+        for i in 0..OUTGOING_QUEUE_MAX_FRAMES {
+            assert!(
+                q.try_send("heartbeat".into(), None, serde_json::json!({"n": i}), None,)
+                    .await,
+                "frame {} should fit under {} limit",
+                i,
+                OUTGOING_QUEUE_MAX_FRAMES
+            );
+        }
+        assert!(
+            !q.try_send("heartbeat".into(), None, serde_json::json!({"n": 99}), None)
+                .await,
+            "33rd frame must be rejected by OUTGOING_QUEUE_MAX_FRAMES"
+        );
+        let popped = q.pop().await.expect("expected queued frame");
+        assert_eq!(popped.msg_type, "heartbeat");
+        assert!(
+            q.try_send(
+                "heartbeat".into(),
+                None,
+                serde_json::json!({"n": 100}),
+                None
+            )
+            .await
+        );
+        while q.try_pop_for_test().await.is_some() {}
+
+        let chunk = "a".repeat(OUTGOING_QUEUE_MAX_BYTES / 2);
+        assert!(
+            q.try_send(
+                "inference.delta".into(),
+                None,
+                serde_json::json!({"text": chunk}),
+                None
+            )
+            .await
+        );
+        assert!(
+            !q.try_send(
+                "inference.delta".into(),
+                None,
+                serde_json::json!({"text": chunk}),
+                None
+            )
+            .await,
+            "second half-MiB frame + overhead must be rejected by OUTGOING_QUEUE_MAX_BYTES"
+        );
+    }
 }

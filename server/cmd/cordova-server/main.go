@@ -31,41 +31,33 @@ import (
 
 const defaultCatalogVersion = "00000000-0000-4000-8000-000000000001"
 
-const serverBeginnerGuide = `=== МИНИ-ГАЙД ДЛЯ ЧАЙНИКОВ: cordova-server.exe (ПК-1: Сервер) ===
+const serverBeginnerGuide = `=== CORDOVA CONTROL PLANE (cordova-server) ===
 
-ЧТО ЭТО ТАКОЕ:
-  Это главный сервер (Control Plane) на ПК-1. Он принимает запросы от юзера (ПК-3),
-  держит связь с нодой (ПК-2) и ведёт тестовый баланс в памяти (без Docker, Redis, Kafka и крипты).
+Quick dev setup (stagenet / MemoryStore):
+  export DEV_MODE=1
+  export DEV_INSECURE_COOKIES=1
+  export MONERO_NETWORK=stagenet
+  export ADDR=127.0.0.1:8443
+  export PUBLIC_ORIGIN=http://127.0.0.1:8443
+  export CATALOG_VERSION=00000000-0000-4000-8000-000000000001
+  ./cordova-server
 
-ШАГ 1. Откройте порт 8443 в брандмауэре Windows (один раз, PowerShell от Администратора):
-  New-NetFirewallRule -DisplayName "Cordova Server 8443" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow
-
-ШАГ 2. Запустите сервер на ПК-1 (укажите реальный LAN IP этого ПК, например 192.168.1.10):
-  Вариант А (простой — готовый скрипт из dist-win-test):
-    .\start-server.ps1 -ServerIP 192.168.1.10
-
-  Вариант Б (вручную через PowerShell, прямо с этим .exe):
-    $env:DEV_MODE="1"
-    $env:DEV_INSECURE_COOKIES="1"
-    $env:DEV_PASSTHROUGH_MESSAGES="1"
-    $env:MONERO_NETWORK="stagenet"
-    $env:ADDR="0.0.0.0:8443"
-    $env:PUBLIC_ORIGIN="http://192.168.1.10:8443"
-    $env:CATALOG_VERSION="00000000-0000-4000-8000-000000000001"
-    $env:STATIC_DIR=""
-    .\cordova-server.exe
-
-ШАГ 3. Проверьте, что сервер ожил (с ПК-1 или ПК-3 в PowerShell):
-  Invoke-RestMethod http://192.168.1.10:8443/healthz
-  Invoke-RestMethod http://192.168.1.10:8443/readyz
-
-КАКИЕ ЛОГИ ЗНАЧАТ, ЧТО ВСЁ ХОРОШО:
-  - loaded catalog (...): [cordova-chat-small-v1 deepseek-r1:1.5b]
-  - cordova-server listening on 0.0.0.0:8443 (dev=true, net=stagenet)
-  - node connected: node_id=...        (когда подключится ПК-2)
-  - node models ready: node_id=...     (когда ПК-2 сообщит, что модель готова)
-  - inference dispatched -> settled    (когда промпт с ПК-3 прошёл через ПК-2 и вернулся ответ)
+Probes:
+  GET /healthz
+  GET /readyz
 `
+
+func isStdinTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func shouldRunInteractiveWizard(explicitFlag bool, stdinTTY bool) bool {
+	return explicitFlag && stdinTTY
+}
 
 type startupConfig struct {
 	DevMode                bool
@@ -121,20 +113,20 @@ func getenv(k, def string) string {
 
 func main() {
 	initConsoleUTF8()
-	showGuide := flag.Bool("guide", false, "Показать мини-гайд для чайников (ПК-1) и выйти")
-	interactiveFlag := flag.Bool("interactive", false, "Запустить пошаговый мастер настройки для ПК-1")
+	showGuide := flag.Bool("guide", false, "Print operator guide and exit")
+	interactiveFlag := flag.Bool("interactive", false, "Run explicit interactive dev setup wizard (requires TTY)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "cordova-server - Cordova Control Plane & OpenAI-compatible inference router\n\n")
-		fmt.Fprintf(os.Stderr, "Флаги:\n")
+		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nПеременные окружения:\n")
+		fmt.Fprintf(os.Stderr, "\nEnvironment variables:\n")
 		fmt.Fprintf(os.Stderr, "  ADDR                     Listen address (default :8443)\n")
 		fmt.Fprintf(os.Stderr, "  DEV_MODE                 1 to enable MemoryStore/MockWallet/dev endpoints (default 0)\n")
 		fmt.Fprintf(os.Stderr, "  DEV_INSECURE_COOKIES     1 to allow HTTP session cookies in DEV_MODE=1 (default 0)\n")
 		fmt.Fprintf(os.Stderr, "  DEV_PASSTHROUGH_MESSAGES 1 to forward raw messages to dev nodes when tokenizer is unverified (DEV_MODE=1 only)\n")
 		fmt.Fprintf(os.Stderr, "  DEV_EXTRA_MODELS         Comma-separated extra model IDs for dev catalog\n")
 		fmt.Fprintf(os.Stderr, "  MONERO_NETWORK           stagenet | testnet | mainnet (default stagenet)\n")
-		fmt.Fprintf(os.Stderr, "  PUBLIC_ORIGIN            Public base URL (e.g. http://192.168.1.10:8443)\n")
+		fmt.Fprintf(os.Stderr, "  PUBLIC_ORIGIN            Public base URL (e.g. https://cordova.example.invalid)\n")
 		fmt.Fprintf(os.Stderr, "  CATALOG_VERSION          UUIDv4 catalog version (default %s)\n", defaultCatalogVersion)
 		fmt.Fprintf(os.Stderr, "  API_KEY_PEPPER           Secret pepper (>=32 chars in prod)\n")
 		fmt.Fprintf(os.Stderr, "  NODE_SECRET_MASTER_KEY   32-byte/64-hex master key for node secrets\n")
@@ -149,12 +141,11 @@ func main() {
 		return
 	}
 
-	interactive := *interactiveFlag ||
-		(len(os.Args) == 1 &&
-			os.Getenv("DEV_MODE") == "" &&
-			os.Getenv("REDIS_ADDR") == "" &&
-			os.Getenv("TOKENIZER_URL") == "" &&
-			os.Getenv("PUBLIC_ORIGIN") == "")
+	if *interactiveFlag && !isStdinTerminal() {
+		fmt.Fprintln(os.Stderr, "[ERROR] --interactive requires an interactive terminal (TTY)")
+		os.Exit(1)
+	}
+	interactive := shouldRunInteractiveWizard(*interactiveFlag, isStdinTerminal())
 
 	addr := getenv("ADDR", ":8443")
 	snapPath := getenv("SNAP_PATH", ".local/state.json")
@@ -168,7 +159,7 @@ func main() {
 
 	fatal := func(format string, args ...any) {
 		msg := fmt.Sprintf(format, args...)
-		fmt.Fprintf(os.Stderr, "\n[ОШИБКА] %s\n", msg)
+		fmt.Fprintf(os.Stderr, "\n[ERROR] %s\n", msg)
 		waitEnterOnExit(interactive)
 		os.Exit(1)
 	}
@@ -177,7 +168,7 @@ func main() {
 	if interactive {
 		ov, err := runInteractiveServerWizard()
 		if err != nil {
-			fatal("мастер настройки: %v", err)
+			fatal("setup wizard: %v", err)
 		}
 		addr = ov.Addr
 		publicOrigin = ov.PublicOrigin
@@ -242,7 +233,6 @@ func main() {
 		TokenizerSecret:        tokSecret,
 		CatalogVersion:         catalogVersion,
 	}); err != nil {
-		fmt.Fprintln(os.Stderr, "Подсказка: для тестового стенда на 3 ПК запустите start-server.ps1 или выполните: cordova-server.exe --guide")
 		fatal("invalid startup configuration: %v", err)
 	}
 
@@ -329,6 +319,9 @@ func main() {
 	hub := ws.NewHub(st, authCfg, catalog, bus)
 	hub.SetCatalogVersion(catalogVersion)
 	srv := httpapi.NewServer(st, authCfg, tok, wal, hub, catalog, devMode, staticDir)
+	benchTracker := antifraud.NewBenchmarkTracker(st, bus)
+	benchTracker.Metrics = srv.Metrics
+	hub.SetBenchmarkEvaluator(benchTracker)
 	srv.SetReady(false)
 	srv.ShadowSampler = antifraud.NewShadowSampler(antifraud.DefaultShadowSampleRate)
 	srv.ShadowSampler.Metrics = srv.Metrics
@@ -355,11 +348,7 @@ func main() {
 		rem, bErr := antifraud.RemainingVerificationBudget(bCtx, st, antifraud.DefaultSeedBudget)
 		bCancel()
 		if bErr != nil || rem <= 0 {
-			errMsg := "none"
-			if bErr != nil {
-				errMsg = strings.NewReplacer("\r", " ", "\n", " ").Replace(bErr.Error())
-			}
-			log.Printf("warning: A19 verification budget unavailable or exhausted (rem=%d err=%q)", rem, errMsg) // #nosec G706 -- sanitized error string
+			fatal("A19 verification budget unavailable or exhausted in production (rem=%d, err=%v)", rem, bErr)
 		}
 	}
 	if hub != nil && tokURL != "" {
@@ -370,7 +359,7 @@ func main() {
 			}
 			evCh, cancelNode, sErr := hub.StartAttempt(rCtx, targetNodeID, ws.InferenceStartReq{
 				RequestID:            uuid.NewString(),
-				AttemptID:            "canary-1",
+				AttemptID:            uuid.NewString(),
 				LeaseID:              leaseID,
 				ModelID:              model.ID,
 				InputTokenIDs:        prep.InputTokenIDs,
@@ -404,7 +393,7 @@ func main() {
 						outTxt := sb.String()
 						outTok, tErr := tok.CountOutput(model.ID, outTxt)
 						if tErr != nil {
-							outTok = ev.ClaimedOutputTokens
+							return "", 0, tErr
 						}
 						return outTxt, outTok, nil
 					case "error":
@@ -414,10 +403,12 @@ func main() {
 			}
 		}
 		canarySched := antifraud.NewCanaryScheduler(st, srv.Router, hub, bus, srv.Metrics, catalog, canaryRunner)
+		canarySched.Tokenizer = tok
 		go canarySched.Start(reaperCtx)
 	}
 	srv.SetReady(true)
 
+	var metricsSrv *http.Server
 	if metricsAddr := os.Getenv("METRICS_ADDR"); metricsAddr != "" {
 		mmux := http.NewServeMux()
 		mmux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
@@ -425,7 +416,7 @@ func main() {
 			srv.Metrics.ActiveNodes.Store(int64(hub.ConnectedCount()))
 			srv.Metrics.Handler().ServeHTTP(w, r)
 		})
-		metricsSrv := &http.Server{
+		metricsSrv = &http.Server{
 			Addr:              metricsAddr,
 			Handler:           mmux,
 			ReadHeaderTimeout: 10 * time.Second,
@@ -461,6 +452,9 @@ func main() {
 	srv.SetReady(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(ctx)
+	}
 	_ = httpSrv.Shutdown(ctx)
 }
 

@@ -9,6 +9,11 @@ const stateListeners = new Set<(state: LiveConnectionState) => void>();
 let sharedConn: LiveConnection | null = null;
 let currentState: LiveConnectionState = 'offline';
 let visHooked = false;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setLiveUnauthorizedHandler(fn: (() => void) | null): void {
+	unauthorizedHandler = fn;
+}
 
 function notifyState(next: LiveConnectionState): void {
 	currentState = next;
@@ -46,7 +51,10 @@ function ensureSharedConnection(): void {
 					fn('billing');
 				}
 			},
-			onStateChange: notifyState
+			onStateChange: notifyState,
+			onUnauthorized: () => {
+				unauthorizedHandler?.();
+			}
 		});
 	}
 	if (!visHooked && typeof document !== 'undefined') {

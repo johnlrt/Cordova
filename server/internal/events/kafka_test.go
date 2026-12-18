@@ -128,6 +128,15 @@ func TestRedisOutboxPublisherAckAndDLQ(t *testing.T) {
 	if strings.Contains(string(snap[1].Value), "secret-sentinel") {
 		t.Fatalf("DLQ event leaked raw prompt payload: %s", string(snap[1].Value))
 	}
+	// Delivered entries are XDEL'd from outbox:node and headroom reports 0 pending lag (LOG-H10).
+	xlen, err := rdb.XLen(ctx, prefix+events.StreamOutboxNode).Result()
+	if err != nil || xlen != 0 {
+		t.Fatalf("expected delivered outbox entries trimmed (XLen=0), got %d err=%v", xlen, err)
+	}
+	lagBytes, err := events.CheckOutboxHeadroom(ctx, rs)
+	if err != nil || lagBytes != 0 {
+		t.Fatalf("expected 0 headroom bytes after delivery, got %d err=%v", lagBytes, err)
+	}
 }
 
 func TestFranzGoLiveKafkaRoundTrip(t *testing.T) {
@@ -176,6 +185,7 @@ func TestFranzGoLiveKafkaRoundTrip(t *testing.T) {
 	for time.Now().Before(deadline) && !found {
 		recs, err := cons.Poll(ctx)
 		if err != nil {
+			cons.AllowRebalance()
 			continue
 		}
 		for _, r := range recs {
@@ -186,9 +196,11 @@ func TestFranzGoLiveKafkaRoundTrip(t *testing.T) {
 		}
 		if len(recs) > 0 {
 			if err := cons.Commit(ctx, recs...); err != nil {
+				cons.AllowRebalance()
 				t.Fatalf("Commit failed: %v", err)
 			}
 		}
+		cons.AllowRebalance()
 	}
 	if !found {
 		t.Fatalf("did not consume published event %s from live Kafka 4.0.0", env.EventID)

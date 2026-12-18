@@ -92,6 +92,7 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 			"rank_score":       60.0,
 			"latency_ms":       lat10,
 			"max_slots":        4,
+			"last_benchmark_at": now,
 			"created_at":       now,
 			"models": []map[string]any{{
 				"model_id": "cordova-chat-small-v1", "state": "loaded", "max_slots": 4, "active_slots": 0,

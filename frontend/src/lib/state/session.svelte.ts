@@ -1,5 +1,5 @@
 import { api } from '$lib/api';
-import { stopLiveConnection } from '$lib/live';
+import { setLiveUnauthorizedHandler, stopLiveConnection } from '$lib/live';
 import type { SessionView } from '$lib/types';
 
 class SessionStore {
@@ -78,3 +78,7 @@ class SessionStore {
 }
 
 export const sessionStore = new SessionStore();
+
+setLiveUnauthorizedHandler(() => {
+	sessionStore.clearLocal();
+});

@@ -34,19 +34,42 @@ func maxOutboxBytes() int64 {
 	return DefaultOutboxMaxBytes
 }
 
-// CheckOutboxHeadroom verifies total pending outbox entries do not threaten the 1 GiB cap.
+// CheckOutboxHeadroom verifies total unconsumed/pending outbox backlog does not threaten the 1 GiB cap.
 func CheckOutboxHeadroom(ctx context.Context, rs *store.RedisStore) (int64, error) {
 	if rs == nil {
 		return 0, nil
 	}
 	var totalBytes int64
 	for _, stream := range []string{StreamOutboxNode, StreamOutboxUsage, StreamOutboxFinancial} {
-		n, err := rs.Client().XLen(ctx, rs.KeyPrefix()+stream).Result()
-		if err != nil && !errors.Is(err, redis.Nil) {
-			return totalBytes, err
+		streamKey := rs.KeyPrefix() + stream
+		var backlog int64
+		groups, gErr := rs.Client().XInfoGroups(ctx, streamKey).Result()
+		if gErr == nil && len(groups) > 0 {
+			hasExactLag := false
+			for _, g := range groups {
+				lag := g.Pending
+				if g.Lag >= 0 {
+					lag += g.Lag
+					hasExactLag = true
+				}
+				if lag > backlog {
+					backlog = lag
+				}
+			}
+			if !hasExactLag {
+				if n, err := rs.Client().XLen(ctx, streamKey).Result(); err == nil && n > backlog {
+					backlog = n
+				}
+			}
+		} else {
+			n, err := rs.Client().XLen(ctx, streamKey).Result()
+			if err != nil && !errors.Is(err, redis.Nil) {
+				return totalBytes, err
+			}
+			backlog = n
 		}
 		// Conservative estimate 512 bytes/entry for stream metadata + radix tree node.
-		totalBytes += n * 512
+		totalBytes += backlog * 512
 	}
 	if totalBytes >= maxOutboxBytes() {
 		_ = store.SetControl(ctx, rs, "inference", "closed:outbox_backpressure")
@@ -165,19 +188,30 @@ func (p *OutboxPublisher) EnsureGroups(ctx context.Context) error {
 
 func (p *OutboxPublisher) processBatch(ctx context.Context, streamName, streamKey string, msgs []redis.XMessage) (int, int, error) {
 	var published, dlq int
+	var ackedIDs []string
 	for _, msg := range msgs {
 		isDLQ, handleErr := p.processMessage(ctx, streamName, streamKey, msg)
 		if handleErr != nil {
+			if len(ackedIDs) > 0 {
+				_ = p.rs.Client().XDel(ctx, streamKey, ackedIDs...).Err()
+			}
 			return published, dlq, handleErr
 		}
 		if err := p.rs.Client().XAck(ctx, streamKey, p.group, msg.ID).Err(); err != nil {
+			if len(ackedIDs) > 0 {
+				_ = p.rs.Client().XDel(ctx, streamKey, ackedIDs...).Err()
+			}
 			return published, dlq, err
 		}
+		ackedIDs = append(ackedIDs, msg.ID)
 		if isDLQ {
 			dlq++
 		} else {
 			published++
 		}
+	}
+	if len(ackedIDs) > 0 {
+		_ = p.rs.Client().XDel(ctx, streamKey, ackedIDs...).Err()
 	}
 	return published, dlq, nil
 }

@@ -5,15 +5,16 @@ use chrono::Utc;
 use cordova_contracts::{NodeModel, NodeModelState};
 use futures_util::StreamExt;
 use rand::RngCore;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use url::Host;
 
 pub type NodeModelInfo = NodeModel;
 
@@ -57,6 +58,12 @@ pub trait InferenceBackend: Send + Sync {
         _cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         self.generate(req, tx)
+    }
+    fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+    fn is_quarantined(&self) -> bool {
+        false
     }
 }
 
@@ -123,12 +130,27 @@ pub enum LlamaMode {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LlamaConfig {
     pub mode: LlamaMode,
     pub model_id: String,
     pub ready_timeout: Duration,
     pub allow_unverified_prompt: bool,
+    pub api_key: Option<String>,
+    pub max_slots: u32,
+}
+
+impl std::fmt::Debug for LlamaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlamaConfig")
+            .field("mode", &self.mode)
+            .field("model_id", &self.model_id)
+            .field("ready_timeout", &self.ready_timeout)
+            .field("allow_unverified_prompt", &self.allow_unverified_prompt)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("max_slots", &self.max_slots)
+            .finish()
+    }
 }
 
 impl LlamaConfig {
@@ -197,11 +219,25 @@ impl LlamaConfig {
             model_id,
             ready_timeout: Duration::from_secs(ready_timeout_secs),
             allow_unverified_prompt: false,
+            api_key: None,
+            max_slots: LLAMA_MAX_SLOTS,
         })
     }
 
     pub fn with_dev_unverified_prompt(mut self, allow: bool) -> Self {
         self.allow_unverified_prompt = allow;
+        self
+    }
+
+    pub fn with_llama_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        self
+    }
+
+    pub fn with_max_slots(mut self, max_slots: u32) -> Self {
+        self.max_slots = max_slots.max(1);
         self
     }
 }
@@ -210,7 +246,7 @@ pub fn validate_llama_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).with_context(|| {
         format!(
-            "invalid --llama-url {:?}: expected http:// or https:// URL (for example http://127.0.0.1:8081)",
+            "invalid --llama-url {:?}: expected http:// or https:// loopback URL (for example http://127.0.0.1:8081)",
             raw
         )
     })?;
@@ -222,8 +258,24 @@ pub fn validate_llama_url(raw: &str) -> Result<String> {
             other
         ),
     }
-    if parsed.host_str().unwrap_or_default().is_empty() {
-        bail!("invalid --llama-url {:?}: missing host", raw);
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("invalid --llama-url: embedded credentials are forbidden");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("invalid --llama-url: query and fragment components are forbidden");
+    }
+    let is_loopback = match parsed.host() {
+        Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    };
+    if !is_loopback {
+        bail!(
+            "invalid --llama-url: only loopback addresses (localhost, 127.0.0.1, ::1) are allowed"
+        );
     }
     Ok(trimmed.trim_end_matches('/').to_string())
 }
@@ -279,17 +331,39 @@ enum HealthState {
 }
 
 const LLAMA_MAX_SLOTS: u32 = 2;
+const MAX_SSE_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 struct SlotGuard {
     _permit: OwnedSemaphorePermit,
     slot_id: u32,
     free_slots: Arc<StdMutex<Vec<u32>>>,
+    quarantined: Arc<AtomicBool>,
+    cleaned: bool,
+    active_slots: Arc<AtomicU32>,
 }
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.free_slots.lock() {
-            g.push(self.slot_id);
+        let mut cur = self.active_slots.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.active_slots.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        if self.cleaned {
+            if let Ok(mut g) = self.free_slots.lock() {
+                g.push(self.slot_id);
+            }
+        } else {
+            // Never return an uncleaned KV slot to the pool; quarantine backend pending respawn/reload.
+            self.quarantined.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -302,10 +376,12 @@ pub struct LlamaServerBackend {
     managed_spec: Option<(PathBuf, PathBuf, u16, Duration)>,
     child: Mutex<Option<Child>>,
     respawn_lock: Mutex<()>,
+    child_generation: Arc<AtomicU64>,
     require_slot_erase: bool,
     allow_unverified_prompt: bool,
     quarantined: Arc<AtomicBool>,
     max_slots: u32,
+    active_slots: Arc<AtomicU32>,
     slot_sem: Arc<Semaphore>,
     free_slots: Arc<StdMutex<Vec<u32>>>,
 }
@@ -314,6 +390,14 @@ fn generate_api_secret() -> String {
     let mut key_bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key_bytes);
     hex::encode(key_bytes)
+}
+
+fn build_loopback_client() -> Result<Client> {
+    Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .build()
+        .context("build loopback HTTP client")
 }
 
 impl LlamaServerBackend {
@@ -330,43 +414,75 @@ impl LlamaServerBackend {
         Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             model_id,
-            client: Client::new(),
+            client: build_loopback_client().expect("build loopback HTTP client"),
             api_secret: Mutex::new(None),
             managed_spec: None,
             child: Mutex::new(None),
             respawn_lock: Mutex::new(()),
+            child_generation: Arc::new(AtomicU64::new(0)),
             require_slot_erase: false,
             allow_unverified_prompt: false,
             quarantined: Arc::new(AtomicBool::new(false)),
             max_slots: LLAMA_MAX_SLOTS,
+            active_slots: Arc::new(AtomicU32::new(0)),
             slot_sem,
             free_slots,
         }
     }
 
     pub fn connect_existing_strict(endpoint: String, model_id: String, api_secret: String) -> Self {
-        let (slot_sem, free_slots) = Self::init_slot_pool(LLAMA_MAX_SLOTS);
+        Self::connect_existing_strict_with_slots(endpoint, model_id, api_secret, LLAMA_MAX_SLOTS)
+    }
+
+    pub fn connect_existing_strict_with_slots(
+        endpoint: String,
+        model_id: String,
+        api_secret: String,
+        max_slots: u32,
+    ) -> Self {
+        let max_slots = max_slots.max(1);
+        let (slot_sem, free_slots) = Self::init_slot_pool(max_slots);
         Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             model_id,
-            client: Client::new(),
+            client: build_loopback_client().expect("build loopback HTTP client"),
             api_secret: Mutex::new(Some(api_secret)),
             managed_spec: None,
             child: Mutex::new(None),
             respawn_lock: Mutex::new(()),
+            child_generation: Arc::new(AtomicU64::new(0)),
             require_slot_erase: true,
             allow_unverified_prompt: false,
             quarantined: Arc::new(AtomicBool::new(false)),
-            max_slots: LLAMA_MAX_SLOTS,
+            max_slots,
+            active_slots: Arc::new(AtomicU32::new(0)),
             slot_sem,
             free_slots,
         }
     }
 
     pub async fn start_from_config(cfg: &LlamaConfig) -> Result<Self> {
+        let max_slots = cfg.max_slots.max(1);
         match &cfg.mode {
             LlamaMode::Endpoint { url } => {
-                let mut bk = Self::connect_existing(url.clone(), cfg.model_id.clone());
+                let validated_url = validate_llama_url(url)?;
+                let api_key = cfg
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--llama-url requires --llama-api-key (or CORDOVA_LLAMA_API_KEY) for authenticated loopback llama-server access and slot erasure"
+                        )
+                    })?
+                    .to_string();
+                let mut bk = Self::connect_existing_strict_with_slots(
+                    validated_url,
+                    cfg.model_id.clone(),
+                    api_key,
+                    max_slots,
+                );
                 bk.allow_unverified_prompt = cfg.allow_unverified_prompt;
                 bk.wait_until_ready(cfg.ready_timeout, false).await?;
                 Ok(bk)
@@ -387,12 +503,13 @@ impl LlamaServerBackend {
                     *port
                 };
 
-                let child = Self::spawn_process(bin_path, model_path, actual_port, &api_secret)?;
-                let (slot_sem, free_slots) = Self::init_slot_pool(LLAMA_MAX_SLOTS);
+                let child =
+                    Self::spawn_process(bin_path, model_path, actual_port, &api_secret, max_slots)?;
+                let (slot_sem, free_slots) = Self::init_slot_pool(max_slots);
                 let bk = Self {
                     endpoint: format!("http://127.0.0.1:{}", actual_port),
                     model_id: cfg.model_id.clone(),
-                    client: Client::new(),
+                    client: build_loopback_client()?,
                     api_secret: Mutex::new(Some(api_secret)),
                     managed_spec: Some((
                         bin_path.clone(),
@@ -402,10 +519,12 @@ impl LlamaServerBackend {
                     )),
                     child: Mutex::new(Some(child)),
                     respawn_lock: Mutex::new(()),
+                    child_generation: Arc::new(AtomicU64::new(1)),
                     require_slot_erase: true,
                     allow_unverified_prompt: cfg.allow_unverified_prompt,
                     quarantined: Arc::new(AtomicBool::new(false)),
-                    max_slots: LLAMA_MAX_SLOTS,
+                    max_slots,
+                    active_slots: Arc::new(AtomicU32::new(0)),
                     slot_sem,
                     free_slots,
                 };
@@ -420,32 +539,35 @@ impl LlamaServerBackend {
         model_path: &Path,
         port: u16,
         api_secret: &str,
+        max_slots: u32,
     ) -> Result<Child> {
-        Command::new(bin_path)
-            .arg("-m")
+        let mut cmd = Command::new(bin_path);
+        cmd.arg("-m")
             .arg(model_path)
             .arg("--port")
             .arg(port.to_string())
             .arg("--host")
             .arg("127.0.0.1")
             .arg("--parallel")
-            .arg(LLAMA_MAX_SLOTS.to_string())
-            .arg("--api-key")
-            .arg(api_secret)
+            .arg(max_slots.max(1).to_string())
+            .arg("--slots")
             .arg("--cache-reuse")
             .arg("0")
             .arg("--no-webui")
+            .arg("--log-disable")
+            .env("LLAMA_API_KEY", api_secret)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "failed to spawn llama-server binary {} with model {}",
-                    bin_path.display(),
-                    model_path.display()
-                )
-            })
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn llama-server binary {} with model {}",
+                bin_path.display(),
+                model_path.display()
+            )
+        })
     }
 
     async fn probe_health(&self) -> HealthState {
@@ -568,13 +690,29 @@ impl LlamaServerBackend {
     }
 
     pub async fn handle_slot_cleanup(&self, slot_id: u32) -> Result<()> {
+        let observed_gen = self.child_generation.load(Ordering::SeqCst);
+        self.handle_slot_cleanup_with_gen(slot_id, observed_gen)
+            .await
+    }
+
+    async fn handle_slot_cleanup_with_gen(&self, slot_id: u32, observed_gen: u64) -> Result<()> {
         if let Err(e) = self.erase_slot(slot_id).await {
             let _respawn_guard = self.respawn_lock.lock().await;
-            self.kill_child().await;
+            let current_gen = self.child_generation.load(Ordering::SeqCst);
+            if current_gen != observed_gen {
+                // Another slot already handled this generation failure and spawned a fresh child.
+                if self.is_quarantined() {
+                    bail!("backend quarantined by prior slot cleanup failure");
+                }
+                return Ok(());
+            }
             if let Some((bin_path, model_path, port, ready_timeout)) = &self.managed_spec {
+                self.child_generation.fetch_add(1, Ordering::SeqCst);
+                self.kill_child().await;
                 let new_secret = generate_api_secret();
                 *self.api_secret.lock().await = Some(new_secret.clone());
-                match Self::spawn_process(bin_path, model_path, *port, &new_secret) {
+                match Self::spawn_process(bin_path, model_path, *port, &new_secret, self.max_slots)
+                {
                     Ok(new_child) => {
                         *self.child.lock().await = Some(new_child);
                         if let Err(re) = self.wait_until_ready(*ready_timeout, true).await {
@@ -753,7 +891,7 @@ impl LlamaServerBackend {
         Ok(tokens)
     }
 
-    async fn acquire_slot(&self) -> Result<SlotGuard> {
+    async fn acquire_slot(&self) -> Result<(SlotGuard, u64)> {
         let permit = Arc::clone(&self.slot_sem)
             .acquire_owned()
             .await
@@ -763,12 +901,20 @@ impl LlamaServerBackend {
             .lock()
             .map_err(|_| anyhow::anyhow!("llama slot pool poisoned"))?
             .pop()
-            .unwrap_or(0);
-        Ok(SlotGuard {
-            _permit: permit,
-            slot_id,
-            free_slots: Arc::clone(&self.free_slots),
-        })
+            .ok_or_else(|| anyhow::anyhow!("no clean llama slots remaining"))?;
+        let generation = self.child_generation.load(Ordering::SeqCst);
+        self.active_slots.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            SlotGuard {
+                _permit: permit,
+                slot_id,
+                free_slots: Arc::clone(&self.free_slots),
+                quarantined: Arc::clone(&self.quarantined),
+                cleaned: false,
+                active_slots: Arc::clone(&self.active_slots),
+            },
+            generation,
+        ))
     }
 }
 
@@ -781,7 +927,7 @@ impl InferenceBackend for LlamaServerBackend {
             } else {
                 NodeModelState::Loaded
             },
-            active_slots: 0,
+            active_slots: self.active_slots.load(Ordering::SeqCst),
             max_slots: if self.is_quarantined() {
                 0
             } else {
@@ -790,6 +936,14 @@ impl InferenceBackend for LlamaServerBackend {
             verified_capacity_bytes: 0,
             updated_at: Utc::now().to_rfc3339(),
         }]
+    }
+
+    async fn shutdown(&self) {
+        self.kill_child().await;
+    }
+
+    fn is_quarantined(&self) -> bool {
+        LlamaServerBackend::is_quarantined(self)
     }
 
     async fn generate(&self, req: InferenceRequest, tx: mpsc::Sender<BackendChunk>) -> Result<()> {
@@ -819,26 +973,25 @@ impl InferenceBackend for LlamaServerBackend {
         } else if self.allow_unverified_prompt && !req.dev_messages.is_empty() {
             match self.prepare_dev_prompt_tokens(&req.dev_messages).await {
                 Ok(toks) => toks,
-                Err(e) => {
+                Err(_) => {
                     let _ = tx
-                        .send(BackendChunk::Error(format!(
-                            "dev prompt tokenization failed via llama-server: {e}"
-                        )))
+                        .send(BackendChunk::Error(
+                            "dev prompt tokenization failed via llama-server".into(),
+                        ))
                         .await;
                     return Ok(());
                 }
             }
         } else {
             let _ = tx
-                .send(BackendChunk::Error(format!(
-                    "refusing llama.cpp inference for model {}: server tokenization is unverified or synthetic",
-                    req.model_id
-                )))
+                .send(BackendChunk::Error(
+                    "refusing llama.cpp inference: tokenization is unverified or synthetic".into(),
+                ))
                 .await;
             return Ok(());
         };
 
-        let slot_guard = tokio::select! {
+        let (mut slot_guard, observed_gen) = tokio::select! {
             res = self.acquire_slot() => res?,
             _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
         };
@@ -868,30 +1021,43 @@ impl InferenceBackend for LlamaServerBackend {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
                     let status = r.status();
-                    let err_body = r.text().await.unwrap_or_default();
-                    let detail = err_body.trim();
-                    let msg = if detail.is_empty() {
-                        format!("llama-server returned HTTP {}", status)
-                    } else {
-                        format!("llama-server returned HTTP {}: {}", status, detail)
-                    };
-                    let _ = self.handle_slot_cleanup(slot_id).await;
-                    let _ = tx.send(BackendChunk::Error(msg)).await;
-                    return Ok(());
-                }
-                Err(e) => {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     let _ = tx
                         .send(BackendChunk::Error(format!(
-                            "llama-server unreachable at {}: {}",
-                            self.endpoint, e
+                            "llama-server returned HTTP {}",
+                            status.as_u16()
                         )))
+                        .await;
+                    return Ok(());
+                }
+                Err(_) => {
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
+                    let _ = tx
+                        .send(BackendChunk::Error("llama-server unreachable".into()))
                         .await;
                     return Ok(());
                 }
             },
             _ = wait_cancelled(&mut cancel_rx) => {
-                let _ = self.handle_slot_cleanup(slot_id).await;
+                if self
+                    .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                    .await
+                    .is_ok()
+                {
+                    slot_guard.cleaned = true;
+                }
                 return Ok(());
             }
         };
@@ -904,56 +1070,120 @@ impl InferenceBackend for LlamaServerBackend {
             .unwrap_or(false);
 
         if is_json {
+            if resp
+                .content_length()
+                .is_some_and(|len| len as usize > MAX_JSON_RESPONSE_BYTES)
+            {
+                if self
+                    .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                    .await
+                    .is_ok()
+                {
+                    slot_guard.cleaned = true;
+                }
+                let _ = tx
+                    .send(BackendChunk::Error(
+                        "llama-server response exceeded size limit".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
             let text = tokio::select! {
                 t = resp.text() => match t {
                     Ok(t) => t,
-                    Err(e) => {
-                        let _ = self.handle_slot_cleanup(slot_id).await;
+                    Err(_) => {
+                        if self
+                            .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                            .await
+                            .is_ok()
+                        {
+                            slot_guard.cleaned = true;
+                        }
                         let _ = tx
-                            .send(BackendChunk::Error(format!(
-                                "failed reading llama-server JSON response: {}",
-                                e
-                            )))
+                            .send(BackendChunk::Error(
+                                "failed reading llama-server JSON response".into(),
+                            ))
                             .await;
                         return Ok(());
                     }
                 },
                 _ = wait_cancelled(&mut cancel_rx) => {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     return Ok(());
                 }
             };
+            if text.len() > MAX_JSON_RESPONSE_BYTES {
+                if self
+                    .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                    .await
+                    .is_ok()
+                {
+                    slot_guard.cleaned = true;
+                }
+                let _ = tx
+                    .send(BackendChunk::Error(
+                        "llama-server response exceeded size limit".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
             let v: serde_json::Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
-                Err(e) => {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                Err(_) => {
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     let _ = tx
-                        .send(BackendChunk::Error(format!(
-                            "invalid JSON from llama-server: {}",
-                            e
-                        )))
+                        .send(BackendChunk::Error("invalid JSON from llama-server".into()))
                         .await;
                     return Ok(());
                 }
             };
-            if let Some(err_msg) = extract_error_message(&v) {
-                let _ = self.handle_slot_cleanup(slot_id).await;
+            if extract_error_message(&v).is_some() {
+                if self
+                    .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                    .await
+                    .is_ok()
+                {
+                    slot_guard.cleaned = true;
+                }
                 let _ = tx
-                    .send(BackendChunk::Error(format!(
-                        "llama-server error: {}",
-                        err_msg
-                    )))
+                    .send(BackendChunk::Error(
+                        "llama-server returned inference error".into(),
+                    ))
                     .await;
                 return Ok(());
             }
             if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
                 if !c.is_empty() && tx.send(BackendChunk::Delta(c.to_string())).await.is_err() {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     return Ok(());
                 }
             }
             if v.get("stop").and_then(|x| x.as_bool()) != Some(true) {
-                let _ = self.handle_slot_cleanup(slot_id).await;
+                if self
+                    .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                    .await
+                    .is_ok()
+                {
+                    slot_guard.cleaned = true;
+                }
                 let _ = tx
                     .send(BackendChunk::Error(
                         "llama-server JSON response missing terminal stop=true".to_string(),
@@ -961,12 +1191,17 @@ impl InferenceBackend for LlamaServerBackend {
                     .await;
                 return Ok(());
             }
-            if let Err(e) = self.handle_slot_cleanup(slot_id).await {
+            if self
+                .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                .await
+                .is_err()
+            {
                 let _ = tx
-                    .send(BackendChunk::Error(format!("slot cleanup failed: {e}")))
+                    .send(BackendChunk::Error("slot cleanup failed".into()))
                     .await;
                 return Ok(());
             }
+            slot_guard.cleaned = true;
             if let Some(toks) = extract_predicted_tokens(&v) {
                 let _ = tx.send(BackendChunk::TokenCount(toks)).await;
             }
@@ -988,27 +1223,53 @@ impl InferenceBackend for LlamaServerBackend {
                     None => break,
                 },
                 _ = wait_cancelled(&mut cancel_rx) => {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     return Ok(());
                 }
             };
             let bytes = match item {
                 Ok(b) => b,
-                Err(e) => {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                Err(_) => {
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     let _ = tx
-                        .send(BackendChunk::Error(format!(
-                            "llama-server stream error: {}",
-                            e
-                        )))
+                        .send(BackendChunk::Error(
+                            "llama-server stream transport error".into(),
+                        ))
                         .await;
                     return Ok(());
                 }
             };
+            if raw_buf.len() + buf.len() + bytes.len() > MAX_SSE_BUFFER_BYTES {
+                if self
+                    .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                    .await
+                    .is_ok()
+                {
+                    slot_guard.cleaned = true;
+                }
+                let _ = tx
+                    .send(BackendChunk::Error(
+                        "llama-server SSE line exceeded maximum size".into(),
+                    ))
+                    .await;
+                return Ok(());
+            }
             push_utf8_bytes(&mut raw_buf, &bytes, &mut buf);
             while let Some(pos) = buf.find('\n') {
                 let line = buf[..pos].trim().to_string();
-                buf = buf[pos + 1..].to_string();
+                buf.drain(..=pos);
                 if line.is_empty()
                     || line.starts_with(':')
                     || line.starts_with("event:")
@@ -1018,18 +1279,29 @@ impl InferenceBackend for LlamaServerBackend {
                     continue;
                 }
                 let Some(rest) = line.strip_prefix("data:") else {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     let _ = tx
-                        .send(BackendChunk::Error(format!(
-                            "malformed SSE line from llama-server: {:?}",
-                            line
-                        )))
+                        .send(BackendChunk::Error(
+                            "malformed SSE line from llama-server".into(),
+                        ))
                         .await;
                     return Ok(());
                 };
                 let rest = rest.trim();
                 if rest == "[DONE]" {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     let _ = tx
                         .send(BackendChunk::Error(
                             "llama-server stream ended with [DONE] without terminal stop=true event"
@@ -1040,40 +1312,61 @@ impl InferenceBackend for LlamaServerBackend {
                 }
                 let v = match serde_json::from_str::<serde_json::Value>(rest) {
                     Ok(v) => v,
-                    Err(e) => {
-                        let _ = self.handle_slot_cleanup(slot_id).await;
+                    Err(_) => {
+                        if self
+                            .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                            .await
+                            .is_ok()
+                        {
+                            slot_guard.cleaned = true;
+                        }
                         let _ = tx
-                            .send(BackendChunk::Error(format!(
-                                "malformed SSE JSON from llama-server: {}",
-                                e
-                            )))
+                            .send(BackendChunk::Error(
+                                "malformed SSE JSON from llama-server".into(),
+                            ))
                             .await;
                         return Ok(());
                     }
                 };
-                if let Some(err_msg) = extract_error_message(&v) {
-                    let _ = self.handle_slot_cleanup(slot_id).await;
+                if extract_error_message(&v).is_some() {
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_ok()
+                    {
+                        slot_guard.cleaned = true;
+                    }
                     let _ = tx
-                        .send(BackendChunk::Error(format!(
-                            "llama-server stream error: {}",
-                            err_msg
-                        )))
+                        .send(BackendChunk::Error(
+                            "llama-server stream returned error".into(),
+                        ))
                         .await;
                     return Ok(());
                 }
                 if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
                     if !c.is_empty() && tx.send(BackendChunk::Delta(c.to_string())).await.is_err() {
-                        let _ = self.handle_slot_cleanup(slot_id).await;
+                        if self
+                            .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                            .await
+                            .is_ok()
+                        {
+                            slot_guard.cleaned = true;
+                        }
                         return Ok(());
                     }
                 }
                 if v.get("stop").and_then(|x| x.as_bool()) == Some(true) {
-                    if let Err(e) = self.handle_slot_cleanup(slot_id).await {
+                    if self
+                        .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+                        .await
+                        .is_err()
+                    {
                         let _ = tx
-                            .send(BackendChunk::Error(format!("slot cleanup failed: {e}")))
+                            .send(BackendChunk::Error("slot cleanup failed".into()))
                             .await;
                         return Ok(());
                     }
+                    slot_guard.cleaned = true;
                     if let Some(toks) = extract_predicted_tokens(&v) {
                         let _ = tx.send(BackendChunk::TokenCount(toks)).await;
                     }
@@ -1086,7 +1379,13 @@ impl InferenceBackend for LlamaServerBackend {
                 }
             }
         }
-        let _ = self.handle_slot_cleanup(slot_id).await;
+        if self
+            .handle_slot_cleanup_with_gen(slot_id, observed_gen)
+            .await
+            .is_ok()
+        {
+            slot_guard.cleaned = true;
+        }
         let _ = tx
             .send(BackendChunk::Error(
                 "llama-server stream ended prematurely without terminal stop=true event"
@@ -1102,6 +1401,36 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_slot_guard_drop_uncleaned_quarantines_and_skips_cascade() {
+        let (_sem, free) = LlamaServerBackend::init_slot_pool(2);
+        let quar = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicU32::new(1));
+        {
+            let permit = Arc::clone(&_sem).acquire_owned().await.unwrap();
+            let sid = free.lock().unwrap().pop().unwrap();
+            let mut guard = SlotGuard {
+                _permit: permit,
+                slot_id: sid,
+                free_slots: Arc::clone(&free),
+                quarantined: Arc::clone(&quar),
+                cleaned: true,
+                active_slots: Arc::clone(&active),
+            };
+            guard.cleaned = false;
+            drop(guard);
+        }
+        assert!(quar.load(Ordering::SeqCst));
+        assert_eq!(free.lock().unwrap().len(), 1);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        // Remote non-loopback --llama-url must be rejected
+        assert!(validate_llama_url("http://192.168.1.50:8081").is_err());
+        assert!(validate_llama_url("http://127.0.0.1:8081").is_ok());
+        assert!(validate_llama_url("http://[::1]:8081").is_ok());
+        assert!(validate_llama_url("http://localhost:8081").is_ok());
+    }
 
     #[tokio::test]
     async fn test_slot_erase_and_cache_prompt_false_enforced() {
@@ -1390,6 +1719,10 @@ mod tests {
                         let body = r#"{"content":"4","stop":true,"tokens_predicted":1}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("POST /slots/") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
                     }
                 });
             }
@@ -1410,8 +1743,8 @@ mod tests {
             stop: vec![],
         };
 
-        // 1. Default fail-closed (allow_unverified_prompt=false) must refuse
-        let cfg_strict = LlamaConfig::from_args(
+        // 1. Endpoint without api_key fails closed
+        let cfg_no_key = LlamaConfig::from_args(
             Some(url.clone()),
             None,
             None,
@@ -1420,6 +1753,14 @@ mod tests {
             5,
         )
         .unwrap();
+        assert!(LlamaServerBackend::start_from_config(&cfg_no_key)
+            .await
+            .is_err());
+
+        // 2. Default fail-closed (allow_unverified_prompt=false) must refuse
+        let cfg_strict = cfg_no_key
+            .clone()
+            .with_llama_api_key(Some("test-sec".into()));
         let bk_strict = LlamaServerBackend::start_from_config(&cfg_strict)
             .await
             .unwrap();
@@ -1429,7 +1770,7 @@ mod tests {
             matches!(rx1.recv().await, Some(BackendChunk::Error(e)) if e.contains("unverified"))
         );
 
-        // 2. Opt-in dev flag allows /apply-template -> /tokenize -> /completion
+        // 3. Opt-in dev flag allows /apply-template -> /tokenize -> /completion
         let cfg_dev = cfg_strict.with_dev_unverified_prompt(true);
         let bk_dev = LlamaServerBackend::start_from_config(&cfg_dev)
             .await
@@ -1451,6 +1792,52 @@ mod tests {
         assert!(saw_apply.load(Ordering::SeqCst));
         assert!(saw_tok.load(Ordering::SeqCst));
         assert!(saw_comp_tokens.load(Ordering::SeqCst));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_generation_mismatch_skips_cascade_and_no_redirect_follow() {
+        // 1. Stale child generation skips redundant kill/quarantine
+        let bk = LlamaServerBackend::connect_existing_strict(
+            "http://127.0.0.1:9".into(),
+            "cordova-chat-small-v1".into(),
+            "sec".into(),
+        );
+        bk.child_generation.store(2, Ordering::SeqCst);
+        bk.handle_slot_cleanup_with_gen(0, 1).await.unwrap();
+        assert!(!bk.is_quarantined());
+
+        // 2. Loopback client does not follow 302 redirects
+        let redir_hit = Arc::new(AtomicBool::new(false));
+        let rh = redir_hit.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let rh = rh.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /redirected") {
+                        rh.store(true, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    } else {
+                        let _ = s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let client = build_loopback_client().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert!(!redir_hit.load(Ordering::SeqCst));
         srv.abort();
     }
 }

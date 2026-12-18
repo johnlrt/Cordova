@@ -11,15 +11,15 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use std::time::Duration;
 use tokio::sync::Mutex;
-use url::Url;
+use url::{Host, Url};
 
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
@@ -46,20 +46,111 @@ pub struct DownloadPolicy {
     pub allow_loopback_http_for_tests: bool,
 }
 
+fn write_canonical_json_value(val: &serde_json::Value, out: &mut String) -> Result<()> {
+    match val {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => out.push_str(&serde_json::to_string(s)?),
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json_value(item, out)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, &serde_json::Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), v);
+            }
+            out.push('{');
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k)?);
+                out.push(':');
+                write_canonical_json_value(v, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn decode_base64_standard(raw: &str) -> Result<Vec<u8>> {
+    let s = raw.trim();
+    if s.is_empty() || !s.len().is_multiple_of(4) {
+        bail!("invalid base64 length");
+    }
+    let bytes = s.as_bytes();
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let val_of = |b: u8| -> Result<u8> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => bail!("invalid base64 character"),
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let is_last = ci + 1 == chunks.len();
+        if chunk.contains(&b'=') && !is_last {
+            bail!("unexpected base64 padding before end");
+        }
+        let a = val_of(chunk[0])?;
+        let b = val_of(chunk[1])?;
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' || pad != 2 {
+                bail!("malformed base64 padding");
+            }
+            if (b & 0x0f) != 0 {
+                bail!("non-zero trailing bits in padded base64");
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if pad != 1 {
+                bail!("malformed base64 padding");
+            }
+            let c = val_of(chunk[2])?;
+            if (c & 0x03) != 0 {
+                bail!("non-zero trailing bits in padded base64");
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val_of(chunk[2])?;
+            let d = val_of(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
 pub fn manifest_signing_message(m: &CatalogManifest) -> Vec<u8> {
-    format!(
-        "cordova-manifest-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        m.model.id,
-        m.version,
-        m.artifact_url,
-        m.artifact_sha256.as_str(),
-        m.artifact_size_bytes,
-        m.tokenizer_sha256.as_str(),
-        m.template_sha256.as_str(),
-        m.llama_commit,
-        m.add_bos
-    )
-    .into_bytes()
+    let mut v = serde_json::to_value(m).unwrap_or_default();
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("signature");
+    }
+    let mut out = String::new();
+    let _ = write_canonical_json_value(&v, &mut out);
+    out.into_bytes()
 }
 
 pub fn parse_catalog_verifying_key(hex_str: &str) -> Result<VerifyingKey> {
@@ -71,7 +162,8 @@ pub fn parse_catalog_verifying_key(hex_str: &str) -> Result<VerifyingKey> {
 }
 
 pub fn verify_manifest_signature(m: &CatalogManifest, verifying_key: &VerifyingKey) -> Result<()> {
-    let sig_bytes = hex::decode(m.signature.trim()).context("decode manifest hex signature")?;
+    let sig_bytes =
+        decode_base64_standard(m.signature.trim()).context("decode manifest base64 signature")?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("manifest signature must be 64 bytes"))?;
@@ -86,19 +178,47 @@ pub fn verify_manifest_signature(m: &CatalogManifest, verifying_key: &VerifyingK
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let oct = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
+                || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_unspecified()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64
+                || v4.is_documentation()
+                || oct[0] == 0
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+                || oct[0] >= 240
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                if !v6.is_unspecified() && !v6.is_loopback() {
+                    return is_forbidden_ip(IpAddr::V4(v4));
+                }
+            }
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let is_nat64_well_known = seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0;
+            let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || is_ula
+                || is_link_local
+                || is_doc
+                || is_nat64_well_known
+                || is_nat64_local
         }
     }
 }
@@ -114,23 +234,33 @@ pub fn validate_download_url(raw: &str, policy: &DownloadPolicy) -> Result<Url> 
     if !u.username().is_empty() || u.password().is_some() {
         bail!("artifact URL must not contain embedded credentials");
     }
-    let host = u
+    let host_str = u
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("artifact URL missing host"))?;
     if !policy.allow_loopback_http_for_tests && policy.allowed_hosts.is_empty() {
         bail!("artifact download host allowlist must not be empty");
     }
-    if !policy.allowed_hosts.is_empty() && !policy.allowed_hosts.iter().any(|h| h == host) {
-        bail!("artifact host {} not in signed catalog allowlist", host);
+    if !policy.allowed_hosts.is_empty() && !policy.allowed_hosts.iter().any(|h| h == host_str) {
+        bail!("artifact host {} not in signed catalog allowlist", host_str);
     }
     if !policy.allow_loopback_http_for_tests {
-        if host.eq_ignore_ascii_case("localhost") {
-            bail!("SSRF guard: localhost forbidden for artifact download");
-        }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            if is_forbidden_ip(ip) {
-                bail!("SSRF guard: private/loopback IP {} forbidden", ip);
+        match u.host() {
+            Some(Host::Domain(dom)) => {
+                if dom.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+                    bail!("SSRF guard: localhost forbidden for artifact download");
+                }
             }
+            Some(Host::Ipv4(v4)) => {
+                if is_forbidden_ip(IpAddr::V4(v4)) {
+                    bail!("SSRF guard: private/loopback IP {} forbidden", v4);
+                }
+            }
+            Some(Host::Ipv6(v6)) => {
+                if is_forbidden_ip(IpAddr::V6(v6)) {
+                    bail!("SSRF guard: private/loopback IPv6 {} forbidden", v6);
+                }
+            }
+            None => bail!("artifact URL missing host"),
         }
     }
     Ok(u)
@@ -141,35 +271,50 @@ pub async fn resolve_and_validate_url(
     url: &Url,
     policy: &DownloadPolicy,
 ) -> Result<Vec<SocketAddr>> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("artifact URL missing host"))?;
     let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !policy.allow_loopback_http_for_tests && is_forbidden_ip(ip) {
-            bail!("SSRF guard: private/loopback IP {} forbidden", ip);
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("DNS lookup failed for {}", host))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("DNS lookup returned no addresses for {}", host);
-    }
-    if !policy.allow_loopback_http_for_tests {
-        for addr in &addrs {
-            if is_forbidden_ip(addr.ip()) {
-                bail!(
-                    "SSRF guard: host {} resolved to forbidden IP {}",
-                    host,
-                    addr.ip()
-                );
+    match url.host() {
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if !policy.allow_loopback_http_for_tests && is_forbidden_ip(ip) {
+                bail!("SSRF guard: private/loopback IP {} forbidden", ip);
             }
+            Ok(vec![SocketAddr::new(ip, port)])
         }
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if !policy.allow_loopback_http_for_tests && is_forbidden_ip(ip) {
+                bail!("SSRF guard: private/loopback IP {} forbidden", ip);
+            }
+            Ok(vec![SocketAddr::new(ip, port)])
+        }
+        Some(Host::Domain(host)) => {
+            if !policy.allow_loopback_http_for_tests
+                && host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+            {
+                bail!("SSRF guard: localhost forbidden for artifact download");
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .with_context(|| format!("DNS lookup failed for {}", host))?
+                .collect();
+            if addrs.is_empty() {
+                bail!("DNS lookup returned no addresses for {}", host);
+            }
+            if !policy.allow_loopback_http_for_tests {
+                for addr in &addrs {
+                    if is_forbidden_ip(addr.ip()) {
+                        bail!(
+                            "SSRF guard: host {} resolved to forbidden IP {}",
+                            host,
+                            addr.ip()
+                        );
+                    }
+                }
+            }
+            Ok(addrs)
+        }
+        None => bail!("artifact URL missing host"),
     }
-    Ok(addrs)
 }
 
 pub fn validate_slug(s: &str) -> Result<()> {
@@ -236,6 +381,59 @@ struct ManagerState {
     seen_commands: HashSet<String>,
 }
 
+fn scan_existing_models_on_disk(model_dir: &Path) -> HashMap<String, ModelRecord> {
+    let mut found = HashMap::new();
+    let Ok(entries) = fs::read_dir(model_dir) else {
+        return found;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".gguf") else {
+            continue;
+        };
+        if stem.len() <= 65 {
+            continue;
+        }
+        let split_at = stem.len() - 65;
+        if stem.as_bytes()[split_at] != b'-' {
+            continue;
+        }
+        let model_id = &stem[..split_at];
+        let sha256 = &stem[split_at + 1..];
+        if validate_slug(model_id).is_err() || validate_sha256_hex(sha256).is_err() {
+            continue;
+        }
+        found.insert(
+            model_id.to_string(),
+            ModelRecord {
+                model_id: model_id.to_string(),
+                state: NodeModelState::OnDisk,
+                artifact_sha256: Some(sha256.to_string()),
+                tokenizer_sha256: None,
+                template_sha256: None,
+                rollback_sha256: None,
+                artifact_path: Some(path),
+                size_bytes: meta.len(),
+                active_leases: HashSet::new(),
+                max_slots: 1,
+                verified_capacity_bytes: 0,
+                quarantined: false,
+                updated_at: Utc::now().to_rfc3339(),
+            },
+        );
+    }
+    found
+}
+
 impl ModelManager {
     pub fn new(
         model_dir: PathBuf,
@@ -245,6 +443,7 @@ impl ModelManager {
         ca_cert: Option<PathBuf>,
         proxy_url: Option<String>,
     ) -> Self {
+        let initial_models = scan_existing_models_on_disk(&model_dir);
         Self {
             model_dir,
             max_disk_bytes,
@@ -255,10 +454,20 @@ impl ModelManager {
             inner: Arc::new(Mutex::new(ManagerState {
                 catalog_version: None,
                 manifests: HashMap::new(),
-                models: HashMap::new(),
+                models: initial_models,
                 seen_commands: HashSet::new(),
             })),
         }
+    }
+
+    pub async fn has_matching_catalog_manifest(
+        &self,
+        model_id: &str,
+        catalog_version: &str,
+    ) -> bool {
+        let st = self.inner.lock().await;
+        st.catalog_version.as_deref() == Some(catalog_version)
+            && st.manifests.contains_key(model_id)
     }
 
     pub async fn apply_catalog_snapshot(
@@ -311,6 +520,29 @@ impl ModelManager {
     pub async fn seed_local_model(&self, rec: ModelRecord) {
         let mut st = self.inner.lock().await;
         st.models.insert(rec.model_id.clone(), rec);
+    }
+
+    /// Registers a backend-preloaded model (mock / pre-running llama-server) so leases can be tracked.
+    /// Never overwrites an existing record.
+    pub async fn register_backend_model(&self, model_id: &str, max_slots: u32) {
+        let mut st = self.inner.lock().await;
+        st.models
+            .entry(model_id.to_string())
+            .or_insert_with(|| ModelRecord {
+                model_id: model_id.to_string(),
+                state: NodeModelState::Loaded,
+                artifact_sha256: None,
+                tokenizer_sha256: None,
+                template_sha256: None,
+                rollback_sha256: None,
+                artifact_path: None,
+                size_bytes: 0,
+                active_leases: HashSet::new(),
+                max_slots: max_slots.max(1),
+                verified_capacity_bytes: 0,
+                quarantined: false,
+                updated_at: Utc::now().to_rfc3339(),
+            });
     }
 
     pub async fn acquire_lease(&self, model_id: &str, lease_id: &str) -> Result<()> {
@@ -444,40 +676,15 @@ impl ModelManager {
         }
     }
 
-    pub async fn handle_model_download<F>(
+    pub async fn validate_and_begin_command(
         &self,
         model_id: &str,
         catalog_version: &str,
         command_id: &str,
-        mut emit_progress: F,
-    ) -> std::result::Result<(ModelAcceptedPayload, ModelReadyPayload), ModelRejectPayload>
-    where
-        F: FnMut(ModelProgressPayload),
-    {
-        let (manifest, dup) = {
-            let mut st = self.inner.lock().await;
-            if st.seen_commands.contains(command_id) {
-                (None, true)
-            } else {
-                st.seen_commands.insert(command_id.to_string());
-                let cat_ok = st
-                    .catalog_version
-                    .as_deref()
-                    .map(|v| v == catalog_version)
-                    .unwrap_or(false);
-                if !cat_ok {
-                    return Err(ModelRejectPayload {
-                        model_id: model_id.to_string(),
-                        command_id: Some(command_id.to_string()),
-                        code: "catalog_mismatch".to_string(),
-                        retryable: false,
-                    });
-                }
-                (st.manifests.get(model_id).cloned(), false)
-            }
-        };
-
-        if dup {
+        operation: &str,
+    ) -> std::result::Result<(CatalogManifest, ModelAcceptedPayload), ModelRejectPayload> {
+        let mut st = self.inner.lock().await;
+        if st.seen_commands.contains(command_id) {
             return Err(ModelRejectPayload {
                 model_id: model_id.to_string(),
                 command_id: Some(command_id.to_string()),
@@ -485,8 +692,20 @@ impl ModelManager {
                 retryable: false,
             });
         }
-
-        let Some(manifest) = manifest else {
+        let cat_ok = st
+            .catalog_version
+            .as_deref()
+            .map(|v| v == catalog_version)
+            .unwrap_or(false);
+        if !cat_ok {
+            return Err(ModelRejectPayload {
+                model_id: model_id.to_string(),
+                command_id: Some(command_id.to_string()),
+                code: "catalog_mismatch".to_string(),
+                retryable: false,
+            });
+        }
+        let Some(manifest) = st.manifests.get(model_id).cloned() else {
             return Err(ModelRejectPayload {
                 model_id: model_id.to_string(),
                 command_id: Some(command_id.to_string()),
@@ -494,11 +713,75 @@ impl ModelManager {
                 retryable: false,
             });
         };
+        st.seen_commands.insert(command_id.to_string());
+        Ok((
+            manifest,
+            ModelAcceptedPayload {
+                model_id: model_id.to_string(),
+                command_id: command_id.to_string(),
+                operation: operation.to_string(),
+            },
+        ))
+    }
 
-        let accepted = ModelAcceptedPayload {
-            model_id: model_id.to_string(),
-            command_id: command_id.to_string(),
-            operation: "download".to_string(),
+    pub async fn handle_model_download<F>(
+        &self,
+        model_id: &str,
+        catalog_version: &str,
+        command_id: &str,
+        emit_progress: F,
+    ) -> std::result::Result<(ModelAcceptedPayload, ModelReadyPayload), ModelRejectPayload>
+    where
+        F: FnMut(ModelProgressPayload),
+    {
+        let (_manifest, accepted) = self
+            .validate_and_begin_command(model_id, catalog_version, command_id, "download")
+            .await?;
+        let ready = self
+            .handle_model_download_after_accept(
+                model_id,
+                catalog_version,
+                command_id,
+                emit_progress,
+            )
+            .await?;
+        Ok((accepted, ready))
+    }
+
+    pub async fn handle_model_download_after_accept<F>(
+        &self,
+        model_id: &str,
+        catalog_version: &str,
+        command_id: &str,
+        mut emit_progress: F,
+    ) -> std::result::Result<ModelReadyPayload, ModelRejectPayload>
+    where
+        F: FnMut(ModelProgressPayload),
+    {
+        let manifest = {
+            let st = self.inner.lock().await;
+            let cat_ok = st
+                .catalog_version
+                .as_deref()
+                .map(|v| v == catalog_version)
+                .unwrap_or(false);
+            if !cat_ok {
+                return Err(ModelRejectPayload {
+                    model_id: model_id.to_string(),
+                    command_id: Some(command_id.to_string()),
+                    code: "catalog_mismatch".to_string(),
+                    retryable: false,
+                });
+            }
+            let Some(m) = st.manifests.get(model_id).cloned() else {
+                return Err(ModelRejectPayload {
+                    model_id: model_id.to_string(),
+                    command_id: Some(command_id.to_string()),
+                    code: "catalog_mismatch".to_string(),
+                    retryable: false,
+                });
+            };
+            m
         };
 
         if let Err(e) = self
@@ -554,7 +837,7 @@ impl ModelManager {
                 .entry(model_id.to_string())
                 .or_insert_with(|| ModelRecord {
                     model_id: model_id.to_string(),
-                    state: NodeModelState::Loaded,
+                    state: NodeModelState::OnDisk,
                     artifact_sha256: None,
                     tokenizer_sha256: None,
                     template_sha256: None,
@@ -573,7 +856,7 @@ impl ModelManager {
             rec.template_sha256 = Some(manifest.template_sha256.as_str().to_string());
             rec.artifact_path = Some(dest);
             rec.size_bytes = manifest.artifact_size_bytes;
-            rec.state = NodeModelState::Loaded;
+            rec.state = NodeModelState::OnDisk;
             rec.quarantined = false;
             rec.verified_capacity_bytes = manifest.min_memory_bytes;
             rec.updated_at = Utc::now().to_rfc3339();
@@ -589,7 +872,120 @@ impl ModelManager {
             }
         };
 
-        Ok((accepted, ready))
+        Ok(ready)
+    }
+
+    pub async fn handle_model_load<F>(
+        &self,
+        model_id: &str,
+        catalog_version: &str,
+        command_id: &str,
+        backend_loaded: bool,
+        backend_max_slots: u32,
+        mut emit_progress: F,
+    ) -> std::result::Result<ModelReadyPayload, ModelRejectPayload>
+    where
+        F: FnMut(ModelProgressPayload),
+    {
+        let (manifest, on_disk_ok) = {
+            let st = self.inner.lock().await;
+            let cat_ok = st
+                .catalog_version
+                .as_deref()
+                .map(|v| v == catalog_version)
+                .unwrap_or(false);
+            if !cat_ok {
+                return Err(ModelRejectPayload {
+                    model_id: model_id.to_string(),
+                    command_id: Some(command_id.to_string()),
+                    code: "catalog_mismatch".to_string(),
+                    retryable: false,
+                });
+            }
+            let Some(manifest) = st.manifests.get(model_id).cloned() else {
+                return Err(ModelRejectPayload {
+                    model_id: model_id.to_string(),
+                    command_id: Some(command_id.to_string()),
+                    code: "catalog_mismatch".to_string(),
+                    retryable: false,
+                });
+            };
+            let has_disk_match = st
+                .models
+                .get(model_id)
+                .and_then(|r| r.artifact_path.as_ref().zip(r.artifact_sha256.as_ref()))
+                .is_some_and(|(p, sha)| {
+                    sha == manifest.artifact_sha256.as_str()
+                        && fs::symlink_metadata(p)
+                            .map(|m| !m.file_type().is_symlink() && m.is_file())
+                            .unwrap_or(false)
+                });
+            (manifest, has_disk_match)
+        };
+
+        if !on_disk_ok && !backend_loaded {
+            return Err(ModelRejectPayload {
+                model_id: model_id.to_string(),
+                command_id: Some(command_id.to_string()),
+                code: "download_failed".to_string(),
+                retryable: false,
+            });
+        }
+
+        emit_progress(ModelProgressPayload {
+            model_id: model_id.to_string(),
+            command_id: command_id.to_string(),
+            phase: "loading".to_string(),
+            completed_bytes: manifest.artifact_size_bytes,
+            total_bytes: manifest.artifact_size_bytes,
+        });
+
+        if !backend_loaded {
+            return Err(ModelRejectPayload {
+                model_id: model_id.to_string(),
+                command_id: Some(command_id.to_string()),
+                code: "unsupported_backend".to_string(),
+                retryable: false,
+            });
+        }
+
+        let mut st = self.inner.lock().await;
+        let rec = st
+            .models
+            .entry(model_id.to_string())
+            .or_insert_with(|| ModelRecord {
+                model_id: model_id.to_string(),
+                state: NodeModelState::Loaded,
+                artifact_sha256: Some(manifest.artifact_sha256.as_str().to_string()),
+                tokenizer_sha256: Some(manifest.tokenizer_sha256.as_str().to_string()),
+                template_sha256: Some(manifest.template_sha256.as_str().to_string()),
+                rollback_sha256: None,
+                artifact_path: None,
+                size_bytes: 0,
+                active_leases: HashSet::new(),
+                max_slots: backend_max_slots.max(1),
+                verified_capacity_bytes: manifest.min_memory_bytes,
+                quarantined: false,
+                updated_at: Utc::now().to_rfc3339(),
+            });
+        rec.artifact_sha256 = Some(manifest.artifact_sha256.as_str().to_string());
+        rec.tokenizer_sha256 = Some(manifest.tokenizer_sha256.as_str().to_string());
+        rec.template_sha256 = Some(manifest.template_sha256.as_str().to_string());
+        rec.max_slots = backend_max_slots.max(1);
+        rec.verified_capacity_bytes = manifest.min_memory_bytes;
+        rec.state = NodeModelState::Loaded;
+        rec.quarantined = false;
+        rec.updated_at = Utc::now().to_rfc3339();
+
+        Ok(ModelReadyPayload {
+            model_id: model_id.to_string(),
+            command_id: command_id.to_string(),
+            artifact_sha256: manifest.artifact_sha256.clone(),
+            tokenizer_sha256: manifest.tokenizer_sha256.clone(),
+            template_sha256: manifest.template_sha256.clone(),
+            max_slots: rec.max_slots.max(1),
+            verified_capacity_bytes: rec.verified_capacity_bytes,
+        })
     }
 
     async fn download_with_resume_and_verify<F>(
@@ -603,7 +999,18 @@ impl ModelManager {
         F: FnMut(ModelProgressPayload),
     {
         let part_path = dest.with_extension("gguf.part");
-        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let existing_len = match fs::symlink_metadata(&part_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    bail!(
+                        "partial artifact path {} must not be a symlink or non-regular file",
+                        part_path.display()
+                    );
+                }
+                meta.len()
+            }
+            Err(_) => 0,
+        };
 
         // Manual redirect loop validating EVERY hop against SSRF / allowlist / DNS-pinning rules.
         let mut current_url = validate_download_url(&manifest.artifact_url, &self.policy)?;
@@ -616,11 +1023,15 @@ impl ModelManager {
             } else {
                 build_http_client_pinned(self.ca_cert.as_deref(), self.proxy_url.as_deref(), None)?
             };
-            let mut req = client.get(current_url.clone());
+            let mut req = client
+                .get(current_url.clone())
+                .timeout(Duration::from_secs(120));
             if existing_len > 0 && existing_len < manifest.artifact_size_bytes {
                 req = req.header(reqwest::header::RANGE, format!("bytes={}-", existing_len));
             }
-            let r = req.send().await?;
+            let r = tokio::time::timeout(Duration::from_secs(30), req.send())
+                .await
+                .map_err(|_| anyhow::anyhow!("artifact download HTTP connect timeout"))??;
             if r.status().is_redirection() {
                 let loc = r
                     .headers()
@@ -654,10 +1065,13 @@ impl ModelManager {
                 .open(&part_path)?
         };
         let mut downloaded = if appending { existing_len } else { 0 };
-        let mut last_emit = tokio::time::Instant::now() - std::time::Duration::from_secs(2);
+        let mut last_emit = tokio::time::Instant::now() - Duration::from_secs(2);
 
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+            .await
+            .map_err(|_| anyhow::anyhow!("artifact download chunk read timeout"))?
+        {
             let data = chunk?;
             downloaded = downloaded.saturating_add(data.len() as u64);
             if downloaded > manifest.artifact_size_bytes {
@@ -666,7 +1080,7 @@ impl ModelManager {
                 bail!("downloaded bytes exceeded signed artifact_size_bytes");
             }
             file.write_all(&data)?;
-            if last_emit.elapsed() >= std::time::Duration::from_secs(1) {
+            if last_emit.elapsed() >= Duration::from_secs(1) {
                 last_emit = tokio::time::Instant::now();
                 emit_progress(ModelProgressPayload {
                     model_id: manifest.model.id.clone(),
@@ -678,6 +1092,7 @@ impl ModelManager {
             }
         }
         file.flush()?;
+        file.sync_all()?;
         drop(file);
 
         emit_progress(ModelProgressPayload {
@@ -707,6 +1122,7 @@ impl ModelManager {
             }
             hasher.update(&buf[..n]);
         }
+        drop(f);
         let digest = hex::encode(hasher.finalize());
         if digest != manifest.artifact_sha256.as_str() {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -716,11 +1132,6 @@ impl ModelManager {
                 manifest.artifact_sha256.as_str()
             );
         }
-        tokio::fs::File::open(&part_path)
-            .await?
-            .shutdown()
-            .await
-            .ok();
         fs::rename(&part_path, dest)?;
         Ok(())
     }
@@ -740,6 +1151,37 @@ mod tests {
     fn unique_test_dir(prefix: &str) -> PathBuf {
         let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("{}-{}-{}", prefix, std::process::id(), n))
+    }
+
+    fn encode_base64_standard(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            let n =
+                ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+            i += 3;
+        }
+        let rem = bytes.len() - i;
+        if rem == 1 {
+            let n = (bytes[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        } else if rem == 2 {
+            let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        out
     }
 
     fn sample_manifest(url: &str, data: &[u8], sk: &SigningKey) -> CatalogManifest {
@@ -775,7 +1217,7 @@ mod tests {
             signature: String::new(),
         };
         let msg = manifest_signing_message(&m);
-        m.signature = hex::encode(sk.sign(&msg).to_bytes());
+        m.signature = encode_base64_standard(&sk.sign(&msg).to_bytes());
         m
     }
 
@@ -787,7 +1229,14 @@ mod tests {
         let mut m = sample_manifest("https://models.cordova.invalid/small.gguf", data, &sk);
         assert!(verify_manifest_signature(&m, &vk).is_ok());
 
+        // Reject mutating any field including nested economic fields and min_memory_bytes
         m.artifact_size_bytes += 1;
+        assert!(verify_manifest_signature(&m, &vk).is_err());
+        m.artifact_size_bytes -= 1;
+        m.min_memory_bytes += 1;
+        assert!(verify_manifest_signature(&m, &vk).is_err());
+        m.min_memory_bytes -= 1;
+        m.model.owner_share_bps = 5000;
         assert!(verify_manifest_signature(&m, &vk).is_err());
 
         let prod_policy = DownloadPolicy {
@@ -806,6 +1255,27 @@ mod tests {
         assert!(
             validate_download_url("https://models.cordova.invalid/m.gguf", &prod_policy).is_ok()
         );
+
+        // SEC-H6: IPv4-mapped IPv6, 0.0.0.0/8, broadcast, and NAT64 prefixes blocked even if allowlisted
+        let permissive_host_policy = DownloadPolicy {
+            allowed_hosts: vec![],
+            allow_loopback_http_for_tests: false,
+        };
+        assert!(permissive_host_policy.allowed_hosts.is_empty());
+        assert!(is_forbidden_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(is_forbidden_ip("0.1.2.3".parse().unwrap()));
+        assert!(is_forbidden_ip("255.255.255.255".parse().unwrap()));
+        assert!(is_forbidden_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("64:ff9b:1::10.0.0.1".parse().unwrap()));
+        assert!(validate_download_url(
+            "https://[::ffff:127.0.0.1]/m.gguf",
+            &DownloadPolicy {
+                allowed_hosts: vec!["[::ffff:127.0.0.1]".into()],
+                allow_loopback_http_for_tests: false,
+            }
+        )
+        .is_err());
 
         let dir = unique_test_dir("cordova-mm-path");
         let sha = "a".repeat(64);
@@ -879,11 +1349,38 @@ mod tests {
         mm.apply_catalog_snapshot(cat_ver, vec![good_manifest.clone()])
             .await
             .unwrap();
-        let (_acc, ready) = mm
+        let (_acc, _ready) = mm
             .handle_model_download("cordova-chat-small-v1", cat_ver, "cmd-1", |_| {})
             .await
             .unwrap();
+        assert_eq!(
+            mm.query_model_state("cordova-chat-small-v1").await.state,
+            "on_disk"
+        );
+        let ready = mm
+            .handle_model_load(
+                "cordova-chat-small-v1",
+                cat_ver,
+                "cmd-load-1",
+                true,
+                1,
+                |_| {},
+            )
+            .await
+            .unwrap();
         assert_eq!(ready.artifact_sha256, good_manifest.artifact_sha256);
+
+        // Restart scan picks up existing GGUF artifact on disk and tracks budget across restarts
+        let mm_restarted = ModelManager::new(dir.clone(), 40, Some(vk), policy.clone(), None, None);
+        assert_eq!(
+            mm_restarted
+                .query_model_state("cordova-chat-small-v1")
+                .await
+                .state,
+            "on_disk"
+        );
+        let restart_ev = mm_restarted.ensure_disk_budget("other-model", 20).await;
+        assert!(restart_ev.is_ok());
 
         // Active lease protects model from eviction even when disk budget would be tight
         mm.acquire_lease("cordova-chat-small-v1", "lease-active")

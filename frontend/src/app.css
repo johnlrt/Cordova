@@ -9,6 +9,7 @@
 	--ac: #76b4ff;
 	--ac-ink: #081221;
 	--bad: #ff8585;
+	--bad-ink: #160505;
 	--bad-bg: #2a1418;
 	--ok: #5be095;
 	--ok-bg: #11261b;
@@ -33,10 +34,11 @@
 		--ac: #1d4ed8;
 		--ac-ink: #ffffff;
 		--bad: #b91c1c;
+		--bad-ink: #ffffff;
 		--bad-bg: #fef2f2;
 		--ok: #166534;
 		--ok-bg: #f0fdf4;
-		--warn: #a16207;
+		--warn: #854d0e;
 		--warn-bg: #fefce8;
 	}
 }
@@ -51,10 +53,11 @@
 	--ac: #1d4ed8;
 	--ac-ink: #ffffff;
 	--bad: #b91c1c;
+	--bad-ink: #ffffff;
 	--bad-bg: #fef2f2;
 	--ok: #166534;
 	--ok-bg: #f0fdf4;
-	--warn: #a16207;
+	--warn: #854d0e;
 	--warn-bg: #fefce8;
 }
 
@@ -360,7 +363,7 @@ button.sec,
 
 button.del {
 	background: var(--bad);
-	color: #160505;
+	color: var(--bad-ink);
 }
 
 button:disabled {

@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
-	"math"
 	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/johnlrt/deliciouscow/server/internal/ledger"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/router"
@@ -74,17 +74,26 @@ func (s *ShadowSampler) ShouldSample(requestID string) bool {
 }
 
 // RemainingVerificationBudget computes the A19 verification budget:
-// seed (1e9 piconero) + 5% of platform equity minus verification_expense.
+// seed (1e9 piconero) + 5% of platform equity minus verification_expense using exact integer arithmetic.
 func RemainingVerificationBudget(ctx context.Context, st store.Store, seedBudget types.Money) (types.Money, error) {
 	if st == nil {
 		return 0, errors.New("store is required")
+	}
+	if seedBudget < 0 || seedBudget > ledger.MaxMoney {
+		return 0, ledger.ErrInvalidAmount
 	}
 	pb, err := ledger.GetPlatformBalances(ctx, st)
 	if err != nil {
 		return 0, err
 	}
-	revShare := types.Money(math.Floor(float64(pb.Equity) * RevenueBudgetRatio))
-	totalBudget := seedBudget + revShare
+	revShare := types.Money(0)
+	if pb.Equity > 0 {
+		revShare = pb.Equity / 20
+	}
+	totalBudget := ledger.MaxMoney
+	if seedBudget <= ledger.MaxMoney-revShare {
+		totalBudget = seedBudget + revShare
+	}
 	if pb.VerificationExpense >= totalBudget {
 		return 0, nil
 	}
@@ -110,6 +119,26 @@ func (s *ShadowSampler) Execute(
 	inputTokens int,
 	runner ShadowRunnerFunc,
 ) (*ShadowOutcome, error) {
+	ch := make(chan string, 1)
+	ch <- primaryOutput
+	close(ch)
+	return s.ExecuteConcurrent(ctx, st, rtr, model, requestID, primaryNodeID, primaryOwnerID, ch, inputTokens, runner)
+}
+
+// ExecuteConcurrent runs A11 shadow inference concurrently with the primary request and compares
+// against primaryOutput delivered on primaryCh within the active request lifetime.
+func (s *ShadowSampler) ExecuteConcurrent(
+	ctx context.Context,
+	st store.Store,
+	rtr *router.Router,
+	model types.Model,
+	requestID string,
+	primaryNodeID string,
+	primaryOwnerID string,
+	primaryCh <-chan string,
+	inputTokens int,
+	runner ShadowRunnerFunc,
+) (*ShadowOutcome, error) {
 	out := &ShadowOutcome{}
 	var shadowOutput string
 	defer func() {
@@ -125,9 +154,9 @@ func (s *ShadowSampler) Execute(
 
 	claim, err := rtr.RouteAndClaim(ctx, router.RouteRequest{
 		ModelID:       model.ID,
-		RequestID:     requestID + ":shadow",
-		AttemptID:     "shadow-1",
-		LeaseID:       "shadow-lease-" + requestID,
+		RequestID:     requestID,
+		AttemptID:     uuid.NewString(),
+		LeaseID:       uuid.NewString(),
 		ExcludeNodes:  map[string]bool{primaryNodeID: true},
 		ExcludeOwners: map[string]bool{primaryOwnerID: true},
 	})
@@ -193,6 +222,22 @@ func (s *ShadowSampler) Execute(
 	if s.Metrics != nil {
 		s.Metrics.ShadowSamplesTotal.Add(1)
 	}
+
+	var primaryOutput string
+	if primaryCh != nil {
+		select {
+		case pOut, ok := <-primaryCh:
+			if !ok {
+				return out, nil
+			}
+			primaryOutput = pOut
+		case <-ctx.Done():
+			return out, nil
+		}
+	}
+	defer func() {
+		primaryOutput = ""
+	}()
 
 	plaus, suspicious := ComparePlausibility(primaryOutput, shadowOutput, elapsed, viaTor)
 	out.Plausible = plaus

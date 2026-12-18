@@ -145,9 +145,10 @@ type managedModel struct {
 
 	client *http.Client
 
-	procMu sync.Mutex
-	proc   *childProc
-	closed bool
+	procMu  sync.Mutex
+	proc    *childProc
+	closed  bool
+	closeCh chan struct{}
 }
 
 // LlamaTokenizerManager manages one isolated llama-server subprocess per admitted model (C9).
@@ -226,6 +227,7 @@ func NewLlamaTokenizerManager(ctx context.Context, cfg ManagerConfig) (*LlamaTok
 			queueSlots: make(chan struct{}, cfg.MaxQueuePerModel),
 			execSlots:  make(chan struct{}, cfg.MaxConcurrentPerModel),
 			slotBusy:   make([]bool, cfg.MaxConcurrentPerModel),
+			closeCh:    make(chan struct{}),
 			client: &http.Client{
 				Timeout: cfg.OperationDeadline + 250*time.Millisecond,
 			},
@@ -345,13 +347,13 @@ func (mgr *LlamaTokenizerManager) Prepare(ctx context.Context, modelID, catalogV
 	}
 	defer release()
 
-	opCtx, cancel := context.WithTimeout(ctx, mm.opTO)
-	defer cancel()
-
-	proc, err := mm.ensureChild(opCtx)
+	proc, err := mm.ensureChild(ctx)
 	if err != nil {
 		return PrepareResponseDetailed{}, ErrTokenizerUnavailable
 	}
+
+	opCtx, cancel := context.WithTimeout(ctx, mm.opTO)
+	defer cancel()
 
 	// Best-effort slot erase before releasing slot; restart child if erase fails.
 	eraseNeeded := true
@@ -418,13 +420,13 @@ func (mgr *LlamaTokenizerManager) Count(ctx context.Context, modelID, catalogVer
 	}
 	defer release()
 
-	opCtx, cancel := context.WithTimeout(ctx, mm.opTO)
-	defer cancel()
-
-	proc, err := mm.ensureChild(opCtx)
+	proc, err := mm.ensureChild(ctx)
 	if err != nil {
 		return 0, ErrTokenizerUnavailable
 	}
+
+	opCtx, cancel := context.WithTimeout(ctx, mm.opTO)
+	defer cancel()
 
 	eraseNeeded := true
 	defer func() {
@@ -535,7 +537,11 @@ func (mm *managedModel) isAlive() bool {
 
 func (mm *managedModel) close() {
 	mm.procMu.Lock()
+	alreadyClosed := mm.closed
 	mm.closed = true
+	if !alreadyClosed && mm.closeCh != nil {
+		close(mm.closeCh)
+	}
 	proc := mm.proc
 	mm.proc = nil
 	mm.procMu.Unlock()
@@ -564,6 +570,9 @@ func (mm *managedModel) eraseOrRestart(proc *childProc, slotID int) {
 }
 
 func (mm *managedModel) ensureChild(ctx context.Context) (*childProc, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ErrTokenizerUnavailable
+	}
 	mm.procMu.Lock()
 	defer mm.procMu.Unlock()
 	if mm.closed {
@@ -578,9 +587,25 @@ func (mm *managedModel) ensureChild(ctx context.Context) (*childProc, error) {
 		}
 	}
 
+	// Decouple subprocess startup timeout from short per-request opCtx (2s) while still honoring manager Close().
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), mm.startupTO)
+	defer cancelStartup()
+	if mm.closeCh != nil {
+		go func() {
+			select {
+			case <-mm.closeCh:
+				cancelStartup()
+			case <-startupCtx.Done():
+			}
+		}()
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		proc, err := mm.spawnChildLocked(ctx)
+		if mm.closed {
+			return nil, ErrTokenizerUnavailable
+		}
+		proc, err := mm.spawnChildLocked(startupCtx)
 		if err == nil {
 			mm.proc = proc
 			return proc, nil
@@ -608,13 +633,15 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 		"--model", mm.spec.GGUFPath,
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(port),
-		"--api-key", apiKey,
 		"--ctx-size", strconv.Itoa(mm.spec.ContextTokens),
 		"--parallel", strconv.Itoa(len(mm.slotBusy)),
 		"--cache-reuse", "0",
+		"--slots",
+		"--log-disable",
 		"--no-webui",
 	}
 	cmd := exec.Command(mm.llamaBin, args...) // #nosec G204,G702 -- operator-pinned SHA-256 verified llama-server binary and GGUF
+	cmd.Env = append(os.Environ(), "LLAMA_API_KEY="+apiKey)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	configureChildProcAttr(cmd)

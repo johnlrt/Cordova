@@ -23,6 +23,7 @@ const (
 
 var (
 	ErrInsufficientFunds    = errors.New("insufficient_funds")
+	ErrInsufficientCashHot  = errors.New("insufficient_cash_hot")
 	ErrSpendCapExceeded     = errors.New("spend_cap_exceeded")
 	ErrAccountFrozen        = errors.New("account_frozen")
 	ErrOverflow             = errors.New("arithmetic overflow")
@@ -251,6 +252,10 @@ func Deposit(tx *store.Tx, opID, accountID, refID string, amount types.Money, no
 }
 
 func Reserve(tx *store.Tx, opID, accountID, apiKeyID, reqID, attemptID string, amount types.Money, now time.Time) (bool, error) {
+	return ReserveWithPrice(tx, opID, accountID, apiKeyID, reqID, attemptID, "", amount, now)
+}
+
+func ReserveWithPrice(tx *store.Tx, opID, accountID, apiKeyID, reqID, attemptID, priceVersion string, amount types.Money, now time.Time) (bool, error) {
 	if t, ok := tx.Tombstones[opID]; ok {
 		return false, mapTombstoneErr(t)
 	}
@@ -314,7 +319,12 @@ func Reserve(tx *store.Tx, opID, accountID, apiKeyID, reqID, attemptID string, a
 		{Bucket: "user.available", AccountID: &accountID, DeltaPiconero: fmtSigned(amount)},
 		{Bucket: "user.reserved", AccountID: &accountID, DeltaPiconero: fmtSigned(-amount)},
 	}
-	if err := appendEntry(tx, opID, "reserve", &reqID, &attemptID, nil, reqID, now, postings); err != nil {
+	var pvPtr *string
+	if priceVersion != "" {
+		pv := priceVersion
+		pvPtr = &pv
+	}
+	if err := appendEntry(tx, opID, "reserve", &reqID, &attemptID, pvPtr, reqID, now, postings); err != nil {
 		return false, err
 	}
 	acc.AvailablePiconero = newAvail
@@ -335,6 +345,10 @@ func Refund(tx *store.Tx, opID, accountID, reqID, attemptID string, amount types
 }
 
 func RefundWithKey(tx *store.Tx, opID, accountID, apiKeyID, spendDay, reqID, attemptID string, amount types.Money, now time.Time) (bool, error) {
+	return RefundWithKeyAndPrice(tx, opID, accountID, apiKeyID, spendDay, reqID, attemptID, "", amount, now)
+}
+
+func RefundWithKeyAndPrice(tx *store.Tx, opID, accountID, apiKeyID, spendDay, reqID, attemptID, priceVersion string, amount types.Money, now time.Time) (bool, error) {
 	if t, ok := tx.Tombstones[opID]; ok {
 		return false, mapTombstoneErr(t)
 	}
@@ -367,7 +381,12 @@ func RefundWithKey(tx *store.Tx, opID, accountID, apiKeyID, spendDay, reqID, att
 		{Bucket: "user.reserved", AccountID: &accountID, DeltaPiconero: fmtSigned(amount)},
 		{Bucket: "user.available", AccountID: &accountID, DeltaPiconero: fmtSigned(-amount)},
 	}
-	if err := appendEntry(tx, opID, "refund", &reqID, &attemptID, nil, reqID, now, postings); err != nil {
+	var pvPtr *string
+	if priceVersion != "" {
+		pv := priceVersion
+		pvPtr = &pv
+	}
+	if err := appendEntry(tx, opID, "refund", &reqID, &attemptID, pvPtr, reqID, now, postings); err != nil {
 		return false, err
 	}
 	acc.ReservedPiconero = newRes
@@ -411,6 +430,10 @@ func Settle(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, reqID, 
 }
 
 func SettleForDay(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID string, reserved, actualCost, ownerCredit types.Money, now time.Time) (bool, error) {
+	return SettleForDayWithPrice(tx, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID, "", reserved, actualCost, ownerCredit, now)
+}
+
+func SettleForDayWithPrice(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID, priceVersion string, reserved, actualCost, ownerCredit types.Money, now time.Time) (bool, error) {
 	if t, ok := tx.Tombstones[opID]; ok {
 		return false, mapTombstoneErr(t)
 	}
@@ -460,7 +483,12 @@ func SettleForDay(tx *store.Tx, opID, userAccountID, ownerAccountID, apiKeyID, s
 		{Bucket: "owner.pending", AccountID: &ownerAccountID, DeltaPiconero: fmtSigned(-ownerCredit)},
 		{Bucket: "equity", DeltaPiconero: fmtSigned(-platformTake)},
 	}
-	if err := appendEntry(tx, opID, "settle", &reqID, &attemptID, nil, reqID, now, postings); err != nil {
+	var pvPtr *string
+	if priceVersion != "" {
+		pv := priceVersion
+		pvPtr = &pv
+	}
+	if err := appendEntry(tx, opID, "settle", &reqID, &attemptID, pvPtr, reqID, now, postings); err != nil {
 		return false, err
 	}
 
@@ -784,6 +812,9 @@ func ReorgReversal(tx *store.Tx, opID, accountID, refID string, depositD types.M
 	}
 	newCash, err := subMoney(tx.CashHot, depositD)
 	if err != nil {
+		if errors.Is(err, ErrInsufficientFunds) {
+			return false, 0, ErrInsufficientCashHot
+		}
 		return false, 0, err
 	}
 	newLoss, err := addMoney(tx.ChainLossExpense, deficit)
@@ -816,20 +847,39 @@ func ReorgReversal(tx *store.Tx, opID, accountID, refID string, depositD types.M
 // cash_hot + cash_cold + cash_in_transit + network_fee_expense + verification_expense + chain_loss_expense == sum(all user/owner liabilities) + platform_equity.
 func Reconcile(tx *store.Tx) (liabilitiesPlusEquity types.Money, assetsPlusExpenses types.Money, balanced bool) {
 	var total types.Money
+	var err error
 	for _, acc := range tx.Accounts {
-		total, _ = addMoney(total, acc.AvailablePiconero)
-		total, _ = addMoney(total, acc.ReservedPiconero)
-		total, _ = addMoney(total, acc.EarningsPendingPiconero)
-		total, _ = addMoney(total, acc.EarningsAvailablePiconero)
-		total, _ = addMoney(total, acc.PayoutReservedPiconero)
+		if total, err = addMoney(total, acc.AvailablePiconero); err != nil {
+			return 0, 0, false
+		}
+		if total, err = addMoney(total, acc.ReservedPiconero); err != nil {
+			return 0, 0, false
+		}
+		if total, err = addMoney(total, acc.EarningsPendingPiconero); err != nil {
+			return 0, 0, false
+		}
+		if total, err = addMoney(total, acc.EarningsAvailablePiconero); err != nil {
+			return 0, 0, false
+		}
+		if total, err = addMoney(total, acc.PayoutReservedPiconero); err != nil {
+			return 0, 0, false
+		}
 	}
-	total, _ = addMoney(total, tx.PlatformEquity)
+	if total, err = addMoney(total, tx.PlatformEquity); err != nil {
+		return 0, 0, false
+	}
 	ae := tx.CashHot
-	ae, _ = addMoney(ae, tx.CashCold)
-	ae, _ = addMoney(ae, tx.CashInTransit)
-	ae, _ = addMoney(ae, tx.NetworkFeeExpense)
-	ae, _ = addMoney(ae, tx.VerificationExpense)
-	ae, _ = addMoney(ae, tx.ChainLossExpense)
+	for _, component := range []types.Money{
+		tx.CashCold,
+		tx.CashInTransit,
+		tx.NetworkFeeExpense,
+		tx.VerificationExpense,
+		tx.ChainLossExpense,
+	} {
+		if ae, err = addMoney(ae, component); err != nil {
+			return 0, 0, false
+		}
+	}
 	return total, ae, total == ae
 }
 

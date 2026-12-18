@@ -246,3 +246,69 @@ func TestRankerUptimeWallClockAndStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("expected 10 previous attempt outcomes to survive restart and calibrate rank > %d, got %d", ranking.ProvisionalRank, rank)
 	}
 }
+
+func TestP16StickyQuarantineHeartbeatDedupAndDecayAll(t *testing.T) {
+	cur := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	ms, err := store.NewMemoryStore("", func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ms.WithLock(func(tx *store.Tx) error {
+		tx.Nodes["n-hb"] = &store.NodeRecord{ID: "n-hb", OwnerAccountID: "o1", Status: "online", CreatedAt: cur}
+		tx.Nodes["n-quar"] = &store.NodeRecord{ID: "n-quar", OwnerAccountID: "o1", Status: "quarantined", CreatedAt: cur}
+		return nil
+	})
+	bus := events.NewMemoryBus()
+	proc := ranking.NewProcessor(ms, bus, "ranker-v1")
+	ctx := context.Background()
+	mk := func(nid string, seq int64, et string, payload map[string]any) []byte {
+		b, _ := json.Marshal(events.EventEnvelope{
+			V: 1, EventID: uuid.NewString(), EventType: et,
+			OccurredAt: cur.Format(time.RFC3339), ObservedAt: cur.Format(time.RFC3339),
+			NodeID: &nid, Sequence: seq, Payload: payload,
+		})
+		return b
+	}
+
+	// Benchmark + 10 successes on n-hb
+	_, _, _ = proc.HandleRawEvent(ctx, events.TopicNodeEvents, 0, 1, mk("n-hb", 1, "node.benchmark", map[string]any{
+		"session_id": "s1", "tested_capacity_bytes": float64(24 << 30), "verified_output_tokens": 200.0, "elapsed_ms": 2000.0, "passed": true,
+	}))
+	for i := 0; i < 10; i++ {
+		_, _, _ = proc.HandleRawEvent(ctx, events.TopicNodeEvents, 0, int64(2+i), mk("n-hb", int64(2+i), "node.request_outcome", map[string]any{
+			"session_id": "s1", "outcome": "success", "first_token_ms": 50,
+		}))
+	}
+	// Flood 5 heartbeats within 5 seconds (<15s interval) -> only 1 ConnectedInterval counted!
+	for i := 0; i < 5; i++ {
+		cur = cur.Add(1 * time.Second)
+		_, _, _ = proc.HandleRawEvent(ctx, events.TopicNodeEvents, 0, int64(20+i), mk("n-hb", int64(20+i), "node.heartbeat", map[string]any{
+			"session_id": "s1", "latency_ms": 50,
+		}))
+	}
+	cur = cur.Add(6 * time.Hour)
+	if err := proc.DecayAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = ms.WithReadLock(func(tx *store.Tx) error {
+		n := tx.Nodes["n-hb"]
+		if n.UptimeRatio == nil || *n.UptimeRatio >= 0.05 {
+			t.Fatalf("expected heartbeat dedup + 6h decay uptime << 0.05, got %v", n.UptimeRatio)
+		}
+		return nil
+	})
+
+	// Quarantined node receiving node.heartbeat remains quarantined with Rank=0.
+	_, quarRank, err := proc.HandleRawEvent(ctx, events.TopicNodeEvents, 0, 30, mk("n-quar", 1, "node.heartbeat", map[string]any{
+		"session_id": "s2", "latency_ms": 10,
+	}))
+	if err != nil || quarRank != 0 {
+		t.Fatalf("expected sticky quarantine rank=0, got rank=%d err=%v", quarRank, err)
+	}
+	_ = ms.WithReadLock(func(tx *store.Tx) error {
+		if tx.Nodes["n-quar"].Status != "quarantined" {
+			t.Fatalf("expected n-quar to stay quarantined, got %q", tx.Nodes["n-quar"].Status)
+		}
+		return nil
+	})
+}

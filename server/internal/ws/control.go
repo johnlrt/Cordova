@@ -2,12 +2,14 @@ package ws
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
@@ -86,6 +88,57 @@ func (h *Hub) NodeSessionID(nodeID string) (string, bool) {
 	return nc.sessionID, true
 }
 
+func sanitizeCancelReason(reason string) string {
+	switch strings.TrimSpace(reason) {
+	case "client_cancelled", "deadline", "node_revoked", "output_limit", "server_shutdown", "superseded":
+		return strings.TrimSpace(reason)
+	default:
+		return "client_cancelled"
+	}
+}
+
+func (h *Hub) maybeAutoBenchmark(nodeID, modelID string) {
+	if h == nil || h.benchmarkEvaluator() == nil || !h.isCatalogModel(modelID) {
+		return
+	}
+	key := nodeID + ":" + modelID
+	now := h.store.Now()
+	h.autoBenchMu.Lock()
+	if last, ok := h.autoBenchLast[key]; ok && now.Sub(last) < 30*time.Second {
+		h.autoBenchMu.Unlock()
+		return
+	}
+	h.autoBenchLast[key] = now
+	h.autoBenchMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		tok := h.tokenizer()
+		var inputIDs []int
+		if tok != nil {
+			_, ids, err := tok.CountInput(modelID, []tokenizer.ChatMessage{{
+				Role:    "user",
+				Content: "Generate a sequential count from 1 to 64 separated by spaces.",
+			}})
+			if err == nil && len(ids) > 0 {
+				inputIDs = ids
+			}
+		}
+		if len(inputIDs) == 0 {
+			_, ids, _ := (tokenizer.SimpleEstimator{}).CountInput(modelID, []tokenizer.ChatMessage{{
+				Role:    "user",
+				Content: "Generate a sequential count from 1 to 64 separated by spaces.",
+			}})
+			inputIDs = ids
+		}
+		u := uuid.New()
+		seed := int64(binary.BigEndian.Uint64(u[:8]) & 0x7fffffff)
+		deadline := h.store.Now().UTC().Add(45 * time.Second)
+		_, _ = h.StartBenchmark(ctx, nodeID, modelID, inputIDs, 1, seed, deadline)
+	}()
+}
+
 func (h *Hub) QueryModel(ctx context.Context, nodeID, modelID string) (*ModelStateResp, error) {
 	h.nodesMu.RLock()
 	nc := h.nodes[nodeID]
@@ -100,7 +153,8 @@ func (h *Hub) QueryModel(ctx context.Context, nodeID, modelID string) (*ModelSta
 	defer nc.pendingRPCs.Delete(rpcID)
 
 	if err := nc.sendEnvelope(ctx, "model.query", &rpcID, map[string]any{
-		"model_id": modelID,
+		"model_id":        modelID,
+		"catalog_version": h.catalogVersion(),
 	}, nil); err != nil {
 		return nil, err
 	}
@@ -150,10 +204,15 @@ func (h *Hub) LoadModel(ctx context.Context, nodeID, modelID, commandID string) 
 	defer nc.pendingRPCs.Delete(rpcID)
 	defer nc.pendingRPCs.Delete("cmd:" + commandID)
 
+	deadlineAt := h.store.Now().UTC().Add(30 * time.Second)
+	if dl, ok := ctx.Deadline(); ok {
+		deadlineAt = dl.UTC()
+	}
 	if err := nc.sendEnvelope(ctx, "model.load", &rpcID, map[string]any{
 		"model_id":        modelID,
-		"catalog_version": h.catalogVer,
+		"catalog_version": h.catalogVersion(),
 		"command_id":      commandID,
+		"deadline_at":     deadlineAt.Format(time.RFC3339),
 	}, nil); err != nil {
 		return nil, err
 	}
@@ -214,10 +273,15 @@ func (h *Hub) DownloadModel(ctx context.Context, nodeID, modelID, commandID stri
 		commandID = uuid.NewString()
 	}
 	rpcID := uuid.NewString()
+	deadlineAt := h.store.Now().UTC().Add(5 * time.Minute)
+	if dl, ok := ctx.Deadline(); ok {
+		deadlineAt = dl.UTC()
+	}
 	return nc.sendEnvelope(ctx, "model.download", &rpcID, map[string]any{
 		"model_id":        modelID,
-		"catalog_version": h.catalogVer,
+		"catalog_version": h.catalogVersion(),
 		"command_id":      commandID,
+		"deadline_at":     deadlineAt.Format(time.RFC3339),
 	}, nil)
 }
 
@@ -233,7 +297,7 @@ func (h *Hub) CancelLease(nodeID, attemptID, leaseID, reason string) {
 	_ = nc.sendEnvelope(ctx, "inference.cancel", nil, map[string]any{
 		"attempt_id": attemptID,
 		"lease_id":   leaseID,
-		"reason":     reason,
+		"reason":     sanitizeCancelReason(reason),
 	}, nil)
 }
 
@@ -271,11 +335,14 @@ func (h *Hub) resolveControlRPC(nc *nodeConn, msg *Envelope) {
 type activeBenchmark struct {
 	benchmarkID         string
 	modelID             string
+	catalogVersion      string
 	requiredConcurrency int
 	leaseIDs            map[int]string
 	startedAt           time.Time
 	mu                  sync.Mutex
+	firstDeltaAt        *time.Time
 	slotChunks          map[int]int
+	slotInvalid         map[int]bool
 	slotText            map[int]*strings.Builder
 }
 
@@ -294,6 +361,7 @@ func (h *Hub) StartBenchmark(ctx context.Context, nodeID, modelID string, inputT
 		return "", errors.New("node_offline")
 	}
 
+	catalogVer := h.catalogVersion()
 	benchmarkID := uuid.NewString()
 	leaseIDs := make(map[int]string, requiredConcurrency)
 	leasesWire := make([]map[string]any, 0, requiredConcurrency)
@@ -308,19 +376,24 @@ func (h *Hub) StartBenchmark(ctx context.Context, nodeID, modelID string, inputT
 	bench := &activeBenchmark{
 		benchmarkID:         benchmarkID,
 		modelID:             modelID,
+		catalogVersion:      catalogVer,
 		requiredConcurrency: requiredConcurrency,
 		leaseIDs:            leaseIDs,
 		startedAt:           h.store.Now(),
 		slotChunks:          make(map[int]int),
+		slotInvalid:         make(map[int]bool),
 		slotText:            make(map[int]*strings.Builder),
 	}
 	nc.benchmarks.Store(benchmarkID, bench)
 
+	if inputTokenIDs == nil {
+		inputTokenIDs = []int{}
+	}
 	rpcID := uuid.NewString()
 	if err := nc.sendEnvelope(ctx, "benchmark.start", &rpcID, map[string]any{
 		"benchmark_id":         benchmarkID,
 		"model_id":             modelID,
-		"catalog_version":      h.catalogVer,
+		"catalog_version":      catalogVer,
 		"input_token_ids":      inputTokenIDs,
 		"max_tokens":           256,
 		"seed":                 seed,
@@ -357,6 +430,22 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 	case "model.state":
 		var p ModelStateResp
 		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err == nil && p.ModelID != "" {
+			if !h.isCatalogModel(p.ModelID) {
+				h.resolveControlRPC(nc, &Envelope{
+					RequestID: msg.RequestID,
+					Type:      "error",
+					Error:     &EnvelopeError{Code: contracts.ErrCodeModelNotFound, Message: "unknown catalog model"},
+				})
+				return true
+			}
+			if p.State != "loaded" && p.State != "on_disk" && p.State != "absent" {
+				h.resolveControlRPC(nc, &Envelope{
+					RequestID: msg.RequestID,
+					Type:      "error",
+					Error:     &EnvelopeError{Code: contracts.ErrCodeInvalidRequest, Message: "invalid model.state"},
+				})
+				return true
+			}
 			nowStr := h.store.Now().UTC().Format(time.RFC3339)
 			var updatedModels []types.NodeModel
 			var status string
@@ -367,8 +456,9 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 					for i := range rec.Models {
 						if rec.Models[i].ModelID == p.ModelID {
 							rec.Models[i].State = p.State
-							rec.Models[i].ActiveSlots = p.ActiveSlots
-							rec.Models[i].MaxSlots = p.MaxSlots
+							if rec.Models[i].MaxSlots <= 0 {
+								rec.Models[i].MaxSlots = 1
+							}
 							rec.Models[i].UpdatedAt = nowStr
 							found = true
 							break
@@ -378,8 +468,8 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 						rec.Models = append(rec.Models, types.NodeModel{
 							ModelID:     p.ModelID,
 							State:       p.State,
-							ActiveSlots: p.ActiveSlots,
-							MaxSlots:    p.MaxSlots,
+							ActiveSlots: 0,
+							MaxSlots:    1,
 							UpdatedAt:   nowStr,
 						})
 					}
@@ -388,6 +478,9 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 				return nil
 			})
 			h.notifyNodeStateChange(nc.nodeID, nc.sessionID, nc.ownerID, status, updatedModels)
+			if p.State == "loaded" {
+				h.maybeAutoBenchmark(nc.nodeID, p.ModelID)
+			}
 		}
 		h.resolveControlRPC(nc, msg)
 		return true
@@ -441,6 +534,7 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 			})
 			h.NotifyAccount(nc.ownerID, "nodes", nc.nodeID)
 			h.notifyNodeStateChange(nc.nodeID, nc.sessionID, nc.ownerID, status, updatedModels)
+			h.maybeAutoBenchmark(nc.nodeID, p.ModelID)
 			h.resolveControlRPC(nc, msg)
 		} else {
 			h.resolveControlRPC(nc, &Envelope{
@@ -496,21 +590,38 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &d); err != nil {
 			return true
 		}
-		if len(d.Text) > contracts.MaxDeltaTextBytes {
+		if len(d.Text) > contracts.MaxDeltaTextBytes || !utf8.ValidString(d.Text) {
+			if v, ok := nc.benchmarks.Load(d.BenchmarkID); ok {
+				b := v.(*activeBenchmark)
+				b.mu.Lock()
+				b.slotInvalid[d.SlotIndex] = true
+				b.mu.Unlock()
+			}
 			return true
 		}
 		if v, ok := nc.benchmarks.Load(d.BenchmarkID); ok {
 			b := v.(*activeBenchmark)
+			now := h.store.Now()
 			b.mu.Lock()
-			if expectedLease, okLease := b.leaseIDs[d.SlotIndex]; okLease && expectedLease == d.LeaseID {
-				sb := b.slotText[d.SlotIndex]
-				if sb == nil {
-					sb = &strings.Builder{}
-					b.slotText[d.SlotIndex] = sb
-				}
-				if sb.Len()+len(d.Text) <= contracts.MaxBodyBytes {
-					sb.WriteString(d.Text)
-					b.slotChunks[d.SlotIndex]++
+			if expectedLease, okLease := b.leaseIDs[d.SlotIndex]; okLease && expectedLease == d.LeaseID && !b.slotInvalid[d.SlotIndex] {
+				if d.ChunkIndex != b.slotChunks[d.SlotIndex] {
+					b.slotInvalid[d.SlotIndex] = true
+				} else {
+					sb := b.slotText[d.SlotIndex]
+					if sb == nil {
+						sb = &strings.Builder{}
+						b.slotText[d.SlotIndex] = sb
+					}
+					if sb.Len()+len(d.Text) <= contracts.MaxBodyBytes {
+						sb.WriteString(d.Text)
+						b.slotChunks[d.SlotIndex]++
+						if b.firstDeltaAt == nil {
+							t := now
+							b.firstDeltaAt = &t
+						}
+					} else {
+						b.slotInvalid[d.SlotIndex] = true
+					}
 				}
 			}
 			b.mu.Unlock()
@@ -521,14 +632,13 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 		var p struct {
 			BenchmarkID string `json:"benchmark_id"`
 			Slots       []struct {
-				SlotIndex           int     `json:"slot_index"`
-				LeaseID             string  `json:"lease_id"`
-				ClaimedOutputTokens int     `json:"claimed_output_tokens"`
-				ElapsedMS           float64 `json:"elapsed_ms"`
-				FinishReason        string  `json:"finish_reason"`
+				SlotIndex           int    `json:"slot_index"`
+				LeaseID             string `json:"lease_id"`
+				ClaimedOutputTokens int    `json:"claimed_output_tokens"`
+				FinishReason        string `json:"finish_reason"`
 			} `json:"slots"`
-			ReportedPeakVRAMBytes int64 `json:"reported_peak_vram_bytes"`
-			CompletedSlots        int   `json:"completed_slots"`
+			ReportedPeakVRAMBytes uint64 `json:"reported_peak_vram_bytes"`
+			CompletedSlots        int    `json:"completed_slots"`
 		}
 		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err != nil || p.BenchmarkID == "" {
 			return true
@@ -540,49 +650,108 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 		}
 		bench := v.(*activeBenchmark)
 		now := h.store.Now()
-		serverElapsedMS := float64(now.Sub(bench.startedAt).Milliseconds())
+		totalElapsed := now.Sub(bench.startedAt)
+		if totalElapsed <= 0 {
+			totalElapsed = time.Millisecond
+		}
+		serverElapsedMS := float64(totalElapsed.Milliseconds())
 		if serverElapsedMS <= 0 {
 			serverElapsedMS = 1.0
 		}
 
 		bench.mu.Lock()
 		verifiedSlots := 0
+		dupSlot := false
+		seenSlots := make(map[int]bool, len(p.Slots))
+		slotOutputs := make([]string, 0, len(p.Slots))
 		var observedTextBytes int
 		for _, sr := range p.Slots {
+			if sr.SlotIndex < 0 || seenSlots[sr.SlotIndex] {
+				dupSlot = true
+				continue
+			}
+			seenSlots[sr.SlotIndex] = true
+			if bench.slotInvalid[sr.SlotIndex] {
+				continue
+			}
 			if expectedLease, okLease := bench.leaseIDs[sr.SlotIndex]; okLease && expectedLease == sr.LeaseID {
 				if bench.slotChunks[sr.SlotIndex] > 0 {
 					verifiedSlots++
 					if sb := bench.slotText[sr.SlotIndex]; sb != nil {
-						observedTextBytes += sb.Len()
+						s := sb.String()
+						observedTextBytes += len(s)
+						slotOutputs = append(slotOutputs, s)
 					}
 				}
 			}
 		}
+		firstTokElapsed := totalElapsed
+		if bench.firstDeltaAt != nil {
+			firstTokElapsed = bench.firstDeltaAt.Sub(bench.startedAt)
+			if firstTokElapsed < 0 {
+				firstTokElapsed = time.Millisecond
+			}
+		}
 		bench.mu.Unlock()
-		if verifiedSlots > p.CompletedSlots {
-			verifiedSlots = p.CompletedSlots
-		}
-		if verifiedSlots > bench.requiredConcurrency {
-			verifiedSlots = bench.requiredConcurrency
-		}
-		passed := verifiedSlots > 0 && verifiedSlots == bench.requiredConcurrency
 
-		// Derive verified output token estimate conservatively from observed bytes unless tokenized,
-		// and never trust arbitrary ReportedPeakVRAMBytes without a verified completed challenge.
-		verifiedOutTok := (observedTextBytes + 3) / 4
+		var verifiedOutTok int
+		tokErr := false
+		tok := h.tokenizer()
+		if tok != nil {
+			for _, outTxt := range slotOutputs {
+				cnt, cErr := tok.CountOutput(bench.modelID, outTxt)
+				if cErr != nil || cnt < 0 {
+					tokErr = true
+					break
+				}
+				verifiedOutTok += cnt
+			}
+		} else {
+			verifiedOutTok = (observedTextBytes + 3) / 4
+		}
+
+		passed := !dupSlot && !tokErr && p.CompletedSlots == verifiedSlots && verifiedSlots > 0 && verifiedSlots == bench.requiredConcurrency
+		if !passed {
+			verifiedSlots = 0
+		}
+
+		if ev := h.benchmarkEvaluator(); ev != nil {
+			_, _ = ev.EvaluateBenchmark(context.Background(), BenchmarkEvalInput{
+				BenchmarkID:           p.BenchmarkID,
+				NodeID:                nc.nodeID,
+				ModelID:               bench.modelID,
+				CatalogVersion:        bench.catalogVersion,
+				RequiredConcurrency:   bench.requiredConcurrency,
+				CompletedSlots:        verifiedSlots,
+				VerifiedOutputTokens:  verifiedOutTok,
+				TotalElapsed:          totalElapsed,
+				FirstTokenElapsed:     firstTokElapsed,
+				ReportedPeakVRAMBytes: p.ReportedPeakVRAMBytes,
+			})
+			_ = h.store.WithLock(func(tx *store.Tx) error {
+				if rec, ok := tx.Nodes[nc.nodeID]; ok {
+					rec.LastSeenAt = &now
+				}
+				return nil
+			})
+			h.NotifyAccount(nc.ownerID, "nodes", nc.nodeID)
+			h.resolveControlRPC(nc, msg)
+			return true
+		}
+
 		var tps *float64
 		if verifiedSlots > 0 && verifiedOutTok > 0 {
 			rate := float64(verifiedOutTok) / (serverElapsedMS / 1000.0)
 			tps = &rate
 		}
-		const maxVerifiedCapacityCap = int64(24) << 30 // 24 GiB C6 upper reference bound
+		const maxVerifiedCapacityCap = uint64(24) << 30 // 24 GiB C6 upper reference bound
 		var verifiedCapBytes uint64
 		if passed && p.ReportedPeakVRAMBytes > 0 {
 			capped := p.ReportedPeakVRAMBytes
 			if capped > maxVerifiedCapacityCap {
 				capped = maxVerifiedCapacityCap
 			}
-			verifiedCapBytes = uint64(capped)
+			verifiedCapBytes = capped
 		}
 
 		_ = h.store.WithLock(func(tx *store.Tx) error {
@@ -594,6 +763,7 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 					rec.ThroughputTPS = tps
 				}
 				if passed && verifiedSlots > 0 {
+					rec.LastBenchmarkAt = &now
 					for i := range rec.Models {
 						if rec.Models[i].ModelID == bench.modelID {
 							rec.Models[i].MaxSlots = verifiedSlots

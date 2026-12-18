@@ -5,8 +5,8 @@ pub mod auth {
         build_http_client as build_proxy_http_client, build_rustls_config, effective_ca_cert_path,
     };
     pub use cordova_node_ws_client::{
-        compute_proof, fetch_ws_access_token, poll_enrollment_token, start_enrollment,
-        EnrollmentCreated, EnrollmentToken,
+        compute_proof, fetch_ws_access_token, poll_enrollment_token, poll_enrollment_token_until,
+        start_enrollment, EnrollmentCreated, EnrollmentToken,
     };
 
     pub fn build_http_client(ca_cert: Option<&std::path::Path>) -> anyhow::Result<reqwest::Client> {

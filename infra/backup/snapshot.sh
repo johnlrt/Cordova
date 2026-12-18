@@ -38,14 +38,34 @@ mkdir -p "$BUNDLE_DIR"
 
 # 1. Consistent streaming RDB snapshot
 if command -v redis-cli >/dev/null 2>&1; then
-  AUTH_ARGS=()
-  if [ -n "${REDIS_PASSWORD:-}" ]; then
-    AUTH_ARGS=(-a "$REDIS_PASSWORD" --no-auth-warning)
+  REDIS_SECRET="${REDIS_PASSWORD:-}"
+  if [ -n "${REDIS_PASSWORD_FILE:-}" ] && [ -f "$REDIS_PASSWORD_FILE" ]; then
+    REDIS_SECRET="$(tr -d '\r\n' < "$REDIS_PASSWORD_FILE")"
   fi
-  redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" "${AUTH_ARGS[@]}" --rdb "$BUNDLE_DIR/dump.rdb" >/dev/null
-  LEDGER_HEAD="$(redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" "${AUTH_ARGS[@]}" GET "${REDIS_PREFIX}ledger-head" 2>/dev/null || echo "")"
-  LEDGER_COUNT="$(redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" "${AUTH_ARGS[@]}" XLEN "${REDIS_PREFIX}ledger" 2>/dev/null || echo "0")"
-  redis-cli -h "$REDIS_HOST" -p "$REDIS_PORT" "${AUTH_ARGS[@]}" --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw" 2>/dev/null || : > "$BUNDLE_DIR/ledger-stream.raw"
+  if [ -n "$REDIS_SECRET" ]; then
+    export REDISCLI_AUTH="$REDIS_SECRET"
+  fi
+  REDIS_CLI_ARGS=(-h "$REDIS_HOST" -p "$REDIS_PORT" --no-auth-warning)
+  if [ -n "${REDIS_USERNAME:-}" ]; then
+    REDIS_CLI_ARGS+=(--user "$REDIS_USERNAME")
+  fi
+  if [ "${REDIS_TLS_ENABLED:-0}" = "1" ] || [ "${REDIS_TLS_ENABLED:-}" = "true" ]; then
+    REDIS_CLI_ARGS+=(--tls)
+    if [ -n "${REDIS_TLS_CA:-}" ]; then
+      REDIS_CLI_ARGS+=(--cacert "$REDIS_TLS_CA")
+    fi
+    if [ -n "${REDIS_TLS_CERT:-}" ]; then
+      REDIS_CLI_ARGS+=(--cert "$REDIS_TLS_CERT")
+    fi
+    if [ -n "${REDIS_TLS_KEY:-}" ]; then
+      REDIS_CLI_ARGS+=(--key "$REDIS_TLS_KEY")
+    fi
+  fi
+  redis-cli "${REDIS_CLI_ARGS[@]}" --rdb "$BUNDLE_DIR/dump.rdb" >/dev/null
+  LEDGER_HEAD="$(redis-cli "${REDIS_CLI_ARGS[@]}" GET "${REDIS_PREFIX}ledger-head" 2>/dev/null || echo "")"
+  LEDGER_COUNT="$(redis-cli "${REDIS_CLI_ARGS[@]}" XLEN "${REDIS_PREFIX}ledger" 2>/dev/null || echo "0")"
+  redis-cli "${REDIS_CLI_ARGS[@]}" --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw" 2>/dev/null || : > "$BUNDLE_DIR/ledger-stream.raw"
+  unset REDISCLI_AUTH
 elif command -v docker >/dev/null 2>&1 && [ -n "${REDIS_CONTAINER:-}" ]; then
   MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli --rdb /tmp/cordova-dump.rdb >/dev/null
   docker cp "${REDIS_CONTAINER}:/tmp/cordova-dump.rdb" "$BUNDLE_DIR/dump.rdb"
@@ -61,14 +81,30 @@ fi
 # 2. Consistent wallet store + tar archive (no prompt or secret files)
 WALLET_HEIGHT="0"
 if [ -n "${MONERO_WALLET_RPC:-}" ] && command -v curl >/dev/null 2>&1; then
-  USER_ARGS=()
-  if [ -n "${MONERO_WALLET_RPC_USER:-}" ] && [ -n "${MONERO_WALLET_RPC_PASS:-}" ]; then
-    USER_ARGS=(--digest --user "${MONERO_WALLET_RPC_USER}:${MONERO_WALLET_RPC_PASS}")
+  CURL_CFG_ARGS=()
+  RPC_PASS="${MONERO_WALLET_RPC_PASS:-}"
+  if [ -n "${MONERO_WALLET_RPC_PASS_FILE:-}" ] && [ -f "$MONERO_WALLET_RPC_PASS_FILE" ]; then
+    RPC_PASS="$(tr -d '\r\n' < "$MONERO_WALLET_RPC_PASS_FILE")"
   fi
-  curl -sf "${USER_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
+  if [ -n "${MONERO_WALLET_RPC_USER:-}" ] && [ -n "$RPC_PASS" ]; then
+    CURL_CFG="$WORK_DIR/curl-auth.cfg"
+    umask 077
+    python3 - "$CURL_CFG" "${MONERO_WALLET_RPC_USER}" "$RPC_PASS" <<'PY'
+import sys
+cfg_path, user, pw = sys.argv[1], sys.argv[2], sys.argv[3]
+def esc(s):
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+with open(cfg_path, "w") as f:
+    f.write("digest\n")
+    f.write(f'user = "{esc(user)}:{esc(pw)}"\n')
+PY
+    chmod 600 "$CURL_CFG"
+    CURL_CFG_ARGS=(-K "$CURL_CFG")
+  fi
+  curl -sf "${CURL_CFG_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
     -H "Content-Type: application/json" \
     -d '{"jsonrpc":"2.0","id":"snap","method":"store","params":{}}' >/dev/null
-  WALLET_HEIGHT="$(curl -sf "${USER_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
+  WALLET_HEIGHT="$(curl -sf "${CURL_CFG_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
     -H "Content-Type: application/json" \
     -d '{"jsonrpc":"2.0","id":"h","method":"get_height","params":{}}' | python3 -c 'import sys,json; print(json.load(sys.stdin).get("result",{}).get("height",0))' 2>/dev/null || echo "0")"
 fi
@@ -129,17 +165,24 @@ run_restic_snapshot() {
     restic "$@"
     return
   fi
+  local bundle_host="$BUNDLE_DIR"
+  if command -v cygpath >/dev/null 2>&1; then
+    bundle_host="$(cygpath -m "$bundle_host")"
+  fi
   local -a docker_args=(
     run --rm
     --user "$(id -u):$(id -g)"
     -e HOME=/tmp
     -e RESTIC_CACHE_DIR=/tmp/restic-cache
-    -v "$BUNDLE_DIR:/bundle:ro"
+    -v "$bundle_host:/bundle:ro"
   )
   if [[ "$RESTIC_REPOSITORY" != *:* ]]; then
     mkdir -p "$RESTIC_REPOSITORY"
     local repo_abs
     repo_abs="$(cd "$RESTIC_REPOSITORY" && pwd)"
+    if command -v cygpath >/dev/null 2>&1; then
+      repo_abs="$(cygpath -m "$repo_abs")"
+    fi
     docker_args+=(-v "$repo_abs:/repo:rw" -e "RESTIC_REPOSITORY=/repo")
   else
     docker_args+=(-e "RESTIC_REPOSITORY=$RESTIC_REPOSITORY")
@@ -147,18 +190,27 @@ run_restic_snapshot() {
   if [ -n "${RESTIC_PASSWORD_FILE:-}" ] && [ -f "$RESTIC_PASSWORD_FILE" ]; then
     local pass_abs
     pass_abs="$(cd "$(dirname "$RESTIC_PASSWORD_FILE")" && pwd)/$(basename "$RESTIC_PASSWORD_FILE")"
+    if command -v cygpath >/dev/null 2>&1; then
+      pass_abs="$(cygpath -m "$pass_abs")"
+    fi
     docker_args+=(-v "$pass_abs:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
   else
-    local rp
+    local rp pass_host
     rp="$(resolve_backup_passphrase)"
-    docker_args+=(-e "RESTIC_PASSWORD=$rp")
+    printf '%s' "$rp" > "$WORK_DIR/restic-pass"
+    chmod 600 "$WORK_DIR/restic-pass"
+    pass_host="$WORK_DIR/restic-pass"
+    if command -v cygpath >/dev/null 2>&1; then
+      pass_host="$(cygpath -m "$pass_host")"
+    fi
+    docker_args+=(-v "$pass_host:/run/secrets/restic_password:ro" -e "RESTIC_PASSWORD_FILE=/run/secrets/restic_password")
   fi
   for env_key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION RESTIC_REST_USERNAME RESTIC_REST_PASSWORD; do
     if [ -n "${!env_key:-}" ]; then
-      docker_args+=(-e "$env_key=${!env_key}")
+      docker_args+=(-e "$env_key")
     fi
   done
-  docker "${docker_args[@]}" "$RESTIC_IMAGE" "$@"
+  MSYS_NO_PATHCONV=1 docker "${docker_args[@]}" "$RESTIC_IMAGE" "$@"
 }
 
 if [ -n "${RESTIC_REPOSITORY:-}" ] && { command -v restic >/dev/null 2>&1 || command -v docker >/dev/null 2>&1; }; then

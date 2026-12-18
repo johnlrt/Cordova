@@ -64,6 +64,9 @@ func NewServer(st store.Store, authCfg *auth.Config, tok tokenizer.Tokenizer, wa
 	}
 	var rtr *router.Router
 	if hub != nil {
+		if tok != nil {
+			hub.SetTokenizer(tok)
+		}
 		rtr = router.New(st, hub)
 	}
 	s := &Server{
@@ -302,15 +305,25 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return limits.IsTrustedProxyRequest(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
 func (s *Server) cookieName(r *http.Request) string {
-	if s.Auth.InsecureCookies && r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
+	if s.Auth.InsecureCookies && !s.isHTTPSRequest(r) {
 		return "cordova_session"
 	}
 	return "__Host-cordova_session"
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
-	secure := !(s.Auth.InsecureCookies && r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https")
+	secure := !(s.Auth.InsecureCookies && !s.isHTTPSRequest(r))
 	if secure {
 		http.SetCookie(w, &http.Cookie{
 			Name:     s.cookieName(r),
@@ -335,7 +348,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token 
 }
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	secure := !(s.Auth.InsecureCookies && r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https")
+	secure := !(s.Auth.InsecureCookies && !s.isHTTPSRequest(r))
 	if secure {
 		http.SetCookie(w, &http.Cookie{
 			Name:     s.cookieName(r),
@@ -416,14 +429,16 @@ func (s *Server) validateOrigin(r *http.Request, requireHeader bool) (string, st
 	}
 	expectedHost := r.Host
 	expectedScheme := "http"
-	if r.TLS != nil {
+	if s.isHTTPSRequest(r) {
 		expectedScheme = "https"
 	}
 	if s.PublicOrigin != "" {
 		if pubURL, err := url.Parse(s.PublicOrigin); err == nil && pubURL.Host != "" {
-			expectedHost = pubURL.Host
-			if pubURL.Scheme != "" {
-				expectedScheme = pubURL.Scheme
+			if s.DevMode || strings.EqualFold(pubURL.Scheme, "https") {
+				expectedHost = pubURL.Host
+				if pubURL.Scheme != "" {
+					expectedScheme = pubURL.Scheme
+				}
 			}
 		}
 	}

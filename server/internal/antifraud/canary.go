@@ -17,6 +17,7 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/router"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
 	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
@@ -103,6 +104,7 @@ type CanaryScheduler struct {
 	Hub        *ws.Hub
 	Bus        events.Bus
 	Metrics    *observability.Metrics
+	Tokenizer  tokenizer.Tokenizer
 	Catalog    []types.Model
 	SeedBudget types.Money
 	Interval   time.Duration
@@ -170,7 +172,7 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 
 	leaseID := "canary-lease-" + c.ID
 	if s.Router != nil {
-		claim, rErr := s.Router.RouteAndClaim(ctx, router.RouteRequest{
+		claim, rErr := s.Router.ClaimNodeLease(ctx, nodeID, router.RouteRequest{
 			ModelID:   model.ID,
 			RequestID: "canary:" + c.ID,
 			AttemptID: "canary-1",
@@ -179,7 +181,12 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 		if rErr != nil || claim == nil {
 			return false, true, rErr
 		}
-		nodeID = claim.NodeID
+		if claim.NodeID != nodeID {
+			relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.Router.ReleaseLease(relCtx, claim.LeaseID)
+			cancel()
+			return false, true, fmt.Errorf("claimed unexpected node %q for %q", claim.NodeID, nodeID)
+		}
 		ownerID = claim.OwnerAccountID
 		leaseID = claim.LeaseID
 		defer func() {
@@ -194,9 +201,28 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 		return false, true, runErr
 	}
 
+	now := s.Store.Now().UTC()
+	ok, reason := VerifyCanary(c, out)
+	if !ok {
+		if s.Metrics != nil {
+			s.Metrics.CanaryFailuresTotal.Add(1)
+		}
+		_, qErr := QuarantineAndHoldNode(ctx, s.Store, s.Router, s.Hub, s.Bus, nodeID, "system:t02", "t02_canary_failure:"+reason, now)
+		if qErr != nil {
+			return false, false, qErr
+		}
+		log.Printf("antifraud canary failed: node_id=%s reason=%s", nodeID, reason)
+		return false, false, nil
+	}
+
+	inTok := (len(c.Prompt) + 3) / 4
+	if s.Tokenizer != nil {
+		if prep, pErr := tokenizer.PrepareInput(s.Tokenizer, model.ID, []tokenizer.ChatMessage{{Role: "user", Content: c.Prompt}}); pErr == nil && prep.InputTokens > 0 {
+			inTok = prep.InputTokens
+		}
+	}
 	inRate, _ := types.ParseMoney(string(model.InputRatePiconeroPerMillion))
 	outRate, _ := types.ParseMoney(string(model.OutputRatePiconeroPerMillion))
-	inTok := (len(c.Prompt) + 3) / 4
 	_, credit, _, calcErr := ledger.ComputeSettlement(inTok, outTok, inRate, outRate, model.OwnerShareBps)
 	if calcErr != nil || credit <= 0 {
 		credit = 1
@@ -207,7 +233,6 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 		return false, true, err
 	}
 
-	now := s.Store.Now().UTC()
 	applied, err := ledger.ExecPayShadow(ctx, s.Store, "canary:"+c.ID, ownerID, "canary:"+c.ID, credit, now)
 	if err != nil {
 		return false, true, err
@@ -225,19 +250,6 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 		}); rErr != nil {
 			return false, true, rErr
 		}
-	}
-
-	ok, reason := VerifyCanary(c, out)
-	if !ok {
-		if s.Metrics != nil {
-			s.Metrics.CanaryFailuresTotal.Add(1)
-		}
-		_, qErr := QuarantineAndHoldNode(ctx, s.Store, s.Router, s.Hub, s.Bus, nodeID, "system:t02", "t02_canary_failure:"+reason, now)
-		if qErr != nil {
-			return false, false, qErr
-		}
-		log.Printf("antifraud canary failed: node_id=%s reason=%s", nodeID, reason)
-		return false, false, nil
 	}
 	return true, false, nil
 }

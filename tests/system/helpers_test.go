@@ -243,6 +243,32 @@ func enrollAndConnectNode(t *testing.T, uc *apiUserClient, baseURL, name string,
 		t.Fatalf("enroll exchange failed for %s", name)
 	}
 	conn := connectMockNode(t, baseURL, exchOut.NodeID, exchOut.NodeSecret, handler)
+	select {
+	case <-conn.benchDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for mock node %s to send benchmark.result", exchOut.NodeID)
+	}
+	// Wait for coordinator to persist LastBenchmarkAt + calibrated slots in store (MemoryStore or RedisStore+WAITAOF).
+	benchCommitted := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, gErr := uc.http.Get(baseURL + "/api/nodes/" + exchOut.NodeID)
+		if gErr == nil {
+			var view struct {
+				MeasuredTokensPerSecond *float64 `json:"measured_tokens_per_second"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&view)
+			_ = resp.Body.Close()
+			if view.MeasuredTokensPerSecond != nil {
+				benchCommitted = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !benchCommitted {
+		t.Fatalf("timed out waiting for coordinator to persist benchmark result for %s", exchOut.NodeID)
+	}
 	return exchOut.NodeID, exchOut.NodeSecret, conn
 }
 
@@ -254,6 +280,8 @@ type mockNodeConn struct {
 	baseURL   string
 	cancel    context.CancelFunc
 	closed    chan struct{}
+	benchDone chan struct{}
+	benchOnce sync.Once
 	accessTok atomic.Value
 }
 
@@ -359,21 +387,92 @@ func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler m
 	}
 	sessionID = *welcome.SessionID
 
+	mc := &mockNodeConn{
+		nodeID: nodeID, secret: nodeSecret, baseURL: baseURL,
+		cancel: cancel, closed: make(chan struct{}), benchDone: make(chan struct{}),
+	}
+	mc.accessTok.Store(tok.AccessToken)
+
+	handleFrame := func(raw []byte) string {
+		var env struct {
+			Type      string          `json:"type"`
+			RequestID *string         `json:"request_id"`
+			Payload   json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(raw, &env) != nil {
+			return ""
+		}
+		if env.Type == "inference.start" && handler != nil {
+			var p struct {
+				AttemptID string `json:"attempt_id"`
+				LeaseID   string `json:"lease_id"`
+			}
+			_ = json.Unmarshal(env.Payload, &p)
+			go handler(ctx, sendFrame, env.RequestID, p.AttemptID, p.LeaseID)
+		} else if env.Type == "model.query" {
+			var p struct {
+				ModelID string `json:"model_id"`
+			}
+			_ = json.Unmarshal(env.Payload, &p)
+			sendFrame("model.state", env.RequestID, map[string]any{
+				"model_id":        p.ModelID,
+				"state":           "loaded",
+				"artifact_sha256": nil,
+				"active_slots":    0,
+				"max_slots":       4,
+				"reason_code":     nil,
+			}, nil)
+		} else if env.Type == "benchmark.start" {
+			var p struct {
+				BenchmarkID string `json:"benchmark_id"`
+				Leases      []struct {
+					SlotIndex int    `json:"slot_index"`
+					LeaseID   string `json:"lease_id"`
+				} `json:"leases"`
+			}
+			if json.Unmarshal(env.Payload, &p) == nil && p.BenchmarkID != "" {
+				slots := make([]map[string]any, 0, len(p.Leases))
+				for _, l := range p.Leases {
+					sendFrame("benchmark.delta", env.RequestID, map[string]any{
+						"benchmark_id": p.BenchmarkID,
+						"slot_index":   l.SlotIndex,
+						"lease_id":     l.LeaseID,
+						"chunk_index":  0,
+						"text":         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16",
+					}, nil)
+					slots = append(slots, map[string]any{
+						"slot_index":            l.SlotIndex,
+						"lease_id":              l.LeaseID,
+						"claimed_output_tokens": 16,
+						"finish_reason":         "stop",
+					})
+				}
+				sendFrame("benchmark.result", env.RequestID, map[string]any{
+					"benchmark_id":             p.BenchmarkID,
+					"slots":                    slots,
+					"reported_peak_vram_bytes": uint64(0),
+					"completed_slots":          len(slots),
+				}, nil)
+				mc.benchOnce.Do(func() { close(mc.benchDone) })
+			}
+		}
+		return env.Type
+	}
+
 	models := []map[string]any{{
 		"model_id": "cordova-chat-small-v1", "state": "loaded", "max_slots": 4, "active_slots": 0,
 	}}
 	sendFrame("heartbeat", nil, map[string]any{"active_leases": []string{}, "hardware": hw, "models": models}, nil)
-	_, _, err = wsConn.Read(ctx) // heartbeat.ack
-	if err != nil {
-		cancel()
-		t.Fatalf("read heartbeat.ack: %v", err)
+	for {
+		_, rawAck, rErr := wsConn.Read(ctx)
+		if rErr != nil {
+			cancel()
+			t.Fatalf("read heartbeat.ack: %v", rErr)
+		}
+		if handleFrame(rawAck) == "heartbeat.ack" {
+			break
+		}
 	}
-
-	mc := &mockNodeConn{
-		nodeID: nodeID, secret: nodeSecret, baseURL: baseURL,
-		cancel: cancel, closed: make(chan struct{}),
-	}
-	mc.accessTok.Store(tok.AccessToken)
 
 	go func() {
 		defer close(mc.closed)
@@ -383,31 +482,7 @@ func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler m
 			if rErr != nil {
 				return
 			}
-			var env struct {
-				Type      string          `json:"type"`
-				RequestID *string         `json:"request_id"`
-				Payload   json.RawMessage `json:"payload"`
-			}
-			if json.Unmarshal(raw, &env) != nil {
-				continue
-			}
-			if env.Type == "inference.start" && handler != nil {
-				var p struct {
-					AttemptID string `json:"attempt_id"`
-					LeaseID   string `json:"lease_id"`
-				}
-				_ = json.Unmarshal(env.Payload, &p)
-				go handler(ctx, sendFrame, env.RequestID, p.AttemptID, p.LeaseID)
-			} else if env.Type == "model.query" {
-				var p struct {
-					CommandID string `json:"command_id"`
-					ModelID   string `json:"model_id"`
-				}
-				_ = json.Unmarshal(env.Payload, &p)
-				sendFrame("model.state", env.RequestID, map[string]any{
-					"command_id": p.CommandID, "model_id": p.ModelID, "state": "loaded", "max_slots": 4,
-				}, nil)
-			}
+			handleFrame(raw)
 		}
 	}()
 

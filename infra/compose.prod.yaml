@@ -1,89 +1,171 @@
 services:
   nginx:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-nginx@sha256:${CORDOVA_NGINX_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
     ports:
       - "443:8443"
 
+  frontend:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-frontend@sha256:${CORDOVA_FRONTEND_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+
   server:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
     environment:
       DEV_MODE: "0"
       DEV_INSECURE_COOKIES: "0"
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:?PUBLIC_ORIGIN required}"
       REDIS_REQUIRE_REPLICA: "1"
       REDIS_USERNAME: "${REDIS_USERNAME_SERVER:-cordova-server}"
+      REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_SERVER_FILE:-${REDIS_PASSWORD_FILE:-/run/secrets/redis_password_server}}"
       REDIS_TLS_ENABLED: "1"
       REDIS_TLS_CA: "/etc/redis/certs/ca.crt"
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
+      TOKENIZER_SECRET_FILE: "${TOKENIZER_SECRET_FILE:-/run/secrets/tokenizer_secret}"
+      TOKENIZER_MODEL_PINS_FILE: "${TOKENIZER_MODEL_PINS_FILE:-/etc/cordova/model-pins.json}"
+      API_KEY_PEPPER_FILE: "${API_KEY_PEPPER_FILE:-/run/secrets/api_key_pepper}"
+      NODE_SECRET_MASTER_KEY_FILE: "${NODE_SECRET_MASTER_KEY_FILE:-/run/secrets/node_secret_master_key}"
+      NODE_JWT_PRIVATE_KEY_FILE: "${NODE_JWT_PRIVATE_KEY_FILE:-/run/secrets/node_jwt_private_key}"
       KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
-      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-cordova-publisher}"
       KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
-      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
-      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-/run/secrets/kafka_sasl_password}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-/etc/kafka/certs/ca.crt}"
     volumes:
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs}:/etc/kafka/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
+      - ${CORDOVA_CONFIG_DIR:-/etc/cordova}:/etc/cordova:ro
+
+  tokenizer:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    environment:
+      DEV_MODE: "0"
+      TOKENIZER_SECRET_FILE: "${TOKENIZER_SECRET_FILE:-/run/secrets/tokenizer_secret}"
+      TOKENIZER_MODELS_CONFIG: "${TOKENIZER_MODELS_CONFIG:-/etc/cordova/tokenizer-models.json}"
+    volumes:
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
+      - ${CORDOVA_CONFIG_DIR:-/etc/cordova}:/etc/cordova:ro
 
   payments:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    tmpfs:
+      - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     environment:
+      DEV_MODE: "0"
+      REDIS_REQUIRE_REPLICA: "1"
       REDIS_USERNAME: "${REDIS_USERNAME_PAYMENTS:-cordova-payments}"
+      REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_PAYMENTS_FILE:-/run/secrets/redis_password_payments}"
       REDIS_TLS_ENABLED: "1"
       REDIS_TLS_CA: "/etc/redis/certs/ca.crt"
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
+      MONERO_WALLET_RPC_PASS_FILE: "${MONERO_WALLET_RPC_PASS_FILE:-/run/secrets/monero_wallet_rpc_pass}"
+      PAYMENTS_METADATA_KEY_ID: "${PAYMENTS_METADATA_KEY_ID:?PAYMENTS_METADATA_KEY_ID required}"
+      PAYMENTS_METADATA_KEY_FILE: "${PAYMENTS_METADATA_KEY_FILE:-/run/secrets/payments_metadata_key}"
+      PAYMENTS_LOCK_FILE: "${PAYMENTS_LOCK_FILE:-/var/run/cordova/payments.lock}"
+      PAYMENTS_ESTIMATED_FEE_PICONERO: "${PAYMENTS_ESTIMATED_FEE_PICONERO:-50000000}"
+      COLD_ATTESTATION_FILE: "${COLD_ATTESTATION_FILE:-/etc/cordova/cold-attestation.json}"
+      COLD_ATTESTATION_PUBKEY_HEX: "${COLD_ATTESTATION_PUBKEY_HEX:?COLD_ATTESTATION_PUBKEY_HEX required}"
     volumes:
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
+      - ${CORDOVA_CONFIG_DIR:-/etc/cordova}:/etc/cordova:ro
 
   event-publisher:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
     environment:
+      DEV_MODE: "0"
       REDIS_USERNAME: "${REDIS_USERNAME_WORKERS:-cordova-workers}"
+      REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_WORKERS_FILE:-/run/secrets/redis_password_workers}"
       REDIS_TLS_ENABLED: "1"
       REDIS_TLS_CA: "/etc/redis/certs/ca.crt"
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
       KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
-      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-cordova-publisher}"
       KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
-      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
-      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-/run/secrets/kafka_sasl_password}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-/etc/kafka/certs/ca.crt}"
     volumes:
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs}:/etc/kafka/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
 
   ranker:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
     environment:
+      DEV_MODE: "0"
       REDIS_USERNAME: "${REDIS_USERNAME_WORKERS:-cordova-workers}"
+      REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_WORKERS_FILE:-/run/secrets/redis_password_workers}"
       REDIS_TLS_ENABLED: "1"
       REDIS_TLS_CA: "/etc/redis/certs/ca.crt"
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
       KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
-      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-cordova-publisher}"
       KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
-      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
-      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-/run/secrets/kafka_sasl_password}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-/etc/kafka/certs/ca.crt}"
     volumes:
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs}:/etc/kafka/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
 
   projections:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
     environment:
+      DEV_MODE: "0"
       REDIS_USERNAME: "${REDIS_USERNAME_WORKERS:-cordova-workers}"
+      REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_WORKERS_FILE:-/run/secrets/redis_password_workers}"
       REDIS_TLS_ENABLED: "1"
       REDIS_TLS_CA: "/etc/redis/certs/ca.crt"
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
       KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
-      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-}"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-cordova-publisher}"
       KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
-      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-}"
-      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-/run/secrets/kafka_sasl_password}"
+      KAFKA_TLS_CA: "${KAFKA_TLS_CA:-/etc/kafka/certs/ca.crt}"
     volumes:
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs}:/etc/kafka/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
+
+  backup:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-backup@sha256:${CORDOVA_BACKUP_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    environment:
+      REDIS_ADDR: "redis:6379"
+      REDIS_PREFIX: "cv:v1:"
+      REDIS_USERNAME: "${REDIS_USERNAME_BACKUP:-cordova-backup}"
+      REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_BACKUP_FILE:-/run/secrets/redis_password_backup}"
+      REDIS_TLS_ENABLED: "1"
+      REDIS_TLS_CA: "/etc/redis/certs/ca.crt"
+      REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
+      REDIS_TLS_KEY: "/etc/redis/certs/client.key"
+      WALLET_DIR: "/mnt/wallet"
+      MONERO_WALLET_RPC: "http://monero-wallet-rpc:18082"
+      MONERO_WALLET_RPC_USER: "${MONERO_WALLET_RPC_USER:-cordova-wallet-rpc}"
+      MONERO_WALLET_RPC_PASS_FILE: "${MONERO_WALLET_RPC_PASS_FILE:-/run/secrets/monero_wallet_rpc_pass}"
+      RESTIC_REPOSITORY: "${RESTIC_REPOSITORY:?RESTIC_REPOSITORY required}"
+      RESTIC_PASSWORD_FILE: "${RESTIC_PASSWORD_FILE:-/run/secrets/restic_password}"
+    volumes:
+      - ./backup:/opt/cordova/backup:ro
+      - redis_data:/mnt/redis:ro
+      - monero_wallet:/mnt/wallet:ro
+      - backup_staging:/backups
+      - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
 
   redis:
     volumes:
       - ./redis/redis.prod.conf:/etc/redis/redis.conf:ro
       - ${REDIS_ACL_FILE:?REDIS_ACL_FILE must point to rendered users.acl}:/etc/redis/users.acl:ro
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "--tls", "--cacert", "/etc/redis/certs/ca.crt", "--cert", "/etc/redis/certs/client.crt", "--key", "/etc/redis/certs/client.key", "--user", "cordova-server", "--pass", "${REDIS_PASSWORD_SERVER:?REDIS_PASSWORD_SERVER required}", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$(cat /run/secrets/redis_password_server)\" redis-cli --no-auth-warning --tls --cacert /etc/redis/certs/ca.crt --cert /etc/redis/certs/client.crt --key /etc/redis/certs/client.key --user cordova-server ping"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -113,6 +195,11 @@ services:
     volumes:
       - kafka_data:/var/lib/kafka/data
       - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs and JAAS config}:/etc/kafka/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9092' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
 
   kafka-2:
     image: apache/kafka:4.0.0@sha256:3f7b939115cd4872e9cee9369d80bd69712fde55f9902f46d793f64848dedc75
@@ -226,8 +313,11 @@ services:
       - "--rpc-bind-ip=0.0.0.0"
       - "--rpc-bind-port=18082"
       - "--confirm-external-bind"
-      - "--rpc-login=${MONERO_WALLET_RPC_USER:?MONERO_WALLET_RPC_USER required}:${MONERO_WALLET_RPC_PASS:?MONERO_WALLET_RPC_PASS required}"
+      - "--config-file=/run/secrets/monero-wallet-rpc.conf"
       - "--wallet-dir=/wallet"
+    volumes:
+      - monero_wallet:/wallet
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
 
   monerod:
     command:

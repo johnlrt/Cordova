@@ -3,7 +3,9 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -19,6 +21,9 @@ import (
 	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/httpapi"
+	"github.com/johnlrt/deliciouscow/server/internal/ledger"
+	"github.com/johnlrt/deliciouscow/server/internal/limits"
+	"github.com/johnlrt/deliciouscow/server/internal/recovery"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
@@ -238,6 +243,15 @@ func enrollAndConnectNode(t *testing.T, ts *httptest.Server, client *http.Client
 	_ = json.Unmarshal(rawAck, &ackEnv)
 	if ackEnv.Type != "heartbeat.ack" {
 		t.Fatalf("expected heartbeat.ack, got %s", ackEnv.Type)
+	}
+	if srv, ok := ts.Config.Handler.(*httpapi.Server); ok && srv != nil && srv.Store != nil {
+		benchAt := srv.Store.Now().UTC()
+		_ = srv.Store.WithLock(func(tx *store.Tx) error {
+			if rec, exists := tx.Nodes[tokResp.NodeID]; exists {
+				rec.LastBenchmarkAt = &benchAt
+			}
+			return nil
+		})
 	}
 	return tokResp.NodeID, wsConn, welcomeEnv.SessionID
 }
@@ -1227,7 +1241,7 @@ func TestUnverifiedNodeSelfReportsAndHeartbeatClamping(t *testing.T) {
 	// 1. Send unsolicited benchmark.result (no server benchmark.start issued)
 	sendNodeWS(t, wsConn, 3, sid, nil, "benchmark.result", map[string]any{
 		"benchmark_id":             uuid.NewString(),
-		"slots":                    []map[string]any{{"slot_index": 0, "lease_id": uuid.NewString(), "claimed_output_tokens": 99999, "elapsed_ms": 1.0, "finish_reason": "stop"}},
+		"slots":                    []map[string]any{{"slot_index": 0, "lease_id": uuid.NewString(), "claimed_output_tokens": 99999, "finish_reason": "stop"}},
 		"reported_peak_vram_bytes": 99_000_000_000,
 		"completed_slots":          1,
 	}, nil)
@@ -1902,5 +1916,456 @@ func TestTOTPSameWindowRotationAndRecoverWipesPendingSetup(t *testing.T) {
 	cResp3.Body.Close()
 	if cResp3.StatusCode == 204 {
 		t.Fatal("expected pre-recovery PendingTOTP setup to be wiped by handleRecover")
+	}
+}
+
+type failRefundStore struct {
+	*store.MemoryStore
+	failRefund atomic.Bool
+}
+
+func (f *failRefundStore) WithLock(fn func(tx *store.Tx) error) error {
+	if !f.failRefund.Load() {
+		return f.MemoryStore.WithLock(fn)
+	}
+	var isRefund bool
+	if err := f.MemoryStore.WithReadLock(func(tx *store.Tx) error {
+		raw, mErr := json.Marshal(tx)
+		if mErr != nil {
+			return mErr
+		}
+		var clone store.Tx
+		if uErr := json.Unmarshal(raw, &clone); uErr != nil {
+			return uErr
+		}
+		beforeLed := len(clone.Ledger)
+		if err := fn(&clone); err != nil {
+			return nil
+		}
+		for i := beforeLed; i < len(clone.Ledger); i++ {
+			if clone.Ledger[i].Kind == "refund" {
+				isRefund = true
+				break
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if isRefund {
+		return errors.New("injected ExecRefund storage failure")
+	}
+	return f.MemoryStore.WithLock(fn)
+}
+
+func TestExecRefundFailureRetainsActiveRequestAndRecovers(t *testing.T) {
+	ms, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := &failRefundStore{MemoryStore: ms}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := tokenizer.DefaultCatalog()
+	hub := ws.NewHub(fs, authCfg, cat)
+	srv := httpapi.NewServer(fs, authCfg, verifiedTestTokenizer{}, wallet.NewMockWallet("stagenet"), hub, cat, true, "")
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	reg, _, keySecret := registerAndKey(t, ts, client, "refundfailuser", "100000000000")
+	if _, err := ledger.ExecDeposit(context.Background(), fs, "dep-refundfail-extra", reg.Account.ID, "tx-refundfail-extra", 49_000_000_000, fs.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Routing failure (no capacity) while ExecRefund fails.
+	fs.failRefund.Store(true)
+	reqBody := `{"model":"` + testModelID + `","max_tokens":4,"messages":[{"role":"user","content":"hello"}]}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", strings.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+keySecret)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errResp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		RequestID string `json:"request_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&errResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || errResp.Error.Code != contracts.ErrCodeStorageUnavailable {
+		t.Fatalf("expected 503 storage_unavailable when ExecRefund fails, got status=%d code=%s", resp.StatusCode, errResp.Error.Code)
+	}
+
+	_ = fs.WithReadLock(func(tx *store.Tx) error {
+		if _, ok := tx.ActiveRequests[errResp.RequestID]; !ok {
+			t.Fatalf("expected ActiveRequest %s to be retained on ExecRefund failure", errResp.RequestID)
+		}
+		acc := tx.Accounts[reg.Account.ID]
+		if acc.ReservedPiconero == 0 {
+			t.Fatalf("expected reservation to still be locked before recovery")
+		}
+		var foundUsage bool
+		for _, u := range tx.Usage {
+			if u.RequestID == errResp.RequestID {
+				foundUsage = true
+				if u.Status != "recovering" || u.ChargedPiconero != nil {
+					t.Fatalf("expected recovering usage with nil charged_piconero, got status=%s charged=%v", u.Status, u.ChargedPiconero)
+				}
+			}
+		}
+		if !foundUsage {
+			t.Fatalf("expected recovering usage record for %s", errResp.RequestID)
+		}
+		return nil
+	})
+
+	// Clear injected failure and run startup recovery -> reservation refunded and ActiveRequest cleared.
+	fs.failRefund.Store(false)
+	rep, rErr := recovery.RunStartupRecovery(context.Background(), fs, srv.Router)
+	if rErr != nil {
+		t.Fatalf("RunStartupRecovery failed: %v", rErr)
+	}
+	if rep.OrphansRefunded != 1 {
+		t.Fatalf("expected 1 orphan refunded, got %+v", rep)
+	}
+	_ = fs.WithReadLock(func(tx *store.Tx) error {
+		if len(tx.ActiveRequests) != 0 {
+			t.Fatalf("expected all ActiveRequests cleared after recovery, got %d", len(tx.ActiveRequests))
+		}
+		acc := tx.Accounts[reg.Account.ID]
+		if acc.ReservedPiconero != 0 || acc.AvailablePiconero != 50_000_000_000 {
+			t.Fatalf("expected full balance restored, got avail=%d reserved=%d", acc.AvailablePiconero, acc.ReservedPiconero)
+		}
+		return nil
+	})
+
+	// Case 2: Node failure after dispatch while ExecRefund fails (post-loop refund path).
+	ownerJar, _ := cookiejar.New(nil)
+	ownerClient := &http.Client{Jar: ownerJar}
+	ownerReg, _, _ := registerAndKey(t, ts, ownerClient, "refundfailowner", "100000000000")
+	_, nodeConn, sid := enrollAndConnectNode(t, ts, ownerClient, ownerReg.CSRFToken, "refund-fail-node", "b")
+	defer nodeConn.Close(websocket.StatusNormalClosure, "")
+	go func() {
+		var seq uint32 = 2
+		for {
+			_, raw, rErr := nodeConn.Read(context.Background())
+			if rErr != nil {
+				return
+			}
+			var msg ws.Envelope
+			if json.Unmarshal(raw, &msg) == nil && msg.Type == "inference.start" {
+				var p struct {
+					AttemptID string `json:"attempt_id"`
+					LeaseID   string `json:"lease_id"`
+				}
+				_ = json.Unmarshal(msg.Payload, &p)
+				seq++
+				sendNodeWS(t, nodeConn, seq, sid, msg.RequestID, "error", map[string]any{
+					"operation_type": "inference",
+					"attempt_id":     p.AttemptID,
+					"lease_id":       p.LeaseID,
+					"command_id":     nil,
+				}, &ws.EnvelopeError{Code: contracts.ErrCodeNodeFailed, Message: "node failed", Retryable: false})
+			}
+		}
+	}()
+
+	fs.failRefund.Store(true)
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", strings.NewReader(reqBody))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer "+keySecret)
+	resp2, err := (&http.Client{Timeout: 5 * time.Second}).Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errResp2 struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		RequestID string `json:"request_id"`
+	}
+	_ = json.NewDecoder(resp2.Body).Decode(&errResp2)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusServiceUnavailable || errResp2.Error.Code != contracts.ErrCodeStorageUnavailable {
+		t.Fatalf("expected 503 storage_unavailable when post-loop ExecRefund fails, got status=%d code=%s", resp2.StatusCode, errResp2.Error.Code)
+	}
+	_ = fs.WithReadLock(func(tx *store.Tx) error {
+		if _, ok := tx.ActiveRequests[errResp2.RequestID]; !ok {
+			t.Fatalf("expected ActiveRequest %s retained on post-loop ExecRefund failure", errResp2.RequestID)
+		}
+		acc := tx.Accounts[reg.Account.ID]
+		if acc.ReservedPiconero == 0 {
+			t.Fatalf("expected reservation locked on post-loop ExecRefund failure")
+		}
+		for _, u := range tx.Usage {
+			if u.RequestID == errResp2.RequestID && (u.Status != "recovering" || u.ChargedPiconero != nil) {
+				t.Fatalf("expected recovering usage for %s, got status=%s charged=%v", errResp2.RequestID, u.Status, u.ChargedPiconero)
+			}
+		}
+		return nil
+	})
+	fs.failRefund.Store(false)
+	if _, err := recovery.RunStartupRecovery(context.Background(), fs, srv.Router); err != nil {
+		t.Fatalf("RunStartupRecovery case 2 failed: %v", err)
+	}
+	_ = fs.WithReadLock(func(tx *store.Tx) error {
+		if len(tx.ActiveRequests) != 0 {
+			t.Fatalf("expected ActiveRequests cleared after case 2 recovery, got %d", len(tx.ActiveRequests))
+		}
+		acc := tx.Accounts[reg.Account.ID]
+		if acc.ReservedPiconero != 0 || acc.AvailablePiconero != 50_000_000_000 {
+			t.Fatalf("expected full balance restored after case 2, got avail=%d reserved=%d", acc.AvailablePiconero, acc.ReservedPiconero)
+		}
+		return nil
+	})
+	_ = ledger.ErrAlreadyTerminal
+}
+
+func TestAuthOracleProxyTrustScopesAndNonStreamCancelRefund(t *testing.T) {
+	ts, srv := setupTestServer(t)
+	srv.Tok = verifiedTestTokenizer{}
+
+	// 1. Login without totp_code on TOTP-enabled account returns same generic 401 and counts toward failure rate limit.
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar}
+	reg, _, chatOnlyKey := func() (types.SessionView, string, string) {
+		rResp := postJSON(t, cli, ts.URL+"/api/auth/register", "", "", map[string]any{
+			"username":               "oracleuser",
+			"password":               "correcthorsebatterystaple",
+			"privacy_notice_version": contracts.PrivacyNoticeVersion,
+		})
+		if rResp.StatusCode != 201 {
+			t.Fatalf("register: %d", rResp.StatusCode)
+		}
+		var out types.SessionView
+		_ = json.NewDecoder(rResp.Body).Decode(&out)
+		rResp.Body.Close()
+		// Create chat:write-only API key (no models:read)
+		kResp := postJSON(t, cli, ts.URL+"/api/keys", out.CSRFToken, "", map[string]any{
+			"name":                     "chat-only",
+			"permissions":              []string{"chat:write"},
+			"model_ids":                []string{testModelID},
+			"daily_spend_cap_piconero": "10000000000",
+		})
+		var ko struct {
+			Secret string `json:"secret"`
+		}
+		_ = json.NewDecoder(kResp.Body).Decode(&ko)
+		kResp.Body.Close()
+		return out, "", ko.Secret
+	}()
+	// Enable TOTP
+	sResp := postJSON(t, cli, ts.URL+"/api/auth/totp/setup", reg.CSRFToken, "", map[string]any{"password": "correcthorsebatterystaple"})
+	var so struct {
+		SetupID    string `json:"setup_id"`
+		OTPAuthURI string `json:"otpauth_uri"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&so)
+	sResp.Body.Close()
+	uParsed, _ := url.Parse(so.OTPAuthURI)
+	totpSec := uParsed.Query().Get("secret")
+	code, _ := auth.TOTPCode(totpSec, srv.Store.Now())
+	cResp := postJSON(t, cli, ts.URL+"/api/auth/totp/confirm", reg.CSRFToken, "", map[string]any{"setup_id": so.SetupID, "code": code})
+	if cResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("totp confirm status=%d", cResp.StatusCode)
+	}
+	cResp.Body.Close()
+
+	// Attempt login with correct password but empty totp_code -> must fail identically to wrong password ("invalid credentials", 401).
+	lResp := postJSON(t, &http.Client{}, ts.URL+"/api/auth/login", "", "", map[string]any{"username": "oracleuser", "password": "correcthorsebatterystaple"})
+	var lErr types.APIError
+	_ = json.NewDecoder(lResp.Body).Decode(&lErr)
+	lResp.Body.Close()
+	if lResp.StatusCode != 401 || lErr.Error.Message != "invalid credentials" {
+		t.Fatalf("expected generic 401 invalid credentials on missing totp_code, got %d %+v", lResp.StatusCode, lErr)
+	}
+
+	// 2. GET /v1/models must require models:read (chat:write-only rejected 403).
+	mReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/models", nil)
+	mReq.Header.Set("Authorization", "Bearer "+chatOnlyKey)
+	mResp, err := http.DefaultClient.Do(mReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mResp.Body.Close()
+	if mResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for chat:write-only key on /v1/models, got %d", mResp.StatusCode)
+	}
+
+	// 3. Untrusted proxy cannot spoof X-Forwarded-Proto: https to get __Host- cookie or https:// server_origin.
+	limits.SetTrustedProxies(nil)
+	reqProto, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/node/enrollments", strings.NewReader(`{"device_name":"dev","node_version":"0.1.0","hwid_hash":"`+strings.Repeat("9", 64)+`"}`))
+	reqProto.Header.Set("Content-Type", "application/json")
+	reqProto.Header.Set("X-Forwarded-Proto", "https")
+	eResp, err := http.DefaultClient.Do(reqProto)
+	if err != nil || eResp.StatusCode != 201 {
+		t.Fatalf("enroll: %v", err)
+	}
+	var enrOut struct {
+		UserCode   string `json:"user_code"`
+		DeviceCode string `json:"device_code"`
+	}
+	_ = json.NewDecoder(eResp.Body).Decode(&enrOut)
+	eResp.Body.Close()
+	linkR := postJSON(t, cli, ts.URL+"/api/nodes/link", reg.CSRFToken, "", map[string]any{"user_code": enrOut.UserCode, "name": "proto-node"})
+	linkR.Body.Close()
+
+	pollReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/node/enrollments/token", strings.NewReader(`{"device_code":"`+enrOut.DeviceCode+`"}`))
+	pollReq.Header.Set("Content-Type", "application/json")
+	pollReq.Header.Set("X-Forwarded-Proto", "https")
+	pollResp, err := http.DefaultClient.Do(pollReq)
+	if err != nil || pollResp.StatusCode != 200 {
+		t.Fatalf("poll token: %v", err)
+	}
+	var pollOut struct {
+		ServerOrigin string `json:"server_origin"`
+	}
+	_ = json.NewDecoder(pollResp.Body).Decode(&pollOut)
+	pollResp.Body.Close()
+	if strings.HasPrefix(pollOut.ServerOrigin, "https://") {
+		t.Fatalf("untrusted X-Forwarded-Proto must not produce https server_origin, got %q", pollOut.ServerOrigin)
+	}
+
+	// 4. Non-streaming clientCancelled after buffered deltas must refund 100% (LOG-H6).
+	userJar, _ := cookiejar.New(nil)
+	userCli := &http.Client{Jar: userJar}
+	userReg, _, fullKey := registerAndKey(t, ts, userCli, "cancelrefunduser", "100000000000")
+
+	ownerJar, _ := cookiejar.New(nil)
+	ownerCli := &http.Client{Jar: ownerJar}
+	ownerReg, _, _ := registerAndKey(t, ts, ownerCli, "cancelnodeowner", "1000000000")
+	_, nodeConn, sid := enrollAndConnectNode(t, ts, ownerCli, ownerReg.CSRFToken, "cancel-node", "c")
+	defer nodeConn.Close(websocket.StatusNormalClosure, "")
+
+	gotDelta := make(chan struct{})
+	go func() {
+		var seq uint32 = 2
+		for {
+			_, raw, rErr := nodeConn.Read(context.Background())
+			if rErr != nil {
+				return
+			}
+			var msg ws.Envelope
+			if json.Unmarshal(raw, &msg) == nil && msg.Type == "inference.start" {
+				var p struct {
+					AttemptID string `json:"attempt_id"`
+					LeaseID   string `json:"lease_id"`
+				}
+				_ = json.Unmarshal(msg.Payload, &p)
+				seq++
+				sendNodeWS(t, nodeConn, seq, sid, msg.RequestID, "inference.accepted", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID}, nil)
+				seq++
+				sendNodeWS(t, nodeConn, seq, sid, msg.RequestID, "inference.delta", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID, "chunk_index": 0, "text": "buffered output never sent"}, nil)
+				close(gotDelta)
+				// Wait for inference.cancel
+			} else if msg.Type == "inference.cancel" {
+				var p struct {
+					AttemptID string `json:"attempt_id"`
+					LeaseID   string `json:"lease_id"`
+				}
+				_ = json.Unmarshal(msg.Payload, &p)
+				seq++
+				sendNodeWS(t, nodeConn, seq, sid, msg.RequestID, "inference.cancelled", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID}, nil)
+			}
+		}
+	}()
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	chatReq, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/v1/chat/completions", strings.NewReader(`{"model":"`+testModelID+`","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.Header.Set("Authorization", "Bearer "+fullKey)
+	doneHTTP := make(chan struct{})
+	go func() {
+		defer close(doneHTTP)
+		resp, _ := (&http.Client{}).Do(chatReq)
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}()
+	<-gotDelta
+	time.Sleep(25 * time.Millisecond)
+	reqCancel()
+	<-doneHTTP
+
+	// Wait briefly for refund settlement to persist.
+	time.Sleep(50 * time.Millisecond)
+	_ = srv.Store.WithReadLock(func(tx *store.Tx) error {
+		acc := tx.Accounts[userReg.Account.ID]
+		if acc.AvailablePiconero != 1_000_000_000 || acc.ReservedPiconero != 0 {
+			t.Fatalf("expected 100%% refund for cancelled non-streaming request, got avail=%d reserved=%d", acc.AvailablePiconero, acc.ReservedPiconero)
+		}
+		return nil
+	})
+}
+
+func TestP2SignedCursorsUsageDateRangeAndLazyBillingAddress(t *testing.T) {
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	authCfg, _ := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	srv := httpapi.NewServer(st, authCfg, tokenizer.SimpleEstimator{}, wallet.NewMockWallet("stagenet"), nil, tokenizer.DefaultCatalog(), false, "")
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar}
+	resp := postJSON(t, cli, ts.URL+"/api/auth/register", "", "", map[string]any{
+		"username": "cursoruser", "password": "correcthorsebatterystaple", "privacy_notice_version": contracts.PrivacyNoticeVersion,
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("register failed: %d", resp.StatusCode)
+	}
+	var reg types.SessionView
+	_ = json.NewDecoder(resp.Body).Decode(&reg)
+	resp.Body.Close()
+
+	// 1. Non-DevMode server with non-nil Wallet lazily allocates deposit subaddress (LOG-M5).
+	resp, err := cli.Get(ts.URL + "/api/billing/address")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("expected lazy subaddress 200, got %v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// Seed 2 usage records across timestamps
+	r1 := uuid.NewString()
+	r2 := uuid.NewString()
+	_ = st.WithLock(func(tx *store.Tx) error {
+		c := types.Money(100)
+		tx.Usage = append(tx.Usage,
+			store.UsageRecord{RequestID: r1, AccountID: reg.Account.ID, ModelID: testModelID, Status: "settled", InputTokens: 5, OutputTokens: 5, ChargedPiconero: &c, CreatedAt: now.Add(-2 * time.Hour)},
+			store.UsageRecord{RequestID: r2, AccountID: reg.Account.ID, ModelID: testModelID, Status: "settled", InputTokens: 5, OutputTokens: 5, ChargedPiconero: &c, CreatedAt: now},
+		)
+		return nil
+	})
+
+	// 2. Signed cursor works; unsigned / tampered cursor fails 400 invalid_request (SEC-M2).
+	resp, _ = cli.Get(ts.URL + "/api/usage?limit=1")
+	var page1 types.Page[types.UsageRow]
+	_ = json.NewDecoder(resp.Body).Decode(&page1)
+	resp.Body.Close()
+	if len(page1.Data) != 1 || page1.NextCursor == nil {
+		t.Fatalf("expected 1 usage row and signed next_cursor, got %+v", page1)
+	}
+	unsignedCur := base64.RawURLEncoding.EncodeToString([]byte("id:" + page1.Data[0].RequestID))
+	badResp, _ := cli.Get(ts.URL + "/api/usage?limit=1&cursor=" + url.QueryEscape(unsignedCur))
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unsigned tampered cursor, got %d", badResp.StatusCode)
+	}
+
+	// 3. Date range filtering (from/to) on /api/usage (LOG-M5).
+	fromStr := url.QueryEscape(now.Add(-30 * time.Minute).Format(time.RFC3339))
+	respF, _ := cli.Get(ts.URL + "/api/usage?from=" + fromStr)
+	var pageFiltered types.Page[types.UsageRow]
+	_ = json.NewDecoder(respF.Body).Decode(&pageFiltered)
+	respF.Body.Close()
+	if len(pageFiltered.Data) != 1 || pageFiltered.Data[0].RequestID != r2 {
+		t.Fatalf("expected 1 filtered usage row %s, got %+v", r2, pageFiltered.Data)
 	}
 }

@@ -32,6 +32,9 @@ local function dec_add(a, b)
   for idx = 1, k do rev[idx] = digits[k - idx + 1] end
   local stripped = string.match(table.concat(rev), "^0*(.+)$")
   if not stripped or stripped == "" then return "0" end
+  if #stripped > #MAX_MONEY or (#stripped == #MAX_MONEY and stripped > MAX_MONEY) then
+    return nil
+  end
   return stripped
 end
 `
@@ -63,7 +66,7 @@ end
 local existingQuar = redis.call('HGET', rankKey, 'quarantined')
 local newRank = ARGV[4]
 local quar = ARGV[8]
-if existingQuar == '1' and quar ~= '0' then
+if existingQuar == '1' then
   quar = '1'
   newRank = '0'
 end
@@ -135,6 +138,9 @@ if updAnalytics and analyticsKey ~= '' then
     return {-1, 'corrupt_spend'}
   end
   local newSpend = dec_add(curSpend, spendDelta)
+  if not newSpend then
+    return {-1, 'spend_overflow'}
+  end
 
   redis.call('HINCRBY', analyticsKey, 'requests', 1)
   if ARGV[7] == '1' then redis.call('HINCRBY', analyticsKey, 'successes', 1) end

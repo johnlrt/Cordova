@@ -33,6 +33,7 @@ export ADDR="0.0.0.0:8080"
 export SNAP_PATH="$TMP/state.json"
 export STATIC_DIR="$ROOT/frontend/build"
 export DEV_MODE=1
+export DEV_PASSTHROUGH_MESSAGES=1
 export DEV_INSECURE_COOKIES=0
 export PUBLIC_ORIGIN="https://localhost:18444"
 
@@ -45,13 +46,23 @@ for _ in $(seq 1 40); do
 done
 curl -sf "http://127.0.0.1:8080/healthz" >/dev/null
 
-NGINX_IMAGE="nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8"
+NGINX_IMAGE="cordova-nginx:local-test"
+docker build -q -f "$ROOT/infra/Dockerfile.nginx" -t "$NGINX_IMAGE" "$ROOT" >/dev/null
+mkdir -p "$TMP/nginx-certs"
+chmod 755 "$TMP" "$TMP/nginx-certs"
+cp "$ROOT/.local/certs/server.crt" "$ROOT/.local/certs/server.key" "$TMP/nginx-certs/"
+chmod 644 "$TMP/nginx-certs/server.crt" "$TMP/nginx-certs/server.key"
+
 docker run -d --name "$NGINX_NAME" \
+  --read-only \
+  --tmpfs /var/cache/nginx:mode=1777 \
+  --tmpfs /var/run:mode=1777 \
+  --tmpfs /tmp:mode=1777 \
   --add-host=server:host-gateway \
   -p 127.0.0.1:18444:8443 \
   -v "$ROOT/infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
   -v "$ROOT/infra/nginx/headers.conf:/etc/nginx/headers.conf:ro" \
-  -v "$ROOT/.local/certs:/etc/nginx/certs:ro" \
+  -v "$TMP/nginx-certs:/etc/nginx/certs:ro" \
   "$NGINX_IMAGE" >/dev/null
 
 for _ in $(seq 1 40); do
@@ -105,7 +116,7 @@ curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Origin: $ORIGIN" -H "X-CS
 wait "$LOGIN_PID"
 
 # 4. Run Rust cordova-node
-"$ROOT/node/target/release/cordova-node" run --backend mock --model cordova-chat-small-v1 >"$TMP/node.log" 2>&1 &
+"$ROOT/node/target/release/cordova-node" run --backend mock --model cordova-chat-small-v1 --dev-allow-unverified-prompt >"$TMP/node.log" 2>&1 &
 NODE_PID=$!
 
 # Wait for model to become ready (Bearer key required on /v1/models)

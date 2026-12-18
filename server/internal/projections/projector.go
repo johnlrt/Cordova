@@ -53,7 +53,15 @@ func (p *Projector) HandleRawEvent(ctx context.Context, topic string, partition 
 	}
 
 	nowISO := now.Format(time.RFC3339Nano)
-	hourBucket := now.Format("2006010215")
+	eventTime := now
+	if env.OccurredAt != "" {
+		if ts, pErr := time.Parse(time.RFC3339Nano, env.OccurredAt); pErr == nil {
+			eventTime = ts.UTC()
+		} else if ts2, pErr2 := time.Parse(time.RFC3339, env.OccurredAt); pErr2 == nil {
+			eventTime = ts2.UTC()
+		}
+	}
+	hourBucket := eventTime.Format("2006010215")
 
 	switch topic {
 	case events.TopicAccountUsage:

@@ -191,11 +191,15 @@ func TestForeignOwnerShadowSamplingA19AndQuarantineHolds(t *testing.T) {
 			rank50 := 50
 			tx.Nodes["n-o1"] = &store.NodeRecord{
 				ID: "n-o1", OwnerAccountID: "owner1", Status: "online", Rank: &rank50, RankScore: 50, SecretVersion: 1,
-				Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, CreatedAt: now,
+				Models:          []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}},
+				LastBenchmarkAt: &now,
+				CreatedAt:       now,
 			}
 			tx.Nodes["n-o2"] = &store.NodeRecord{
 				ID: "n-o2", OwnerAccountID: "owner2", Status: "online", Rank: &rank50, RankScore: 50, SecretVersion: 1,
-				Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, CreatedAt: now,
+				Models:          []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}},
+				LastBenchmarkAt: &now,
+				CreatedAt:       now,
 			}
 			return nil
 		})
@@ -360,18 +364,20 @@ func TestCanarySchedulerBudgetAndQuarantineOnFailure(t *testing.T) {
 	_ = st.WithLock(func(tx *store.Tx) error {
 		tx.Accounts["owner1"] = &store.Account{ID: "owner1", Username: "owner1", CreatedAt: now}
 		tx.Nodes["n-good"] = &store.NodeRecord{
-			ID:             "n-good",
-			OwnerAccountID: "owner1",
-			Status:         "online",
-			Rank:           &rank,
-			Models:         []types.NodeModel{{ModelID: model.ID, State: "loaded", MaxSlots: 1}},
+			ID:              "n-good",
+			OwnerAccountID:  "owner1",
+			Status:          "online",
+			Rank:            &rank,
+			LastBenchmarkAt: &now,
+			Models:          []types.NodeModel{{ModelID: model.ID, State: "loaded", MaxSlots: 1}},
 		}
 		tx.Nodes["n-bad"] = &store.NodeRecord{
-			ID:             "n-bad",
-			OwnerAccountID: "owner1",
-			Status:         "online",
-			Rank:           &rank,
-			Models:         []types.NodeModel{{ModelID: model.ID, State: "loaded", MaxSlots: 1}},
+			ID:              "n-bad",
+			OwnerAccountID:  "owner1",
+			Status:          "online",
+			Rank:            &rank,
+			LastBenchmarkAt: &now,
+			Models:          []types.NodeModel{{ModelID: model.ID, State: "loaded", MaxSlots: 1}},
 		}
 		return nil
 	})
@@ -429,5 +435,80 @@ func TestCanarySchedulerBudgetAndQuarantineOnFailure(t *testing.T) {
 	passed, skipped, err = exhaustedSched.CheckNode(ctx, "n-good", model)
 	if err != nil || !skipped || passed || runnerCalled {
 		t.Fatalf("expected skipped when A19 budget exhausted, got passed=%v skipped=%v runnerCalled=%v err=%v", passed, skipped, runnerCalled, err)
+	}
+}
+
+func TestP16CanaryStrictTargetNoPayOnFailAndIntegerBudget(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+	cat := tokenizer.DefaultCatalog()
+	bus := events.NewMemoryBus()
+	authCfg, err := auth.NewConfigStrict("", "", "", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := ws.NewHub(st, authCfg, cat, bus)
+	rtr := router.New(st, hub)
+	wsSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+	defer wsSrv.Close()
+
+	rankHi, rankLow := 95, 20
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", BalanceUpdatedAt: now}
+		tx.Accounts["o2"] = &store.Account{ID: "o2", Username: "o2", BalanceUpdatedAt: now}
+		tx.Nodes["n-high"] = &store.NodeRecord{
+			ID: "n-high", OwnerAccountID: "o1", Status: "online", Rank: &rankHi, RankScore: 95, SecretVersion: 1,
+			LastBenchmarkAt: &now, LastSeenAt: &now,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}},
+		}
+		tx.Nodes["n-target"] = &store.NodeRecord{
+			ID: "n-target", OwnerAccountID: "o2", Status: "online", Rank: &rankLow, RankScore: 20, SecretVersion: 1,
+			LastBenchmarkAt: &now, LastSeenAt: &now,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}},
+		}
+		tx.PlatformEquity = 100_000_000_000
+		return nil
+	})
+	dialTestWSNode(t, wsSrv, authCfg, "n-high", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+	dialTestWSNode(t, wsSrv, authCfg, "n-target", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+
+	// 1. Failed canary on lower-ranked n-target MUST target n-target (not n-high) and MUST NOT pay ExecPayShadow (LOG-H8).
+	var seenTargets []string
+	sched := antifraud.NewCanaryScheduler(st, rtr, hub, bus, &observability.Metrics{}, cat, func(_ context.Context, targetNodeID, _ string, _ types.Model, _ string) (string, int, error) {
+		seenTargets = append(seenTargets, targetNodeID)
+		return `{"sum": 1, "parity": "odd", "nonce": "bad"}`, 10, nil
+	})
+	passed, skipped, err := sched.CheckNode(ctx, "n-target", cat[0])
+	if err != nil || skipped || passed {
+		t.Fatalf("expected failed canary, got passed=%v skipped=%v err=%v", passed, skipped, err)
+	}
+	if len(seenTargets) != 1 || seenTargets[0] != "n-target" {
+		t.Fatalf("expected canary strictly routed to n-target, got %v", seenTargets)
+	}
+	pb, _ := ledger.GetPlatformBalances(ctx, st)
+	if pb.VerificationExpense != 0 {
+		t.Fatalf("failed canary must NOT receive ExecPayShadow payment, got verification_expense=%d", pb.VerificationExpense)
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if len(tx.EarningLots) != 0 || tx.Nodes["n-target"].Status != "quarantined" || tx.Nodes["n-high"].Status != "online" {
+			t.Fatalf("unexpected node/lot state: lots=%d n-target=%s n-high=%s", len(tx.EarningLots), tx.Nodes["n-target"].Status, tx.Nodes["n-high"].Status)
+		}
+		return nil
+	})
+
+	// 2. Integer budget math preserves 1-piconero accuracy above 2^53 (LOG-M3).
+	stBig, _ := store.NewMemoryStore("", func() time.Time { return now })
+	_ = stBig.WithLock(func(tx *store.Tx) error {
+		tx.PlatformEquity = 8_999_999_999_999_999_980
+		return nil
+	})
+	rem, err := antifraud.RemainingVerificationBudget(ctx, stBig, antifraud.DefaultSeedBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRem := antifraud.DefaultSeedBudget + types.Money(8_999_999_999_999_999_980/20)
+	if rem != wantRem {
+		t.Fatalf("expected exact integer budget %d, got %d", wantRem, rem)
 	}
 }

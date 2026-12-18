@@ -310,6 +310,7 @@ func NewConsumer(cfg FranzConfig, group, topic string) (*Consumer, error) {
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topic),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	)
 	cl, err := kgo.NewClient(opts...)
@@ -322,6 +323,7 @@ func NewConsumer(cfg FranzConfig, group, topic string) (*Consumer, error) {
 func (c *Consumer) Poll(ctx context.Context) ([]*kgo.Record, error) {
 	fetches := c.client.PollFetches(ctx)
 	if errs := fetches.Errors(); len(errs) > 0 {
+		c.client.AllowRebalance()
 		return nil, fmt.Errorf("kafka poll error on %s[%d]: %w", errs[0].Topic, errs[0].Partition, errs[0].Err)
 	}
 	var out []*kgo.Record
@@ -329,6 +331,29 @@ func (c *Consumer) Poll(ctx context.Context) ([]*kgo.Record, error) {
 		out = append(out, r)
 	})
 	return out, nil
+}
+
+// SeekToRecord rewinds the in-memory cursor for rec's partition back to rec.Offset
+// so failed records are redelivered instead of skipped on the next Poll.
+func (c *Consumer) SeekToRecord(rec *kgo.Record) {
+	if c == nil || c.client == nil || rec == nil {
+		return
+	}
+	c.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+		rec.Topic: {
+			rec.Partition: {
+				Epoch:  rec.LeaderEpoch,
+				Offset: rec.Offset,
+			},
+		},
+	})
+}
+
+// AllowRebalance releases the rebalance block acquired by BlockRebalanceOnPoll.
+func (c *Consumer) AllowRebalance() {
+	if c != nil && c.client != nil {
+		c.client.AllowRebalance()
+	}
 }
 
 func (c *Consumer) Commit(ctx context.Context, recs ...*kgo.Record) error {
@@ -340,6 +365,8 @@ func (c *Consumer) Commit(ctx context.Context, recs ...*kgo.Record) error {
 
 func (c *Consumer) Close() {
 	if c != nil && c.client != nil {
+		// Unblock any pending BlockRebalanceOnPoll hold so LeaveGroupContext during Close never deadlocks.
+		c.client.AllowRebalance()
 		c.client.Close()
 	}
 }

@@ -4,6 +4,7 @@
 	import Dialog from '$lib/components/common/Dialog.svelte';
 	import { formatUTC, formatXMR, utcRangeDays } from '$lib/format';
 	import { connectLive } from '$lib/live';
+	import { createDebouncedReloader } from '$lib/live/debounce';
 	import { sessionStore } from '$lib/state/session.svelte';
 	import type { Analytics, UsageRow } from '$lib/types';
 
@@ -40,14 +41,15 @@
 		}
 	}
 
+	const reloader = createDebouncedReloader((signal) => load(signal), 250);
+
 	onMount(() => {
-		const ctrl = new AbortController();
-		void load(ctrl.signal);
+		reloader.runNow();
 		const stopLive = connectLive((topic) => {
-			if (topic === 'usage' || topic === 'billing') void load();
+			if (topic === 'usage' || topic === 'billing') reloader.schedule();
 		});
 		return () => {
-			ctrl.abort();
+			reloader.dispose();
 			stopLive();
 		};
 	});
@@ -77,19 +79,19 @@
 		class="row"
 		onsubmit={(e) => {
 			e.preventDefault();
-			void load();
+			reloader.runNow();
 		}}
 	>
 		<label>
 			Bucket (UTC)
-			<select bind:value={bucket} onchange={() => void load()}>
+			<select bind:value={bucket} onchange={() => reloader.runNow()}>
 				<option value="day">Daily (UTC)</option>
 				<option value="hour">Hourly (UTC)</option>
 			</select>
 		</label>
 		<label>
 			UTC Window
-			<select bind:value={daysBack} onchange={() => void load()}>
+			<select bind:value={daysBack} onchange={() => reloader.runNow()}>
 				<option value={1}>Last 24 hours</option>
 				<option value={7}>Last 7 days</option>
 				<option value={30}>Last 30 days</option>

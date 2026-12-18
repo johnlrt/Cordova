@@ -21,6 +21,7 @@ func TestLuaScriptsNoTonumberOnMoney(t *testing.T) {
 		"LuaHoldEarningsScript":        LuaHoldEarningsScript,
 		"LuaCancelPayoutReserveScript": LuaCancelPayoutReserveScript,
 		"LuaReorgReversalScript":       LuaReorgReversalScript,
+		"LuaReconcileScript":           LuaReconcileScript,
 	}
 	for name, s := range scripts {
 		if s == nil {

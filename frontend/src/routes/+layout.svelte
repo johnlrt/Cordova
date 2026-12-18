@@ -39,7 +39,18 @@
 		await sessionStore.logout();
 		await goto('/');
 	}
+
+	function skipToMain(e: MouseEvent) {
+		e.preventDefault();
+		const main = document.getElementById('main-content');
+		if (main) {
+			main.focus();
+			main.scrollIntoView({ block: 'start' });
+		}
+	}
 </script>
+
+<a class="skip-link" href="#main-content" tabindex="0" onclick={skipToMain}>Skip to main content</a>
 
 <header class="topbar">
 	<div class="topbar-left">

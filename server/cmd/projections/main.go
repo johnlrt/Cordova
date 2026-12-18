@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -69,6 +70,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("kafka config: %v", err)
 		}
+		errCh := make(chan error, 2)
 		var wg sync.WaitGroup
 		for _, topic := range []string{events.TopicAccountUsage, events.TopicNodeRank} {
 			topic := topic
@@ -77,7 +79,12 @@ func main() {
 				defer wg.Done()
 				cons, err := events.NewConsumer(cfg, "projections-v1", topic)
 				if err != nil {
-					log.Fatalf("projections consumer init (%s): %v", topic, err)
+					select {
+					case errCh <- fmt.Errorf("projections consumer init (%s): %w", topic, err):
+					default:
+					}
+					cancel()
+					return
 				}
 				defer cons.Close()
 				for {
@@ -90,23 +97,32 @@ func main() {
 							return
 						}
 						log.Printf("projections poll error (%s): %v", topic, err)
+						cons.AllowRebalance()
 						time.Sleep(500 * time.Millisecond)
 						continue
 					}
 					for _, rec := range recs {
 						if _, hErr := proj.HandleRawEvent(ctx, rec.Topic, rec.Partition, rec.Offset, rec.Value); hErr != nil {
-							log.Printf("projections handle error (%s): %v", topic, hErr)
+							log.Printf("projections handle error (%s[%d]@%d): %v", topic, rec.Partition, rec.Offset, hErr) // #nosec G706 -- static topic loop variable and numeric offset
+							cons.SeekToRecord(rec)
 							break
 						}
 						if cErr := cons.Commit(ctx, rec); cErr != nil {
 							log.Printf("projections commit error (%s): %v", topic, cErr)
 						}
 					}
+					cons.AllowRebalance()
 				}
 			}()
 		}
-		<-ctx.Done()
-		wg.Wait()
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+		case err := <-errCh:
+			cancel()
+			wg.Wait()
+			log.Fatal(err)
+		}
 		return
 	}
 

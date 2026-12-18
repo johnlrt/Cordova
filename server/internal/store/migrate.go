@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -80,6 +81,80 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 					v = "open"
 				}
 				pipe.SetNX(ctx, r.k("control:"+dom), v, 0)
+			}
+			// Preserve full legacy ledger, account ledger rows, operation tombstones, terminal markers, and wallet cursor (LOG-H5).
+			const genesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
+			lastHash := ""
+			for _, entry := range legacyTx.Ledger {
+				prev := entry.PreviousHash
+				if prev == "" {
+					prev = genesisHash
+				}
+				postingsJSON, mErr := json.Marshal(entry.Postings)
+				if mErr != nil {
+					return mErr
+				}
+				vals := map[string]any{
+					"ledger_id":  entry.LedgerID,
+					"op_id":      entry.OperationID,
+					"kind":       entry.Kind,
+					"postings":   string(postingsJSON),
+					"ref_id":     entry.ReferenceID,
+					"prev_hash":  prev,
+					"entry_hash": entry.EntryHash,
+					"ts":         entry.CreatedAt.UTC().Format(time.RFC3339Nano),
+				}
+				if entry.RequestID != nil {
+					vals["req_id"] = *entry.RequestID
+				}
+				if entry.AttemptID != nil {
+					vals["attempt_id"] = *entry.AttemptID
+				}
+				if entry.PriceVersion != nil && *entry.PriceVersion != "" {
+					vals["price_version"] = *entry.PriceVersion
+				}
+				pipe.XAdd(ctx, &redis.XAddArgs{
+					Stream: r.k("ledger"),
+					Values: vals,
+				})
+				lastHash = entry.EntryHash
+			}
+			if lastHash != "" {
+				pipe.SetNX(ctx, r.k("ledger-head"), lastHash, 0)
+			}
+			for _, row := range legacyTx.AccountLedger {
+				rb, mErr := json.Marshal(row)
+				if mErr != nil {
+					return mErr
+				}
+				pipe.RPush(ctx, r.k("account-ledger:"+row.AccountID), string(rb))
+			}
+			for opID, tomb := range legacyTx.Tombstones {
+				if tomb == nil {
+					continue
+				}
+				succStr := "0"
+				if tomb.Success {
+					succStr = "1"
+				}
+				pipe.HSet(ctx, r.k("operation:"+opID),
+					"op_id", tomb.OperationID,
+					"kind", tomb.Kind,
+					"success", succStr,
+					"amount", tomb.Amount.String(),
+					"error_code", tomb.ErrorCode,
+					"created_at", tomb.CreatedAt.UTC().Format(time.RFC3339Nano),
+				)
+			}
+			for termKey, opID := range legacyTx.ReqTerminals {
+				pipe.SetNX(ctx, r.k("req-terminal:"+termKey), opID, 0)
+			}
+			if legacyTx.WalletCursor != nil {
+				wb, mErr := json.Marshal(legacyTx.WalletCursor)
+				if mErr != nil {
+					return mErr
+				}
+				pipe.SetNX(ctx, r.k("wallet-cursor"), string(wb), 0)
 			}
 			pipe.Set(ctx, r.k("schema_version"), strconv.Itoa(SchemaVersion), 0)
 			pipe.Del(ctx, legacyKey)

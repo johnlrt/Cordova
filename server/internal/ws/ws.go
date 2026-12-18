@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -69,7 +70,38 @@ type InferenceStartReq struct {
 	Stop                 []string
 	Seed                 *int
 	DeadlineAt           time.Time
+	Kind                 string // "user" (default) or "shadow"
 	DevMessages          []tokenizer.ChatMessage
+}
+
+// BenchmarkEvalInput holds server-observed metrics from a completed C6 benchmark challenge.
+type BenchmarkEvalInput struct {
+	BenchmarkID           string
+	NodeID                string
+	ModelID               string
+	CatalogVersion        string
+	RequiredConcurrency   int
+	CompletedSlots        int
+	VerifiedOutputTokens  int
+	TotalElapsed          time.Duration
+	FirstTokenElapsed     time.Duration
+	ReportedPeakVRAMBytes uint64
+	EstimatedPerSlotBytes uint64
+}
+
+// BenchmarkEvalOutcome summarizes verified C6 benchmark evaluation results.
+type BenchmarkEvalOutcome struct {
+	Passed             bool
+	Disqualified       bool
+	VerifiedTPS        float64
+	CalibratedMaxSlots int
+	SafeCapacityBytes  uint64
+	FailureReason      string
+}
+
+// BenchmarkEvaluator evaluates C6 node benchmarks using trusted server timings and token counts.
+type BenchmarkEvaluator interface {
+	EvaluateBenchmark(ctx context.Context, in BenchmarkEvalInput) (*BenchmarkEvalOutcome, error)
 }
 
 type activeAttempt struct {
@@ -78,10 +110,15 @@ type activeAttempt struct {
 	leaseID   string
 	mu        sync.Mutex
 	closed    bool
+	accepted  atomic.Bool
 	nextChunk int
 	done      chan struct{}
 	sendWG    sync.WaitGroup
 	ch        chan InferenceEvent
+}
+
+func (a *activeAttempt) markAccepted() bool {
+	return a.accepted.CompareAndSwap(false, true)
 }
 
 func newActiveAttempt(requestID, attemptID, leaseID string) *activeAttempt {
@@ -302,12 +339,16 @@ type Hub struct {
 	catalog           []types.Model
 	catalogVer        string
 	modelPins         map[string]tokenizer.ModelPin
+	tok               tokenizer.Tokenizer
+	benchEval         BenchmarkEvaluator
 	MaxConnAge        time.Duration
 	nodesMu           sync.RWMutex
 	nodes             map[string]*nodeConn
 	onNodeStateChange NodeStateCallback
 	liveMu            sync.RWMutex
 	liveClients       map[string]map[*liveClient]struct{} // accountID -> set
+	autoBenchMu       sync.Mutex
+	autoBenchLast     map[string]time.Time
 }
 
 func NewHub(st store.Store, authCfg *auth.Config, catalog []types.Model, bus ...events.Bus) *Hub {
@@ -316,13 +357,14 @@ func NewHub(st store.Store, authCfg *auth.Config, catalog []types.Model, bus ...
 		b = bus[0]
 	}
 	return &Hub{
-		store:       st,
-		authCfg:     authCfg,
-		bus:         b,
-		catalog:     catalog,
-		catalogVer:  "00000000-0000-4000-8000-000000000001",
-		nodes:       make(map[string]*nodeConn),
-		liveClients: make(map[string]map[*liveClient]struct{}),
+		store:         st,
+		authCfg:       authCfg,
+		bus:           b,
+		catalog:       catalog,
+		catalogVer:    "00000000-0000-4000-8000-000000000001",
+		nodes:         make(map[string]*nodeConn),
+		liveClients:   make(map[string]map[*liveClient]struct{}),
+		autoBenchLast: make(map[string]time.Time),
 	}
 }
 
@@ -333,6 +375,36 @@ func (h *Hub) SetCatalogVersion(ver string) {
 	h.nodesMu.Lock()
 	h.catalogVer = strings.TrimSpace(ver)
 	h.nodesMu.Unlock()
+}
+
+func (h *Hub) catalogVersion() string {
+	h.nodesMu.RLock()
+	defer h.nodesMu.RUnlock()
+	return h.catalogVer
+}
+
+func (h *Hub) SetTokenizer(tok tokenizer.Tokenizer) {
+	h.nodesMu.Lock()
+	h.tok = tok
+	h.nodesMu.Unlock()
+}
+
+func (h *Hub) tokenizer() tokenizer.Tokenizer {
+	h.nodesMu.RLock()
+	defer h.nodesMu.RUnlock()
+	return h.tok
+}
+
+func (h *Hub) SetBenchmarkEvaluator(ev BenchmarkEvaluator) {
+	h.nodesMu.Lock()
+	h.benchEval = ev
+	h.nodesMu.Unlock()
+}
+
+func (h *Hub) benchmarkEvaluator() BenchmarkEvaluator {
+	h.nodesMu.RLock()
+	defer h.nodesMu.RUnlock()
+	return h.benchEval
 }
 
 func (h *Hub) maxConnAge() time.Duration {
@@ -469,12 +541,19 @@ func (h *Hub) RevokeAccountSessions(accountID string) {
 
 func (h *Hub) CandidateNodesForModel(modelID string) []string {
 	var candidates []string
+	now := h.store.Now().UTC()
 	_ = h.store.WithReadLock(func(tx *store.Tx) error {
 		h.nodesMu.RLock()
 		defer h.nodesMu.RUnlock()
 		for nodeID := range h.nodes {
 			rec, ok := tx.Nodes[nodeID]
-			if !ok || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" {
+			if !ok || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" || rec.Status == "quarantined" || (rec.Rank != nil && *rec.Rank == 0) {
+				continue
+			}
+			if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
+				continue
+			}
+			if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
 				continue
 			}
 			eligible := len(rec.Models) == 0
@@ -504,7 +583,7 @@ func (h *Hub) ModelAvailability(modelID string) string {
 		defer h.nodesMu.RUnlock()
 		for nodeID := range h.nodes {
 			rec, ok := tx.Nodes[nodeID]
-			if !ok || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" {
+			if !ok || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" || rec.Status == "quarantined" || (rec.Rank != nil && *rec.Rank == 0) {
 				continue
 			}
 			for _, m := range rec.Models {
@@ -532,24 +611,36 @@ func (h *Hub) StartAttempt(ctx context.Context, nodeID string, req InferenceStar
 	att := newActiveAttempt(req.RequestID, req.AttemptID, req.LeaseID)
 	nc.attempts.Store(req.AttemptID, att)
 
+	kind := req.Kind
+	if kind != "shadow" {
+		kind = "user"
+	}
 	reqID := req.RequestID
+	inputTokenIDs := req.InputTokenIDs
+	if inputTokenIDs == nil {
+		inputTokenIDs = []int{}
+	}
+	stop := req.Stop
+	if stop == nil {
+		stop = []string{}
+	}
 	payload := map[string]any{
 		"attempt_id":            req.AttemptID,
 		"lease_id":              req.LeaseID,
 		"model_id":              req.ModelID,
-		"catalog_version":       h.catalogVer,
-		"input_token_ids":       req.InputTokenIDs,
+		"catalog_version":       h.catalogVersion(),
+		"input_token_ids":       inputTokenIDs,
 		"input_tokens":          req.InputTokens,
 		"tokenization_verified": req.TokenizationVerified,
 		"max_tokens":            req.MaxTokens,
 		"parameters": map[string]any{
 			"temperature": req.Temperature,
 			"top_p":       req.TopP,
-			"stop":        req.Stop,
+			"stop":        stop,
 			"seed":        req.Seed,
 		},
 		"deadline_at": req.DeadlineAt.UTC().Format(time.RFC3339),
-		"kind":        "user",
+		"kind":        kind,
 	}
 	if len(req.DevMessages) > 0 {
 		payload["dev_messages"] = req.DevMessages
@@ -563,7 +654,7 @@ func (h *Hub) StartAttempt(ctx context.Context, nodeID string, req InferenceStar
 		_ = nc.sendEnvelope(cCtx, "inference.cancel", &reqID, map[string]any{
 			"attempt_id": req.AttemptID,
 			"lease_id":   req.LeaseID,
-			"reason":     reason,
+			"reason":     sanitizeCancelReason(reason),
 		}, nil)
 		cCancel()
 	}
@@ -754,9 +845,20 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 		nc.close(websocket.StatusPolicyViolation, "node_id mismatch")
 		return
 	}
+	supportsV1 := false
+	for _, pv := range helloPayload.ProtocolVersions {
+		if pv == 1 {
+			supportsV1 = true
+			break
+		}
+	}
+	if !supportsV1 || !tokenizer.IsSHA256Hex(helloPayload.HWIDHash) {
+		nc.close(websocket.StatusPolicyViolation, "unsupported protocol version or invalid hwid_hash")
+		return
+	}
 	nc.inSeq = 1
 
-	// Register node session, fencing any prior session
+	// Register node session, fencing any prior session, and ensure cleanup runs on every subsequent return path.
 	h.nodesMu.Lock()
 	old := h.nodes[nc.nodeID]
 	h.nodes[nc.nodeID] = nc
@@ -764,65 +866,6 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		old.close(websocket.StatusCode(4001), "superseded by new session")
 	}
-
-	now := h.store.Now()
-	hwCopy := helloPayload.Hardware
-	var currentModels []types.NodeModel
-	var quarantinedDuringHello bool
-	_ = h.store.WithLock(func(tx *store.Tx) error {
-		if rec, ok := tx.Nodes[nc.nodeID]; ok {
-			if rec.Status == "quarantined" || rec.RevokedAt != nil {
-				quarantinedDuringHello = true
-				return nil
-			}
-			rec.Status = "online"
-			rec.NodeVersion = helloPayload.NodeVersion
-			rec.Hardware = &hwCopy
-			rec.LastSeenAt = &now
-			currentModels = rec.Models
-			store.EmitEventLocked(tx, rec.OwnerAccountID, "nodes", rec.ID)
-		}
-		return nil
-	})
-	if quarantinedDuringHello {
-		h.nodesMu.Lock()
-		if h.nodes[nc.nodeID] == nc {
-			delete(h.nodes, nc.nodeID)
-		}
-		h.nodesMu.Unlock()
-		nc.close(websocket.StatusPolicyViolation, "node quarantined")
-		return
-	}
-	h.notifyNodeStateChange(nc.nodeID, sessionID, ownerID, "online", currentModels)
-	h.NotifyAccount(ownerID, "nodes", nc.nodeID)
-	nodeIDCopy := nc.nodeID
-	_ = events.AppendOutbox(context.Background(), h.store, h.bus, events.StreamOutboxNode, events.TopicNodeEvents, nodeIDCopy, events.EventEnvelope{
-		V:          1,
-		EventID:    uuid.NewString(),
-		EventType:  "node.join",
-		OccurredAt: now.UTC().Format(time.RFC3339Nano),
-		ObservedAt: now.UTC().Format(time.RFC3339Nano),
-		NodeID:     &nodeIDCopy,
-		Payload: map[string]any{
-			"session_id": sessionID,
-		},
-	})
-
-	connDeadline := now.Add(h.maxConnAge())
-	welcomePayload := map[string]any{
-		"session_id":            sessionID,
-		"heartbeat_interval_ms": contracts.HeartbeatIntervalMS,
-		"heartbeat_timeout_ms":  contracts.HeartbeatTimeoutMS,
-		"catalog_version":       h.catalogVer,
-		"max_frame_bytes":       MaxFrameBytes,
-		"connection_expires_at": connDeadline.Format(time.RFC3339),
-	}
-	if err := nc.sendEnvelope(r.Context(), "welcome", env.RequestID, welcomePayload, nil); err != nil {
-		nc.close(websocket.StatusInternalError, "welcome failed")
-		return
-	}
-	log.Printf("node connected: node_id=%s session_id=%s", nc.nodeID, sessionID)
-
 	defer func() {
 		var wasCurrent bool
 		h.nodesMu.Lock()
@@ -862,6 +905,59 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	}()
+
+	now := h.store.Now()
+	hwCopy := helloPayload.Hardware
+	var currentModels []types.NodeModel
+	var quarantinedDuringHello bool
+	_ = h.store.WithLock(func(tx *store.Tx) error {
+		if rec, ok := tx.Nodes[nc.nodeID]; ok {
+			if rec.Status == "quarantined" || rec.RevokedAt != nil {
+				quarantinedDuringHello = true
+				return nil
+			}
+			rec.Status = "online"
+			rec.NodeVersion = helloPayload.NodeVersion
+			rec.Hardware = &hwCopy
+			rec.LastSeenAt = &now
+			currentModels = rec.Models
+			store.EmitEventLocked(tx, rec.OwnerAccountID, "nodes", rec.ID)
+		}
+		return nil
+	})
+	if quarantinedDuringHello {
+		nc.close(websocket.StatusPolicyViolation, "node quarantined")
+		return
+	}
+	h.notifyNodeStateChange(nc.nodeID, sessionID, ownerID, "online", currentModels)
+	h.NotifyAccount(ownerID, "nodes", nc.nodeID)
+	nodeIDCopy := nc.nodeID
+	_ = events.AppendOutbox(context.Background(), h.store, h.bus, events.StreamOutboxNode, events.TopicNodeEvents, nodeIDCopy, events.EventEnvelope{
+		V:          1,
+		EventID:    uuid.NewString(),
+		EventType:  "node.join",
+		OccurredAt: now.UTC().Format(time.RFC3339Nano),
+		ObservedAt: now.UTC().Format(time.RFC3339Nano),
+		NodeID:     &nodeIDCopy,
+		Payload: map[string]any{
+			"session_id": sessionID,
+		},
+	})
+
+	connDeadline := now.Add(h.maxConnAge())
+	welcomePayload := map[string]any{
+		"session_id":            sessionID,
+		"heartbeat_interval_ms": contracts.HeartbeatIntervalMS,
+		"heartbeat_timeout_ms":  contracts.HeartbeatTimeoutMS,
+		"catalog_version":       h.catalogVersion(),
+		"max_frame_bytes":       MaxFrameBytes,
+		"connection_expires_at": connDeadline.Format(time.RFC3339),
+	}
+	if err := nc.sendEnvelope(r.Context(), "welcome", env.RequestID, welcomePayload, nil); err != nil {
+		nc.close(websocket.StatusInternalError, "welcome failed")
+		return
+	}
+	log.Printf("node connected: node_id=%s session_id=%s", nc.nodeID, sessionID)
 
 	for {
 		remaining := connDeadline.Sub(h.store.Now())
@@ -930,6 +1026,7 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 		recStatus := "online"
 		var sanitizedModels []types.NodeModel
 		prevModelsLen := 0
+		var benchFresh bool
 		_ = h.store.WithLock(func(tx *store.Tx) error {
 			if rec, ok := tx.Nodes[nc.nodeID]; ok {
 				recStatus = rec.Status
@@ -948,6 +1045,9 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 					rec.MaxSlots = maxS
 					rec.ActiveSlots = actS
 				}
+				if rec.LastBenchmarkAt != nil && now.Sub(*rec.LastBenchmarkAt) <= 23*time.Hour {
+					benchFresh = true
+				}
 			}
 			return nil
 		})
@@ -957,9 +1057,6 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 		h.notifyNodeStateChange(nc.nodeID, nc.sessionID, nc.ownerID, recStatus, sanitizedModels)
 		hbNodeID := nc.nodeID
 		var latVal any
-		if p.Hardware.ReportedFreeVRAMBytes >= 0 {
-			latVal = 0
-		}
 		_ = events.AppendOutbox(context.Background(), h.store, h.bus, events.StreamOutboxNode, events.TopicNodeEvents, hbNodeID, events.EventEnvelope{
 			V:          1,
 			EventID:    uuid.NewString(),
@@ -979,12 +1076,24 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 			"session_expires_at": now.Add(24 * time.Hour).Format(time.RFC3339),
 		}, nil)
 		wCancel()
+		if !benchFresh && recStatus != "quarantined" && recStatus != "revoked" && recStatus != "draining" {
+			for _, m := range sanitizedModels {
+				if m.State == "loaded" {
+					h.maybeAutoBenchmark(nc.nodeID, m.ModelID)
+					break
+				}
+			}
+		}
 
 	case "catalog.get":
+		models := h.catalog
+		if models == nil {
+			models = []types.Model{}
+		}
 		wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = nc.sendEnvelope(wCtx, "catalog.snapshot", msg.RequestID, map[string]any{
-			"version": h.catalogVer,
-			"models":  h.catalog,
+			"version": h.catalogVersion(),
+			"models":  models,
 		}, nil)
 		wCancel()
 
@@ -993,17 +1102,23 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 			AttemptID string `json:"attempt_id"`
 			LeaseID   string `json:"lease_id"`
 		}
-		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err == nil {
-			if v, ok := nc.attempts.Load(p.AttemptID); ok {
-				att := v.(*activeAttempt)
-				if p.LeaseID == "" || p.LeaseID != att.leaseID {
-					nc.attempts.Delete(p.AttemptID)
-					att.finish(InferenceEvent{Kind: "error", ErrCode: "protocol_error", ErrMsg: "lease_id mismatch on inference.accepted"})
-					h.CancelLease(nc.nodeID, p.AttemptID, att.leaseID, "client_cancelled")
-					return
-				}
-				att.send(InferenceEvent{Kind: "accepted"})
+		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err != nil {
+			nc.close(websocket.StatusProtocolError, "invalid inference.accepted payload")
+			return
+		}
+		if v, ok := nc.attempts.Load(p.AttemptID); ok {
+			att := v.(*activeAttempt)
+			if p.LeaseID == "" || p.LeaseID != att.leaseID {
+				nc.attempts.Delete(p.AttemptID)
+				att.finish(InferenceEvent{Kind: "error", ErrCode: "protocol_error", ErrMsg: "lease_id mismatch on inference.accepted"})
+				h.CancelLease(nc.nodeID, p.AttemptID, att.leaseID, "client_cancelled")
+				return
 			}
+			if !att.markAccepted() {
+				// Ignore duplicate inference.accepted so malicious nodes cannot reset first-token deadlines.
+				return
+			}
+			att.send(InferenceEvent{Kind: "accepted"})
 		}
 
 	case "inference.delta":
@@ -1067,17 +1182,19 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 			AttemptID string `json:"attempt_id"`
 			LeaseID   string `json:"lease_id"`
 		}
-		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err == nil {
-			if v, ok := nc.attempts.Load(p.AttemptID); ok {
-				att := v.(*activeAttempt)
-				if p.LeaseID != "" && p.LeaseID != att.leaseID {
-					nc.attempts.Delete(p.AttemptID)
-					att.finish(InferenceEvent{Kind: "error", ErrCode: "protocol_error", ErrMsg: "lease_id mismatch on inference.cancelled"})
-					return
-				}
+		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err != nil {
+			nc.close(websocket.StatusProtocolError, "invalid inference.cancelled payload")
+			return
+		}
+		if v, ok := nc.attempts.Load(p.AttemptID); ok {
+			att := v.(*activeAttempt)
+			if p.LeaseID == "" || p.LeaseID != att.leaseID {
 				nc.attempts.Delete(p.AttemptID)
-				att.finish(InferenceEvent{Kind: "cancelled"})
+				att.finish(InferenceEvent{Kind: "error", ErrCode: "protocol_error", ErrMsg: "lease_id mismatch on inference.cancelled"})
+				return
 			}
+			nc.attempts.Delete(p.AttemptID)
+			att.finish(InferenceEvent{Kind: "cancelled"})
 		}
 
 	case "error":
@@ -1088,8 +1205,15 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 			CommandID     *string `json:"command_id"`
 		}
 		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err == nil && p.AttemptID != nil {
-			if v, ok := nc.attempts.LoadAndDelete(*p.AttemptID); ok {
+			if v, ok := nc.attempts.Load(*p.AttemptID); ok {
 				att := v.(*activeAttempt)
+				if p.LeaseID == nil || *p.LeaseID == "" || *p.LeaseID != att.leaseID {
+					nc.attempts.Delete(*p.AttemptID)
+					att.finish(InferenceEvent{Kind: "error", ErrCode: "protocol_error", ErrMsg: "lease_id mismatch on error frame"})
+					h.CancelLease(nc.nodeID, *p.AttemptID, att.leaseID, "client_cancelled")
+					return
+				}
+				nc.attempts.Delete(*p.AttemptID)
 				code, message := "node_failed", "node error"
 				if msg.Error != nil {
 					code = msg.Error.Code
@@ -1223,6 +1347,15 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 	lc.sessionID = sessionID
 	lc.accountID = accountID
 
+	if err := lc.sendEnvelope(r.Context(), "live.ready", authEnv.RequestID, map[string]any{
+		"session_id":            sessionID,
+		"account_id":            accountID,
+		"heartbeat_interval_ms": contracts.HeartbeatIntervalMS,
+	}, nil); err != nil {
+		lc.close(websocket.StatusInternalError, "live.ready failed")
+		return
+	}
+
 	h.liveMu.Lock()
 	if h.liveClients[accountID] == nil {
 		h.liveClients[accountID] = make(map[*liveClient]struct{})
@@ -1241,14 +1374,6 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 		h.liveMu.Unlock()
 		lc.close(websocket.StatusNormalClosure, "closed")
 	}()
-
-	if err := lc.sendEnvelope(r.Context(), "live.ready", authEnv.RequestID, map[string]any{
-		"session_id":            sessionID,
-		"account_id":            accountID,
-		"heartbeat_interval_ms": contracts.HeartbeatIntervalMS,
-	}, nil); err != nil {
-		return
-	}
 
 	connDeadline := now.Add(h.maxConnAge())
 	var inSeq uint32 = authEnv.Seq
@@ -1333,8 +1458,6 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 				}, &EnvelopeError{Code: "invalid_message", Message: "topics must be non-empty unique values in [nodes, usage, billing]", Retryable: false})
 				continue
 			}
-			lc.setTopics(p.Topics)
-
 			if p.LastEventID != nil && *p.LastEventID != "" {
 				var replay []store.LiveEvent
 				found := false
@@ -1349,7 +1472,8 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 							found = true
 							for _, nextMsg := range msgs[i+1:] {
 								nextEv, validNext := liveEventFromStream(nextMsg)
-								if validNext && lc.hasTopic(nextEv.Topic) {
+								_, wantTopic := seenTopics[nextEv.Topic]
+								if validNext && wantTopic {
 									replay = append(replay, nextEv)
 								}
 							}
@@ -1364,7 +1488,7 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 							if ev.EventID == *p.LastEventID {
 								found = true
 								for _, nextEv := range evs[i+1:] {
-									if lc.hasTopic(nextEv.Topic) {
+									if _, wantTopic := seenTopics[nextEv.Topic]; wantTopic {
 										replay = append(replay, nextEv)
 									}
 								}
@@ -1384,6 +1508,7 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 					}
 				}
 			}
+			lc.setTopics(p.Topics)
 		default:
 			lc.close(websocket.StatusCode(4000), "unexpected message type from client")
 			return

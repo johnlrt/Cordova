@@ -74,17 +74,18 @@ pub fn probe_total_ram_bytes() -> u64 {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("wmic")
-            .args(["ComputerSystem", "get", "TotalPhysicalMemory", "/value"])
+        if let Ok(out) = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
+            ])
             .output()
         {
             if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                for line in s.lines() {
-                    if let Some(rest) = line.trim().strip_prefix("TotalPhysicalMemory=") {
-                        if let Ok(v) = rest.trim().parse::<u64>() {
-                            return v;
-                        }
+                if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    if v > 0 {
+                        return v;
                     }
                 }
             }

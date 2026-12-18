@@ -26,7 +26,13 @@ func deriveRefundOpID(reserveOpID, requestID string) string {
 	return "refund:" + requestID + ":1"
 }
 
-func markRecoveredUsage(st store.Store, requestID, status string, zeroCharge bool) error {
+func latchRecoveryClosed(ctx context.Context, st store.Store, reason string) {
+	val := "closed:" + reason
+	_ = store.SetControl(ctx, st, "billing", val)
+	_ = store.SetControl(ctx, st, "payouts", val)
+}
+
+func markRecoveredUsage(st store.Store, requestID, status string, charged *types.Money) error {
 	now := st.Now()
 	return st.WithLock(func(tx *store.Tx) error {
 		for i := len(tx.Usage) - 1; i >= 0; i-- {
@@ -36,9 +42,9 @@ func markRecoveredUsage(st store.Store, requestID, status string, zeroCharge boo
 			}
 			if u.Status == "" || u.Status == "accepted" || u.Status == "running" || u.Status == "recovering" {
 				u.Status = status
-				if zeroCharge {
-					z := types.Money(0)
-					u.ChargedPiconero = &z
+				if charged != nil {
+					v := *charged
+					u.ChargedPiconero = &v
 				}
 				if u.FinishedAt == nil {
 					t := now
@@ -68,7 +74,18 @@ func RunStartupRecovery(ctx context.Context, st store.Store, rtr *router.Router)
 			if n.Status != "offline" && n.Status != "revoked" && n.Status != "quarantined" {
 				n.Status = "offline"
 				n.ActiveSlots = 0
+				for i := range n.Models {
+					n.Models[i].ActiveSlots = 0
+					if n.Models[i].State == "loading" {
+						n.Models[i].State = "on_disk"
+					}
+				}
 				rep.NodesFenced++
+			} else if n.Status == "quarantined" {
+				n.ActiveSlots = 0
+				for i := range n.Models {
+					n.Models[i].ActiveSlots = 0
+				}
 			}
 		}
 		return nil
@@ -79,38 +96,54 @@ func RunStartupRecovery(ctx context.Context, st store.Store, rtr *router.Router)
 	if rtr != nil && rtr.Leases() != nil {
 		for _, nodeID := range allNodeIDs {
 			if err := rtr.Leases().MarkNodeOffline(ctx, nodeID, ""); err != nil {
+				latchRecoveryClosed(ctx, st, "recovery_failure")
 				return rep, err
 			}
 		}
-		for i := 0; i < 100; i++ {
+		drained := false
+		for i := 0; i < 1000; i++ {
 			reaped, err := rtr.ReapOnce(ctx)
 			if err != nil {
+				latchRecoveryClosed(ctx, st, "recovery_failure")
 				return rep, err
 			}
 			rep.LeasesReaped += len(reaped)
 			if len(reaped) == 0 {
+				drained = true
 				break
 			}
+		}
+		if !drained {
+			latchRecoveryClosed(ctx, st, "recovery_failure")
+			return rep, errors.New("recovery failed: exceeded lease reap limit")
 		}
 	}
 
 	active, err := store.ListActiveRequests(ctx, st)
 	if err != nil {
+		latchRecoveryClosed(ctx, st, "recovery_failure")
 		return rep, err
 	}
 
+	zero := types.Money(0)
 	for _, ar := range active {
 		if ar == nil || ar.RequestID == "" {
 			continue
 		}
-		settled, err := store.HasOperation(ctx, st, "settle:"+ar.RequestID)
+		settledOp := "settle:" + ar.RequestID
+		settled, err := store.HasOperation(ctx, st, settledOp)
 		if err != nil {
-			_ = store.SetControl(ctx, st, "billing", "closed:recovery_failure")
+			latchRecoveryClosed(ctx, st, "recovery_failure")
 			return rep, err
 		}
 		if settled {
-			_ = markRecoveredUsage(st, ar.RequestID, "settled", false)
+			var chargedPtr *types.Money
+			if amt, ok, aErr := store.GetOperationAmount(ctx, st, settledOp); aErr == nil && ok {
+				chargedPtr = &amt
+			}
+			_ = markRecoveredUsage(st, ar.RequestID, "settled", chargedPtr)
 			if err := store.ClearActiveRequest(ctx, st, ar.RequestID); err != nil {
+				latchRecoveryClosed(ctx, st, "recovery_failure")
 				return rep, err
 			}
 			rep.AlreadySettled++
@@ -120,12 +153,13 @@ func RunStartupRecovery(ctx context.Context, st store.Store, rtr *router.Router)
 		refundOpID := deriveRefundOpID(ar.ReserveOpID, ar.RequestID)
 		alreadyRefunded, err := store.HasOperation(ctx, st, refundOpID)
 		if err != nil {
-			_ = store.SetControl(ctx, st, "billing", "closed:recovery_failure")
+			latchRecoveryClosed(ctx, st, "recovery_failure")
 			return rep, err
 		}
 		if alreadyRefunded {
-			_ = markRecoveredUsage(st, ar.RequestID, "refunded", true)
+			_ = markRecoveredUsage(st, ar.RequestID, "refunded", &zero)
 			if err := store.ClearActiveRequest(ctx, st, ar.RequestID); err != nil {
+				latchRecoveryClosed(ctx, st, "recovery_failure")
 				return rep, err
 			}
 			rep.OrphansRefunded++
@@ -136,13 +170,14 @@ func RunStartupRecovery(ctx context.Context, st store.Store, rtr *router.Router)
 		if ar.ReserveOpID != "" {
 			reserved, err = store.HasOperation(ctx, st, ar.ReserveOpID)
 			if err != nil {
-				_ = store.SetControl(ctx, st, "billing", "closed:recovery_failure")
+				latchRecoveryClosed(ctx, st, "recovery_failure")
 				return rep, err
 			}
 		}
 		if !reserved {
-			_ = markRecoveredUsage(st, ar.RequestID, "refunded", true)
+			_ = markRecoveredUsage(st, ar.RequestID, "refunded", &zero)
 			if err := store.ClearActiveRequest(ctx, st, ar.RequestID); err != nil {
+				latchRecoveryClosed(ctx, st, "recovery_failure")
 				return rep, err
 			}
 			rep.UnreservedCleared++
@@ -156,27 +191,33 @@ func RunStartupRecovery(ctx context.Context, st store.Store, rtr *router.Router)
 			st.Now(),
 		)
 		if errors.Is(err, ledger.ErrAlreadyTerminal) {
-			_ = markRecoveredUsage(st, ar.RequestID, "settled", false)
+			var chargedPtr *types.Money
+			if amt, ok, aErr := store.GetOperationAmount(ctx, st, settledOp); aErr == nil && ok {
+				chargedPtr = &amt
+			}
+			_ = markRecoveredUsage(st, ar.RequestID, "settled", chargedPtr)
 			if clrErr := store.ClearActiveRequest(ctx, st, ar.RequestID); clrErr != nil {
+				latchRecoveryClosed(ctx, st, "recovery_failure")
 				return rep, clrErr
 			}
 			rep.AlreadySettled++
 			continue
 		}
 		if err != nil {
-			_ = store.SetControl(ctx, st, "billing", "closed:recovery_failure")
+			latchRecoveryClosed(ctx, st, "recovery_failure")
 			return rep, err
 		}
 
-		_ = markRecoveredUsage(st, ar.RequestID, "refunded", true)
+		_ = markRecoveredUsage(st, ar.RequestID, "refunded", &zero)
 		if err := store.ClearActiveRequest(ctx, st, ar.RequestID); err != nil {
+			latchRecoveryClosed(ctx, st, "recovery_failure")
 			return rep, err
 		}
 		rep.OrphansRefunded++
 	}
 
 	if err := ledger.VerifyLedgerIntegrity(ctx, st); err != nil {
-		_ = store.SetControl(ctx, st, "billing", "closed:integrity_failure")
+		latchRecoveryClosed(ctx, st, "integrity_failure")
 		return rep, err
 	}
 

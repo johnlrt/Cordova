@@ -3,7 +3,7 @@
 use cordova_node::backend::{BackendChunk, InferenceBackend, InferenceRequest};
 use cordova_node::config::{save_config_with_keyring, NodeConfig};
 use cordova_node::ws::{run_one_session_with_options, ClientOptions, Envelope};
-use cordova_node_model_manager::{DownloadPolicy, ModelManager};
+use cordova_node_model_manager::{DownloadPolicy, ModelManager, ModelRecord};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -110,7 +110,14 @@ async fn spawn_mock_node_control_server(
             session_id: Some("sess-t".into()),
             seq: 1,
             sent_at: chrono::Utc::now().to_rfc3339(),
-            payload: serde_json::json!({"session_id": "sess-t"}),
+            payload: serde_json::json!({
+                "session_id": "sess-t",
+                "heartbeat_interval_ms": 15000,
+                "heartbeat_timeout_ms": 45000,
+                "catalog_version": "00000000-0000-4000-8000-000000000001",
+                "max_frame_bytes": 1048576,
+                "connection_expires_at": "2099-01-01T00:00:00Z"
+            }),
             error: None,
         };
         ws.send(Message::Text(serde_json::to_string(&welcome).unwrap()))
@@ -153,18 +160,22 @@ async fn test_node_ws_error_never_emits_complete_and_benchmark_and_drain() {
         v: 1,
         msg_type: "inference.start".into(),
         message_id: uuid::Uuid::new_v4().to_string(),
-        request_id: Some("req-err".into()),
+        request_id: Some("00000000-0000-4000-8000-000000000010".into()),
         session_id: Some("sess-t".into()),
         seq: 2,
         sent_at: chrono::Utc::now().to_rfc3339(),
         payload: serde_json::json!({
-            "attempt_id": "att-err",
-            "lease_id": "lease-err",
+            "attempt_id": "00000000-0000-4000-8000-000000000011",
+            "lease_id": "00000000-0000-4000-8000-000000000012",
             "model_id": "cordova-chat-small-v1",
+            "catalog_version": "00000000-0000-4000-8000-000000000001",
             "input_token_ids": [1, 2],
+            "input_tokens": 2,
             "tokenization_verified": true,
             "max_tokens": 16,
-            "parameters": {"temperature": 0.7, "top_p": 1.0, "stop": []}
+            "parameters": {"temperature": 0.7, "top_p": 1.0, "stop": [], "seed": null},
+            "deadline_at": "2099-01-01T00:00:00Z",
+            "kind": "user"
         }),
         error: None,
     };
@@ -172,12 +183,12 @@ async fn test_node_ws_error_never_emits_complete_and_benchmark_and_drain() {
         v: 1,
         msg_type: "benchmark.start".into(),
         message_id: uuid::Uuid::new_v4().to_string(),
-        request_id: Some("req-bench".into()),
+        request_id: Some("00000000-0000-4000-8000-000000000020".into()),
         session_id: Some("sess-t".into()),
         seq: 3,
         sent_at: chrono::Utc::now().to_rfc3339(),
         payload: serde_json::json!({
-            "benchmark_id": "b-1",
+            "benchmark_id": "00000000-0000-4000-8000-000000000021",
             "model_id": "cordova-chat-small-v1",
             "catalog_version": "00000000-0000-4000-8000-000000000001",
             "input_token_ids": [1, 2, 3],
@@ -185,8 +196,8 @@ async fn test_node_ws_error_never_emits_complete_and_benchmark_and_drain() {
             "seed": 42,
             "required_concurrency": 2,
             "leases": [
-                {"slot_index": 0, "lease_id": "bl-0"},
-                {"slot_index": 1, "lease_id": "bl-1"}
+                {"slot_index": 0, "lease_id": "00000000-0000-4000-8000-000000000022"},
+                {"slot_index": 1, "lease_id": "00000000-0000-4000-8000-000000000023"}
             ],
             "deadline_at": "2099-01-01T00:00:00Z"
         }),
@@ -222,7 +233,10 @@ async fn test_node_ws_error_never_emits_complete_and_benchmark_and_drain() {
         &cfg,
         bk,
         None,
-        &ClientOptions::default(),
+        &ClientOptions {
+            allow_insecure_transport: true,
+            ..Default::default()
+        },
         &mut shut_rx,
     )
     .await;
@@ -239,7 +253,10 @@ async fn test_node_ws_error_never_emits_complete_and_benchmark_and_drain() {
     // Verify error for failed attempt had code="inference_failed"
     let err_env = received
         .iter()
-        .find(|e| e.msg_type == "error" && e.request_id.as_deref() == Some("req-err"))
+        .find(|e| {
+            e.msg_type == "error"
+                && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000010")
+        })
         .expect("expected C3 error envelope on backend error");
     assert_eq!(err_env.error.as_ref().unwrap().code, "inference_failed");
 }
@@ -263,18 +280,22 @@ async fn test_node_privacy_no_sentinel_written_to_disk_or_config() {
         v: 1,
         msg_type: "inference.start".into(),
         message_id: uuid::Uuid::new_v4().to_string(),
-        request_id: Some("req-priv".into()),
+        request_id: Some("00000000-0000-4000-8000-000000000030".into()),
         session_id: Some("sess-t".into()),
         seq: 2,
         sent_at: chrono::Utc::now().to_rfc3339(),
         payload: serde_json::json!({
-            "attempt_id": "att-priv",
-            "lease_id": "lease-priv",
+            "attempt_id": "00000000-0000-4000-8000-000000000031",
+            "lease_id": "00000000-0000-4000-8000-000000000032",
             "model_id": "cordova-chat-small-v1",
+            "catalog_version": "00000000-0000-4000-8000-000000000001",
             "input_token_ids": [1, 2, 3],
+            "input_tokens": 3,
             "tokenization_verified": true,
             "max_tokens": 16,
-            "parameters": {"temperature": 0.7, "top_p": 1.0, "stop": []}
+            "parameters": {"temperature": 0.7, "top_p": 1.0, "stop": [], "seed": null},
+            "deadline_at": "2099-01-01T00:00:00Z",
+            "kind": "user"
         }),
         error: None,
     };
@@ -291,6 +312,22 @@ async fn test_node_privacy_no_sentinel_written_to_disk_or_config() {
         None,
         None,
     ));
+    mgr.seed_local_model(ModelRecord {
+        model_id: "cordova-chat-small-v1".into(),
+        state: cordova_contracts::NodeModelState::Loaded,
+        artifact_sha256: None,
+        tokenizer_sha256: None,
+        template_sha256: None,
+        rollback_sha256: None,
+        artifact_path: None,
+        size_bytes: 0,
+        active_leases: HashSet::new(),
+        max_slots: 2,
+        verified_capacity_bytes: 0,
+        quarantined: false,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await;
     let http = reqwest::Client::new();
     let (shut_tx, mut shut_rx) = tokio::sync::watch::channel(false);
 
@@ -303,7 +340,10 @@ async fn test_node_privacy_no_sentinel_written_to_disk_or_config() {
         &run_cfg,
         bk,
         Some(mgr),
-        &ClientOptions::default(),
+        &ClientOptions {
+            allow_insecure_transport: true,
+            ..Default::default()
+        },
         &mut shut_rx,
     )
     .await;
@@ -328,5 +368,436 @@ async fn test_node_privacy_no_sentinel_written_to_disk_or_config() {
         }
     }
     walk_assert_clean(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+struct ControlledSlotBackend {
+    delay: Duration,
+    cancelled_flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl InferenceBackend for ControlledSlotBackend {
+    fn models(&self) -> Vec<cordova_contracts::NodeModel> {
+        vec![cordova_contracts::NodeModel {
+            model_id: "cordova-chat-small-v1".into(),
+            state: cordova_contracts::NodeModelState::Loaded,
+            active_slots: 0,
+            max_slots: 1,
+            verified_capacity_bytes: 0,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        }]
+    }
+
+    async fn generate(
+        &self,
+        _req: InferenceRequest,
+        tx: mpsc::Sender<BackendChunk>,
+    ) -> anyhow::Result<()> {
+        let _ = tx.send(BackendChunk::Delta("ok".into())).await;
+        tokio::time::sleep(self.delay).await;
+        let _ = tx
+            .send(BackendChunk::Done {
+                finish_reason: "stop".into(),
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn generate_cancellable(
+        &self,
+        _req: InferenceRequest,
+        tx: mpsc::Sender<BackendChunk>,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let _ = tx.send(BackendChunk::Delta("start".into())).await;
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    self.cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(self.delay) => {
+                let _ = tx.send(BackendChunk::Done { finish_reason: "stop".into() }).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn make_inf_start_env(seq: u32, req_id: &str, attempt_id: &str, lease_id: &str) -> Envelope {
+    Envelope {
+        v: 1,
+        msg_type: "inference.start".into(),
+        message_id: uuid::Uuid::new_v4().to_string(),
+        request_id: Some(req_id.into()),
+        session_id: Some("sess-t".into()),
+        seq,
+        sent_at: chrono::Utc::now().to_rfc3339(),
+        payload: serde_json::json!({
+            "attempt_id": attempt_id,
+            "lease_id": lease_id,
+            "model_id": "cordova-chat-small-v1",
+            "catalog_version": "00000000-0000-4000-8000-000000000001",
+            "input_token_ids": [1, 2, 3],
+            "input_tokens": 3,
+            "tokenization_verified": true,
+            "max_tokens": 16,
+            "parameters": {"temperature": 0.7, "top_p": 1.0, "stop": [], "seed": null},
+            "deadline_at": "2099-01-01T00:00:00Z",
+            "kind": "user"
+        }),
+        error: None,
+    }
+}
+
+async fn make_mgr_with_model(dir: &std::path::Path, max_slots: u32) -> Arc<ModelManager> {
+    let model_dir = dir.join("models");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let mgr = Arc::new(ModelManager::new(
+        model_dir,
+        1024 * 1024,
+        None,
+        DownloadPolicy::default(),
+        None,
+        None,
+    ));
+    mgr.seed_local_model(ModelRecord {
+        model_id: "cordova-chat-small-v1".into(),
+        state: cordova_contracts::NodeModelState::Loaded,
+        artifact_sha256: None,
+        tokenizer_sha256: None,
+        template_sha256: None,
+        rollback_sha256: None,
+        artifact_path: None,
+        size_bytes: 0,
+        active_leases: HashSet::new(),
+        max_slots,
+        verified_capacity_bytes: 0,
+        quarantined: false,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await;
+    mgr
+}
+
+#[tokio::test]
+async fn test_ws_client_enforces_model_lease_and_strict_c3_validation() {
+    let dir = std::env::temp_dir().join(format!("cordova-lease-{}", uuid::Uuid::new_v4()));
+    let mgr = make_mgr_with_model(&dir, 1).await;
+
+    let inf1 = make_inf_start_env(
+        2,
+        "00000000-0000-4000-8000-000000000101",
+        "00000000-0000-4000-8000-000000000111",
+        "00000000-0000-4000-8000-000000000121",
+    );
+    let inf2_overflow = make_inf_start_env(
+        3,
+        "00000000-0000-4000-8000-000000000102",
+        "00000000-0000-4000-8000-000000000112",
+        "00000000-0000-4000-8000-000000000122",
+    );
+    let mut bad_extra_field = make_inf_start_env(
+        4,
+        "00000000-0000-4000-8000-000000000103",
+        "00000000-0000-4000-8000-000000000113",
+        "00000000-0000-4000-8000-000000000123",
+    );
+    bad_extra_field.payload["unexpected_extra_field"] = serde_json::json!(true);
+    let bad_uuid = make_inf_start_env(
+        5,
+        "00000000-0000-4000-8000-000000000104",
+        "not-a-uuid-v4",
+        "00000000-0000-4000-8000-000000000124",
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let frames = vec![inf1, inf2_overflow, bad_extra_field, bad_uuid];
+    let srv = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = s1.read(&mut buf).await;
+        let b1 = r#"{"nonce":"n-lease","expires_at":"2099-01-01T00:00:00Z"}"#;
+        let _ = s1
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b1.len(), b1).as_bytes())
+            .await;
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = s2.read(&mut buf).await;
+        let b2 = r#"{"access_token":"tok-lease","expires_at":"2099-01-01T00:00:00Z"}"#;
+        let _ = s2
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b2.len(), b2).as_bytes())
+            .await;
+
+        let (s3, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s3).await.unwrap();
+        let mut received = Vec::new();
+        let hello = ws.next().await.unwrap().unwrap();
+        received.push(serde_json::from_str::<Envelope>(hello.to_text().unwrap()).unwrap());
+
+        let welcome = Envelope {
+            v: 1,
+            msg_type: "welcome".into(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            request_id: None,
+            session_id: Some("sess-t".into()),
+            seq: 1,
+            sent_at: chrono::Utc::now().to_rfc3339(),
+            payload: serde_json::json!({
+                "session_id": "sess-t",
+                "heartbeat_interval_ms": 15000,
+                "heartbeat_timeout_ms": 45000,
+                "catalog_version": "00000000-0000-4000-8000-000000000001",
+                "max_frame_bytes": 1048576,
+                "connection_expires_at": "2099-01-01T00:00:00Z"
+            }),
+            error: None,
+        };
+        ws.send(Message::Text(serde_json::to_string(&welcome).unwrap()))
+            .await
+            .unwrap();
+
+        for f in frames {
+            ws.send(Message::Text(serde_json::to_string(&f).unwrap()))
+                .await
+                .unwrap();
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let has_complete = received.iter().any(|e| {
+                e.msg_type == "inference.complete"
+                    && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000101")
+            });
+            let has_e2 = received.iter().any(|e| {
+                e.msg_type == "error"
+                    && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000102")
+            });
+            let has_e3 = received.iter().any(|e| {
+                e.msg_type == "error"
+                    && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000103")
+            });
+            let has_e4 = received.iter().any(|e| {
+                e.msg_type == "error"
+                    && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000104")
+            });
+            if (has_complete && has_e2 && has_e3 && has_e4)
+                || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+                Ok(Some(Ok(msg))) => {
+                    if let Ok(txt) = msg.to_text() {
+                        if let Ok(env) = serde_json::from_str::<Envelope>(txt) {
+                            received.push(env);
+                        }
+                    } else if msg.is_close() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let _ = ws.close(None).await;
+        received
+    });
+
+    let cfg = NodeConfig {
+        server_origin: format!("http://{}", addr),
+        node_id: "node-lease".into(),
+        node_secret: "sec-lease".into(),
+        install_salt: "salt-lease".into(),
+    };
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bk = Arc::new(ControlledSlotBackend {
+        delay: Duration::from_millis(120),
+        cancelled_flag: cancelled,
+    });
+    let http = reqwest::Client::new();
+    let (_shut_tx, mut shut_rx) = tokio::sync::watch::channel(false);
+
+    let _ = run_one_session_with_options(
+        &http,
+        &cfg,
+        bk,
+        Some(mgr.clone()),
+        &ClientOptions {
+            allow_insecure_transport: true,
+            ..Default::default()
+        },
+        &mut shut_rx,
+    )
+    .await;
+    let received = srv.await.unwrap();
+
+    // Attempt 1 succeeded
+    assert!(received.iter().any(|e| {
+        e.msg_type == "inference.accepted"
+            && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000101")
+    }));
+    assert!(received.iter().any(|e| {
+        e.msg_type == "inference.complete"
+            && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000101")
+    }));
+
+    // Attempt 2 overflowed max_slots=1 -> no_capacity, never inference.accepted
+    assert!(!received.iter().any(|e| {
+        e.msg_type == "inference.accepted"
+            && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000102")
+    }));
+    let err2 = received
+        .iter()
+        .find(|e| {
+            e.msg_type == "error"
+                && e.request_id.as_deref() == Some("00000000-0000-4000-8000-000000000102")
+        })
+        .expect("expected no_capacity error for second concurrent request");
+    assert_eq!(err2.error.as_ref().unwrap().code, "no_capacity");
+
+    // Attempt 3 (unknown field) & 4 (non-UUIDv4) -> invalid_message before inference.accepted
+    for req_id in [
+        "00000000-0000-4000-8000-000000000103",
+        "00000000-0000-4000-8000-000000000104",
+    ] {
+        assert!(!received.iter().any(|e| {
+            e.msg_type == "inference.accepted" && e.request_id.as_deref() == Some(req_id)
+        }));
+        let err = received
+            .iter()
+            .find(|e| e.msg_type == "error" && e.request_id.as_deref() == Some(req_id))
+            .unwrap_or_else(|| {
+                panic!("expected invalid_message error for {req_id}; received: {received:#?}")
+            });
+        assert_eq!(err.error.as_ref().unwrap().code, "invalid_message");
+    }
+
+    // Wait briefly for Drop lease release spawn and verify active_slots == 0
+    for _ in 0..50 {
+        let models = mgr.list_node_models().await;
+        if models.iter().all(|m| m.active_slots == 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let models = mgr.list_node_models().await;
+    assert_eq!(models[0].active_slots, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn test_ws_client_disconnect_cancels_active_task_and_releases_leases() {
+    let dir = std::env::temp_dir().join(format!("cordova-disc-{}", uuid::Uuid::new_v4()));
+    let mgr = make_mgr_with_model(&dir, 1).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = s1.read(&mut buf).await;
+        let b1 = r#"{"nonce":"n-disc","expires_at":"2099-01-01T00:00:00Z"}"#;
+        let _ = s1
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b1.len(), b1).as_bytes())
+            .await;
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = s2.read(&mut buf).await;
+        let b2 = r#"{"access_token":"tok-disc","expires_at":"2099-01-01T00:00:00Z"}"#;
+        let _ = s2
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b2.len(), b2).as_bytes())
+            .await;
+
+        let (s3, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s3).await.unwrap();
+        let _ = ws.next().await;
+        let welcome = Envelope {
+            v: 1,
+            msg_type: "welcome".into(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            request_id: None,
+            session_id: Some("sess-t".into()),
+            seq: 1,
+            sent_at: chrono::Utc::now().to_rfc3339(),
+            payload: serde_json::json!({
+                "session_id": "sess-t",
+                "heartbeat_interval_ms": 15000,
+                "heartbeat_timeout_ms": 45000,
+                "catalog_version": "00000000-0000-4000-8000-000000000001",
+                "max_frame_bytes": 1048576,
+                "connection_expires_at": "2099-01-01T00:00:00Z"
+            }),
+            error: None,
+        };
+        ws.send(Message::Text(serde_json::to_string(&welcome).unwrap()))
+            .await
+            .unwrap();
+
+        let slow_inf = make_inf_start_env(
+            2,
+            "00000000-0000-4000-8000-000000000201",
+            "00000000-0000-4000-8000-000000000211",
+            "00000000-0000-4000-8000-000000000221",
+        );
+        ws.send(Message::Text(serde_json::to_string(&slow_inf).unwrap()))
+            .await
+            .unwrap();
+
+        // Wait for inference.accepted, then abruptly close WS
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        {
+            if let Ok(txt) = msg.to_text() {
+                if txt.contains("inference.accepted") {
+                    break;
+                }
+            }
+        }
+        let _ = ws.close(None).await;
+    });
+
+    let cfg = NodeConfig {
+        server_origin: format!("http://{}", addr),
+        node_id: "node-disc".into(),
+        node_secret: "sec-disc".into(),
+        install_salt: "salt-disc".into(),
+    };
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bk = Arc::new(ControlledSlotBackend {
+        delay: Duration::from_secs(10),
+        cancelled_flag: cancelled.clone(),
+    });
+    let http = reqwest::Client::new();
+    let (_shut_tx, mut shut_rx) = tokio::sync::watch::channel(false);
+
+    let _ = run_one_session_with_options(
+        &http,
+        &cfg,
+        bk,
+        Some(mgr.clone()),
+        &ClientOptions {
+            allow_insecure_transport: true,
+            ..Default::default()
+        },
+        &mut shut_rx,
+    )
+    .await;
+    srv.await.unwrap();
+
+    assert!(
+        cancelled.load(std::sync::atomic::Ordering::SeqCst),
+        "disconnect must cancel active inference task instead of letting it run 10s"
+    );
+    for _ in 0..50 {
+        let models = mgr.list_node_models().await;
+        if models.iter().all(|m| m.active_slots == 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let models = mgr.list_node_models().await;
+    assert_eq!(models[0].active_slots, 0);
     let _ = std::fs::remove_dir_all(dir);
 }

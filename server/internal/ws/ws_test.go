@@ -3,13 +3,19 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
+	"github.com/johnlrt/deliciouscow/server/internal/types"
 )
 
 func TestActiveAttemptBackpressureNeverDropsTerminalComplete(t *testing.T) {
@@ -131,5 +137,348 @@ func TestLeaseIDChunkIndexAndStrictJSONValidation(t *testing.T) {
 	ev3 := <-att3.ch
 	if ev3.Kind == "complete" {
 		t.Fatalf("unknown-field inference.complete must not emit complete event")
+	}
+}
+
+func TestWSHardeningModelStateBenchmarkAndAttemptGuards(t *testing.T) {
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now().UTC()
+	cat := tokenizer.DefaultCatalog()
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", CreatedAt: now}
+		rankQ := 0
+		tx.Nodes["n-1"] = &store.NodeRecord{
+			ID: "n-1", OwnerAccountID: "o1", Status: "online", CreatedAt: now,
+			LastSeenAt: &now, LastBenchmarkAt: &now,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "on_disk", MaxSlots: 1}},
+		}
+		tx.Nodes["n-q"] = &store.NodeRecord{
+			ID: "n-q", OwnerAccountID: "o1", Status: "quarantined", Rank: &rankQ, CreatedAt: now,
+			LastSeenAt: &now, LastBenchmarkAt: &now,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}},
+		}
+		return nil
+	})
+	hub := NewHub(st, authCfg, cat)
+	hub.SetTokenizer(tokenizer.SimpleEstimator{})
+
+	// 1. Concurrent SetCatalogVersion must be safe alongside CandidateNodesForModel.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			hub.SetCatalogVersion(uuid.NewString())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = hub.CandidateNodesForModel(cat[0].ID)
+		}
+	}()
+	wg.Wait()
+
+	nc := &nodeConn{
+		nodeID:    "n-1",
+		ownerID:   "o1",
+		sessionID: uuid.NewString(),
+		closed:    make(chan struct{}),
+	}
+
+	// 2. Quarantined / rank-0 nodes must be excluded from CandidateNodesForModel & ModelAvailability.
+	nq := &nodeConn{nodeID: "n-q", ownerID: "o1", sessionID: uuid.NewString(), closed: make(chan struct{})}
+	hub.nodesMu.Lock()
+	hub.nodes["n-q"] = nq
+	hub.nodesMu.Unlock()
+	if cands := hub.CandidateNodesForModel(cat[0].ID); len(cands) != 0 {
+		t.Fatalf("expected quarantined node excluded from candidates, got %v", cands)
+	}
+	if avail := hub.ModelAvailability(cat[0].ID); avail != "unavailable" {
+		t.Fatalf("expected unavailable for quarantined-only node, got %q", avail)
+	}
+
+	// 3. Duplicate inference.accepted is suppressed; empty lease_id on cancelled/error is rejected.
+	att := newActiveAttempt("req-dup", "att-dup", "lease-dup")
+	nc.attempts.Store("att-dup", att)
+	hub.handleNodeMessage(nc, &Envelope{
+		V: 1, Type: "inference.accepted",
+		Payload: json.RawMessage(`{"attempt_id":"att-dup","lease_id":"lease-dup"}`),
+	})
+	hub.handleNodeMessage(nc, &Envelope{
+		V: 1, Type: "inference.accepted",
+		Payload: json.RawMessage(`{"attempt_id":"att-dup","lease_id":"lease-dup"}`),
+	})
+	hub.handleNodeMessage(nc, &Envelope{
+		V: 1, Type: "inference.cancelled",
+		Payload: json.RawMessage(`{"attempt_id":"att-dup","lease_id":""}`),
+	})
+	evFirst := <-att.ch
+	evSecond := <-att.ch
+	if evFirst.Kind != "accepted" || evSecond.Kind != "error" || evSecond.ErrCode != "protocol_error" {
+		t.Fatalf("expected accepted then protocol_error on empty lease cancel, got %+v then %+v", evFirst, evSecond)
+	}
+
+	// 4. model.state rejects unknown catalog model and preserves calibrated MaxSlots.
+	hub.handleControlMessage(nc, &Envelope{
+		V: 1, Type: "model.state",
+		Payload: json.RawMessage(`{"model_id":"evil-unlisted-model","state":"loaded","artifact_sha256":null,"active_slots":0,"max_slots":64,"reason_code":null}`),
+	})
+	pValid, _ := json.Marshal(map[string]any{
+		"model_id": cat[0].ID, "state": "loaded", "artifact_sha256": nil, "active_slots": 99, "max_slots": 99, "reason_code": nil,
+	})
+	hub.handleControlMessage(nc, &Envelope{V: 1, Type: "model.state", Payload: pValid})
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		rec := tx.Nodes["n-1"]
+		if len(rec.Models) != 1 || rec.Models[0].MaxSlots != 1 || rec.Models[0].ActiveSlots != 0 {
+			t.Fatalf("model.state must not add unknown model or inflate MaxSlots/ActiveSlots: %+v", rec.Models)
+		}
+		return nil
+	})
+
+	// 5. benchmark.result deduplicates repeated slot_index (cannot pass 2-slot bench with repeated slot 0).
+	benchID := uuid.NewString()
+	bench := &activeBenchmark{
+		benchmarkID:         benchID,
+		modelID:             cat[0].ID,
+		catalogVersion:      hub.catalogVersion(),
+		requiredConcurrency: 2,
+		leaseIDs:            map[int]string{0: "l0", 1: "l1"},
+		startedAt:           now.Add(-time.Second),
+		slotChunks:          map[int]int{},
+		slotInvalid:         map[int]bool{},
+		slotText:            map[int]*strings.Builder{},
+	}
+	nc.benchmarks.Store(benchID, bench)
+	hub.handleControlMessage(nc, &Envelope{
+		V: 1, Type: "benchmark.delta",
+		Payload: json.RawMessage(`{"benchmark_id":"` + benchID + `","slot_index":0,"lease_id":"l0","chunk_index":0,"text":"hello benchmark world"}`),
+	})
+	// Out-of-order chunk_index=2 (skipping 0) on slot 1 invalidates slot 1.
+	hub.handleControlMessage(nc, &Envelope{
+		V: 1, Type: "benchmark.delta",
+		Payload: json.RawMessage(`{"benchmark_id":"` + benchID + `","slot_index":1,"lease_id":"l1","chunk_index":2,"text":"bad"}`),
+	})
+	resPayload, _ := json.Marshal(map[string]any{
+		"benchmark_id": benchID,
+		"slots": []map[string]any{
+			{"slot_index": 0, "lease_id": "l0", "claimed_output_tokens": 50, "finish_reason": "stop"},
+			{"slot_index": 0, "lease_id": "l0", "claimed_output_tokens": 50, "finish_reason": "stop"},
+		},
+		"reported_peak_vram_bytes": 16_000_000_000,
+		"completed_slots":          2,
+	})
+	hub.handleControlMessage(nc, &Envelope{V: 1, Type: "benchmark.result", Payload: resPayload})
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if tx.Nodes["n-1"].Models[0].MaxSlots != 1 {
+			t.Fatalf("duplicate slot_index benchmark must not raise calibrated MaxSlots: %+v", tx.Nodes["n-1"].Models[0])
+		}
+		return nil
+	})
+}
+
+func TestServeNodeWSWelcomeFailureCleansGhostAndLiveOrder(t *testing.T) {
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now().UTC()
+	cat := tokenizer.DefaultCatalog()
+	accID := uuid.NewString()
+	sessID := uuid.NewString()
+	nodeID := uuid.NewString()
+	ticket := strings.Repeat("t", 48)
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts[accID] = &store.Account{ID: accID, Username: "u1", CreatedAt: now}
+		tx.Sessions["s1"] = &store.Session{ID: sessID, AccountID: accID, ExpiresAt: now.Add(time.Hour), AbsExpiry: now.Add(2 * time.Hour), CreatedAt: now}
+		tx.LiveTickets[auth.SHA256Hex(ticket)] = &store.LiveTicket{TokenHash: auth.SHA256Hex(ticket), AccountID: accID, SessionID: sessID, ExpiresAt: now.Add(time.Minute)}
+		tx.Nodes[nodeID] = &store.NodeRecord{ID: nodeID, OwnerAccountID: accID, Status: "offline", SecretVersion: 1, CreatedAt: now}
+		return nil
+	})
+	hub := NewHub(st, authCfg, cat)
+
+	// 1. Live WS: live.ready must arrive before any live.event pushed concurrently.
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.ServeLiveWSWithSession(w, r, sessID, accID, r.Host)
+	}))
+	defer liveSrv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lc, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(liveSrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial live: %v", err)
+	}
+	defer lc.Close(websocket.StatusNormalClosure, "")
+	ab, _ := json.Marshal(Envelope{
+		V: 1, Type: "live.auth", MessageID: uuid.NewString(), Seq: 1,
+		SentAt: now.Format(time.RFC3339), Payload: json.RawMessage(`{"ticket":"` + ticket + `"}`),
+	})
+	if err := lc.Write(ctx, websocket.MessageText, ab); err != nil {
+		t.Fatal(err)
+	}
+	_, rawReady, err := lc.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readyEnv Envelope
+	if err := json.Unmarshal(rawReady, &readyEnv); err != nil || readyEnv.Type != "live.ready" || readyEnv.Seq != 1 {
+		t.Fatalf("expected live.ready with seq=1, got %s", string(rawReady))
+	}
+
+	// 2. Node WS closing immediately after hello cleans up h.nodes and sets node offline.
+	nodeSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+	defer nodeSrv.Close()
+	tok, _, _ := authCfg.MintNodeJWT(nodeID, 1, uuid.NewString(), now)
+	nc, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(nodeSrv.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
+	})
+	if err != nil {
+		t.Fatalf("dial node: %v", err)
+	}
+	hp, _ := json.Marshal(map[string]any{
+		"node_id": nodeID, "node_version": "0.2.0", "protocol_versions": []int{1},
+		"hardware":  types.Hardware{Platform: "linux", Arch: "x86_64", Backend: "cpu", RAMBytes: 1 << 30},
+		"hwid_hash": strings.Repeat("a", 64),
+	})
+	hb, _ := json.Marshal(Envelope{V: 1, Type: "hello", MessageID: uuid.NewString(), Seq: 1, SentAt: now.Format(time.RFC3339), Payload: hp})
+	if err := nc.Write(ctx, websocket.MessageText, hb); err != nil {
+		t.Fatal(err)
+	}
+	_ = nc.CloseNow()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if hub.ConnectedCount() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if hub.ConnectedCount() != 0 {
+		t.Fatalf("expected disconnected/welcome-failed node cleaned up from hub, count=%d", hub.ConnectedCount())
+	}
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if tx.Nodes[nodeID].Status != "offline" {
+			t.Fatalf("expected disconnected node status offline, got %q", tx.Nodes[nodeID].Status)
+		}
+		return nil
+	})
+}
+
+func TestStartAttemptAndBenchmarkNormalizeNilSlicesToEmptyJSONArrays(t *testing.T) {
+	st, err := store.NewMemoryStore("", time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now().UTC()
+	cat := tokenizer.DefaultCatalog()
+	accID := uuid.NewString()
+	nodeID := uuid.NewString()
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts[accID] = &store.Account{ID: accID, Username: "u1", CreatedAt: now}
+		tx.Nodes[nodeID] = &store.NodeRecord{ID: nodeID, OwnerAccountID: accID, Status: "offline", SecretVersion: 1, CreatedAt: now}
+		return nil
+	})
+	hub := NewHub(st, authCfg, cat)
+	nodeSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+	defer nodeSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tok, _, _ := authCfg.MintNodeJWT(nodeID, 1, uuid.NewString(), now)
+	nc, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(nodeSrv.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
+	})
+	if err != nil {
+		t.Fatalf("dial node: %v", err)
+	}
+	defer nc.Close(websocket.StatusNormalClosure, "")
+
+	hp, _ := json.Marshal(map[string]any{
+		"node_id": nodeID, "node_version": "0.2.0", "protocol_versions": []int{1},
+		"hardware":  types.Hardware{Platform: "linux", Arch: "x86_64", Backend: "cpu", RAMBytes: 1 << 30},
+		"hwid_hash": strings.Repeat("b", 64),
+	})
+	hb, _ := json.Marshal(Envelope{V: 1, Type: "hello", MessageID: uuid.NewString(), Seq: 1, SentAt: now.Format(time.RFC3339), Payload: hp})
+	if err := nc.Write(ctx, websocket.MessageText, hb); err != nil {
+		t.Fatal(err)
+	}
+	_, rawWelcome, err := nc.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wel Envelope
+	if err := json.Unmarshal(rawWelcome, &wel); err != nil || wel.Type != "welcome" {
+		t.Fatalf("expected welcome, got %s", string(rawWelcome))
+	}
+
+	if _, _, err := hub.StartAttempt(ctx, nodeID, InferenceStartReq{
+		RequestID:     uuid.NewString(),
+		AttemptID:     uuid.NewString(),
+		LeaseID:       uuid.NewString(),
+		ModelID:       cat[0].ID,
+		InputTokenIDs: nil,
+		Stop:          nil,
+		MaxTokens:     16,
+		Temperature:   0.7,
+		TopP:          1.0,
+		DeadlineAt:    now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("StartAttempt: %v", err)
+	}
+	_, rawStart, err := nc.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startEnv Envelope
+	if err := json.Unmarshal(rawStart, &startEnv); err != nil || startEnv.Type != "inference.start" {
+		t.Fatalf("expected inference.start, got %s", string(rawStart))
+	}
+	var sp map[string]json.RawMessage
+	if err := json.Unmarshal(startEnv.Payload, &sp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(sp["input_token_ids"])) != "[]" {
+		t.Fatalf("expected input_token_ids=[], got %s", string(sp["input_token_ids"]))
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal(sp["parameters"], &params); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(params["stop"])) != "[]" {
+		t.Fatalf("expected parameters.stop=[], got %s", string(params["stop"]))
+	}
+
+	if _, err := hub.StartBenchmark(ctx, nodeID, cat[0].ID, nil, 1, 42, now.Add(time.Minute)); err != nil {
+		t.Fatalf("StartBenchmark: %v", err)
+	}
+	_, rawBench, err := nc.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var benchEnv Envelope
+	if err := json.Unmarshal(rawBench, &benchEnv); err != nil || benchEnv.Type != "benchmark.start" {
+		t.Fatalf("expected benchmark.start, got %s", string(rawBench))
+	}
+	var bp map[string]json.RawMessage
+	if err := json.Unmarshal(benchEnv.Payload, &bp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(bp["input_token_ids"])) != "[]" {
+		t.Fatalf("expected benchmark input_token_ids=[], got %s", string(bp["input_token_ids"]))
 	}
 }

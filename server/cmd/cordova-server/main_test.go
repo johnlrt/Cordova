@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -140,5 +141,28 @@ func TestDevCatalogContainsDeepSeek(t *testing.T) {
 		if !seen[want] {
 			t.Fatalf("DevCatalog missing %q", want)
 		}
+	}
+}
+
+func TestNoAutoInteractiveWizardAndEOFFailsClosed(t *testing.T) {
+	if shouldRunInteractiveWizard(false, true) {
+		t.Fatal("interactive wizard must never auto-trigger without explicit --interactive")
+	}
+	if shouldRunInteractiveWizard(true, false) {
+		t.Fatal("interactive wizard must require a TTY")
+	}
+	if !shouldRunInteractiveWizard(true, true) {
+		t.Fatal("expected explicit --interactive with TTY to enable wizard")
+	}
+	if err := validateStartupConfig(startupConfig{CatalogVersion: defaultCatalogVersion}); err == nil {
+		t.Fatal("empty startup config without DEV_MODE=1 must fail closed")
+	}
+
+	tmpDir := t.TempDir()
+	if _, err := runInteractiveServerWizardWithReader(bufio.NewReader(strings.NewReader("")), tmpDir); err == nil {
+		t.Fatal("expected interactive wizard to fail closed on EOF")
+	}
+	if _, statErr := os.Stat(filepath.Join(tmpDir, ".dev-keys.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("EOF wizard failure must not create .dev-keys.json, statErr=%v", statErr)
 	}
 }

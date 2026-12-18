@@ -25,6 +25,8 @@ pub enum ProtocolError {
     UnsupportedVersion(u8),
     #[error("invalid or non-monotonic seq (got {got}, expected {expected})")]
     BadSequence { got: u32, expected: u32 },
+    #[error("sequence number exhausted")]
+    SequenceOverflow,
     #[error("stale or missing session_id")]
     StaleSession,
     #[error("unknown or disallowed message type: {0}")]
@@ -99,8 +101,11 @@ pub fn parse_and_validate_frame(
     if raw.len() > MAX_FRAME_BYTES {
         return Err(ProtocolError::OversizeFrame(raw.len()));
     }
-    if let Err(ContractError::DuplicateJsonKey(k)) = reject_duplicate_json_keys(raw) {
-        return Err(ProtocolError::DuplicateKey(k));
+    if let Err(err) = reject_duplicate_json_keys(raw) {
+        return match err {
+            ContractError::DuplicateJsonKey(k) => Err(ProtocolError::DuplicateKey(k)),
+            other => Err(ProtocolError::MalformedJson(other.to_string())),
+        };
     }
     let env: Envelope =
         serde_json::from_str(raw).map_err(|e| ProtocolError::MalformedJson(e.to_string()))?;
@@ -115,7 +120,9 @@ pub fn parse_and_validate_frame(
             "payload must be a JSON object".into(),
         ));
     }
-    let expected_seq = last_in_seq.saturating_add(1);
+    let Some(expected_seq) = last_in_seq.checked_add(1) else {
+        return Err(ProtocolError::SequenceOverflow);
+    };
     if env.seq != expected_seq {
         return Err(ProtocolError::BadSequence {
             got: env.seq,
@@ -137,18 +144,43 @@ pub fn validate_delta_text(text: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+pub fn decode_payload<T: serde::de::DeserializeOwned>(payload: &Value) -> Result<T, ProtocolError> {
+    serde_json::from_value(payload.clone()).map_err(|e| ProtocolError::MalformedJson(e.to_string()))
+}
+
 pub fn sanitize_error_message(raw: &str) -> String {
-    // Strip paths/multiline internals cleanly and cap length for public/C3 error envelopes.
-    let single = raw.lines().next().unwrap_or("internal node error").trim();
-    let mut out = String::new();
-    for ch in single.chars().take(240) {
-        out.push(ch);
+    let low = raw.to_ascii_lowercase();
+    if low.contains("quarantined") {
+        return "local model quarantined pending reload after slot cleanup failure".to_string();
     }
-    if out.is_empty() {
-        "internal node error".to_string()
-    } else {
-        out
+    if low.contains("unverified") || low.contains("synthetic") {
+        return "server tokenization is unverified".to_string();
     }
+    if low.contains("unreachable") {
+        return "inference backend unreachable".to_string();
+    }
+    if low.contains("slot cleanup") || low.contains("slot erase") {
+        return "slot cleanup failed".to_string();
+    }
+    if low.contains("output limit") || low.contains("oversize") || low.contains("exceeded") {
+        return "inference output limit exceeded".to_string();
+    }
+    if low.contains("timeout") || low.contains("deadline") {
+        return "inference timeout".to_string();
+    }
+    if low.contains("draining") || low.contains("no spare slot") || low.contains("capacity") {
+        return "node has no spare capacity".to_string();
+    }
+    if low.contains("catalog_mismatch") || low.contains("catalog version") {
+        return "catalog version mismatch".to_string();
+    }
+    if low.contains("model") && (low.contains("unknown") || low.contains("not loaded")) {
+        return "model unavailable".to_string();
+    }
+    if low.contains("duplicate") || low.contains("malformed") || low.contains("invalid") {
+        return "invalid protocol or backend payload".to_string();
+    }
+    "internal node error".to_string()
 }
 
 #[cfg(test)]
@@ -229,5 +261,20 @@ mod tests {
         for s in samples {
             assert!(parse_and_validate_frame(s, None, 0).is_err());
         }
+    }
+
+    #[test]
+    fn test_seq_overflow_and_error_sanitization_allowlist() {
+        let frame = mk_frame("heartbeat.ack", u32::MAX, Some("s1"), serde_json::json!({}));
+        assert!(matches!(
+            parse_and_validate_frame(&frame, Some("s1"), u32::MAX),
+            Err(ProtocolError::SequenceOverflow)
+        ));
+        let sanitized = sanitize_error_message(
+            "http://127.0.0.1:8081 secret=/tmp/key data: secret prompt leak",
+        );
+        assert_eq!(sanitized, "internal node error");
+        assert!(!sanitized.contains("127.0.0.1"));
+        assert!(!sanitized.contains("secret"));
     }
 }

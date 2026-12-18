@@ -2,16 +2,24 @@ services:
   server:
     environment:
       DEV_MODE: "1"
+      DEV_PASSTHROUGH_MESSAGES: "1"
       DEV_INSECURE_COOKIES: "0"
+
+  tokenizer:
+    environment:
+      DEV_MODE: "1"
 
   mock-node:
     build:
       context: ..
       dockerfile: infra/Dockerfile.node
     command: ["run", "--backend", "mock", "--model", "cordova-chat-small-v1"]
+    environment:
+      CORDOVA_DEV_INSECURE_TRANSPORT: "1"
+      CORDOVA_DEV_ALLOW_UNVERIFIED_PROMPT: "1"
     profiles: ["mock-node"]
     volumes:
-      - mock_node_data:/root/.config/cordova-node
+      - mock_node_data:/home/cordova/.config/cordova-node
     depends_on:
       server:
         condition: service_healthy

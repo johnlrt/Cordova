@@ -228,7 +228,14 @@
 							<td class="num">{formatXMR(k.daily_spend_cap_piconero)}</td>
 							<td>{k.last_used_at ? formatUTC(k.last_used_at) : 'Never used.'}</td>
 							<td>
-								<button type="button" class="del" onclick={() => (revokeTarget = k)}>
+								<button
+									type="button"
+									class="del"
+									onclick={(e) => {
+										e.currentTarget.focus();
+										revokeTarget = k;
+									}}
+								>
 									Revoke
 								</button>
 							</td>

@@ -45,6 +45,7 @@ services:
     read_only: true
     tmpfs:
       - /var/cache/nginx:mode=1777
+      - /var/lib/nginx/tmp:mode=1777
       - /var/run:mode=1777
       - /tmp:mode=1777
     cap_drop:
@@ -72,6 +73,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -88,10 +90,15 @@ services:
       KAFKA_BROKERS: "kafka:9092"
       TOKENIZER_URL: "http://tokenizer:8090"
       TOKENIZER_SECRET: "${TOKENIZER_SECRET:-}"
+      TOKENIZER_SECRET_FILE: "${TOKENIZER_SECRET_FILE:-}"
       CATALOG_VERSION: "${CATALOG_VERSION:-00000000-0000-4000-8000-000000000001}"
       TOKENIZER_MODEL_PINS_FILE: "${TOKENIZER_MODEL_PINS_FILE:-}"
       API_KEY_PEPPER: "${API_KEY_PEPPER:-}"
+      API_KEY_PEPPER_FILE: "${API_KEY_PEPPER_FILE:-}"
       NODE_SECRET_MASTER_KEY: "${NODE_SECRET_MASTER_KEY:-}"
+      NODE_SECRET_MASTER_KEY_FILE: "${NODE_SECRET_MASTER_KEY_FILE:-}"
+      NODE_JWT_PRIVATE_KEY_FILE: "${NODE_JWT_PRIVATE_KEY_FILE:-}"
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-}"
       MONERO_NETWORK: "${MONERO_NETWORK:-stagenet}"
       DEV_MODE: "${DEV_MODE:-0}"
       DEV_INSECURE_COOKIES: "${DEV_INSECURE_COOKIES:-0}"
@@ -124,6 +131,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -137,6 +145,7 @@ services:
     environment:
       ADDR: ":8090"
       TOKENIZER_SECRET: "${TOKENIZER_SECRET:-}"
+      TOKENIZER_SECRET_FILE: "${TOKENIZER_SECRET_FILE:-}"
       CATALOG_VERSION: "00000000-0000-4000-8000-000000000001"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/healthz >/dev/null || exit 1"]
@@ -154,6 +163,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -170,8 +180,13 @@ services:
       MONERO_WALLET_RPC: "http://monero-wallet-rpc:18082"
       MONERO_WALLET_RPC_USER: "${MONERO_WALLET_RPC_USER:-cordova}"
       MONERO_WALLET_RPC_PASS: "${MONERO_WALLET_RPC_PASS:-}"
+      MONERO_WALLET_RPC_PASS_FILE: "${MONERO_WALLET_RPC_PASS_FILE:-}"
+      PAYMENTS_METADATA_KEY_ID: "${PAYMENTS_METADATA_KEY_ID:-}"
       PAYMENTS_METADATA_KEY_HEX: "${PAYMENTS_METADATA_KEY_HEX:-}"
-      PAYMENTS_LOCK_FILE: "/tmp/cordova-payments.lock"
+      PAYMENTS_METADATA_KEY_FILE: "${PAYMENTS_METADATA_KEY_FILE:-}"
+      PAYMENTS_LOCK_FILE: "${PAYMENTS_LOCK_FILE:-/tmp/cordova-payments.lock}"
+      COLD_ATTESTATION_FILE: "${COLD_ATTESTATION_FILE:-}"
+      COLD_ATTESTATION_PUBKEY_HEX: "${COLD_ATTESTATION_PUBKEY_HEX:-}"
       MONERO_NETWORK: "${MONERO_NETWORK:-stagenet}"
     depends_on:
       redis:
@@ -196,6 +211,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -231,6 +247,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -266,6 +283,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -300,6 +318,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -326,6 +345,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -378,12 +398,13 @@ services:
       - "--rpc-bind-ip=0.0.0.0"
       - "--rpc-bind-port=18082"
       - "--confirm-external-bind"
-      - "--rpc-login=${MONERO_WALLET_RPC_USER:-cordova}:${MONERO_WALLET_RPC_PASS:-}"
+      - "--config-file=/run/secrets/monero-wallet-rpc.conf"
       - "--wallet-dir=/wallet"
     depends_on:
       - monerod
     volumes:
       - monero_wallet:/wallet
+      - ${CORDOVA_SECRETS_DIR:-../.local/secrets}:/run/secrets:ro
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 18082 || exit 1"]
       interval: 10s
@@ -429,6 +450,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -456,6 +478,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
       - /alertmanager:mode=1777
     cap_drop:
       - ALL
@@ -485,6 +508,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:mode=1777
+      - /var/run/cordova:mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -495,6 +519,18 @@ services:
           cpus: "0.5"
           memory: 256M
     entrypoint: ["/bin/bash", "/opt/cordova/backup/snapshot.sh", "/backups"]
+    environment:
+      REDIS_ADDR: "redis:6379"
+      REDIS_PREFIX: "cv:v1:"
+      REDIS_USERNAME: "${REDIS_USERNAME_BACKUP:-}"
+      REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_BACKUP_FILE:-}"
+      WALLET_DIR: "/mnt/wallet"
+      MONERO_WALLET_RPC: "${MONERO_WALLET_RPC:-http://monero-wallet-rpc:18082}"
+      MONERO_WALLET_RPC_USER: "${MONERO_WALLET_RPC_USER:-cordova}"
+      MONERO_WALLET_RPC_PASS_FILE: "${MONERO_WALLET_RPC_PASS_FILE:-}"
+      RESTIC_REPOSITORY: "${RESTIC_REPOSITORY:-}"
+      RESTIC_PASSWORD_FILE: "${RESTIC_PASSWORD_FILE:-}"
+      BACKUP_PASSPHRASE_FILE: "${BACKUP_PASSPHRASE_FILE:-}"
     volumes:
       - ./backup:/opt/cordova/backup:ro
       - redis_data:/mnt/redis:ro

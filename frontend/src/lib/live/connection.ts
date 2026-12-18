@@ -19,6 +19,7 @@ export interface LiveConnectionOptions {
 	onResync: (reason: string) => void;
 	onPollFallback?: () => void;
 	onStateChange?: (state: LiveConnectionState) => void;
+	onUnauthorized?: () => void;
 	heartbeatMs?: number;
 	pongTimeoutMs?: number;
 	pollIntervalMs?: number;
@@ -250,7 +251,7 @@ export class LiveConnection {
 
 			if (frame.type === 'live.ready') {
 				const readyPayload = frame.payload as { session_id: string };
-				if (frame.session_id && frame.session_id !== readyPayload.session_id) {
+				if (!frame.session_id || frame.session_id !== readyPayload.session_id) {
 					this.handleProtocolError();
 					return;
 				}
@@ -309,14 +310,20 @@ export class LiveConnection {
 				const errObj = frame.error;
 				if (errObj && !errObj.retryable && errObj.code === 'unauthenticated') {
 					this.stop();
+					this.opts.onUnauthorized?.();
 					return;
 				}
 				this.handleProtocolError();
 			}
 		};
 
-		ws.onclose = () => {
+		ws.onclose = (ev) => {
 			if (this.socket !== ws) return;
+			if (ev.code === 4001) {
+				this.stop();
+				this.opts.onUnauthorized?.();
+				return;
+			}
 			this.socket = null;
 			this.sessionId = null;
 			if (this.pingTimer) {

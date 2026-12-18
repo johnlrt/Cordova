@@ -2,6 +2,7 @@ package limits_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -313,5 +314,40 @@ func TestTOTPNodeAuthAndAtomicAttemptLimits(t *testing.T) {
 		if err := lim.CheckNodeAuthRate(ctx, "node-chal", "src-n2", "node-1"); err != limits.ErrRateLimited {
 			t.Fatalf("store[%d] expected node challenge rate limit at 21, got %v", idx, err)
 		}
+
+		// Atomic dual-key guarantee: blocked first key must NOT consume second key's budget.
+		if err := lim.CheckAuthAttemptRate(ctx, "src-a", "usr-untouched"); err != limits.ErrRateLimited {
+			t.Fatalf("store[%d] expected src-a limited: %v", idx, err)
+		}
+		if err := lim.CheckAuthAttemptRate(ctx, "src-clean", "usr-untouched"); err != nil {
+			t.Fatalf("store[%d] expected usr-untouched budget intact after failed dual check: %v", idx, err)
+		}
+
+		// Enrollment token poll rate limit
+		for i := 0; i < 30; i++ {
+			if err := lim.CheckEnrollmentTokenRate(ctx, fmt.Sprintf("src-ep-%d", i%3), "dc-hash-1"); err != nil {
+				t.Fatalf("store[%d] enrollment token poll %d: %v", idx, i, err)
+			}
+		}
+		if err := lim.CheckEnrollmentTokenRate(ctx, "src-ep-fresh", "dc-hash-1"); err != limits.ErrRateLimited {
+			t.Fatalf("store[%d] expected enrollment token poll limit at 31, got %v", idx, err)
+		}
+	}
+}
+
+func TestIsTrustedProxyRequest(t *testing.T) {
+	t.Cleanup(func() { limits.SetTrustedProxies(nil) })
+	limits.SetTrustedProxies(limits.ParseTrustedProxies("172.16.0.0/12"))
+
+	untrusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	untrusted.RemoteAddr = "198.51.100.2:443"
+	if limits.IsTrustedProxyRequest(untrusted) {
+		t.Fatal("expected untrusted peer rejected")
+	}
+
+	trusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	trusted.RemoteAddr = "172.20.0.5:8080"
+	if !limits.IsTrustedProxyRequest(trusted) {
+		t.Fatal("expected trusted proxy peer accepted")
 	}
 }

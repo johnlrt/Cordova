@@ -104,12 +104,9 @@ function Initialize-DevEnv {
             }
         }
         else {
-            & docker run --rm -v "${certsDir}:/certs" alpine/openssl `
-                req -x509 -newkey rsa:2048 -nodes -days 365 `
-                -keyout /certs/server.key -out /certs/server.crt `
-                -subj "/CN=localhost" `
-                -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" *> $null
-            if ($LASTEXITCODE -ne 0) { throw "alpine/openssl container failed to generate dev certs" }
+            & docker run --rm -v "${certsDir}:/certs" alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e `
+                sh -c "apk add --no-cache openssl >/dev/null && openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout /certs/server.key -out /certs/server.crt -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'" *> $null
+            if ($LASTEXITCODE -ne 0) { throw "alpine openssl container failed to generate dev certs" }
         }
         Write-Host "Generated self-signed dev certs in .local/certs/"
     }
@@ -121,6 +118,7 @@ function Initialize-DevEnv {
     if (-not (Test-Path -LiteralPath $envPath)) {
         $lines = @(
             "# Auto-generated local development configuration (never used in production).",
+            "PUBLIC_ORIGIN=https://localhost:8443",
             "MONERO_NETWORK=stagenet",
             "DEV_MODE=1",
             "DEV_INSECURE_COOKIES=0",
@@ -230,9 +228,9 @@ function Initialize-DemoAndMockNode {
             Write-Utf8JsonFile -Path $bodyFile -Data @{
                 username               = $demoUser
                 password               = $demoPass
-                privacy_notice_version = "v1"
+                privacy_notice_version = "privacy-v1"
             }
-            $regJson = (& curl.exe -skf -c $cookieFile -X POST "$baseUrl/api/auth/register" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
+            $regJson = (& curl.exe -skf -c $cookieFile -X POST "$baseUrl/api/auth/register" -H "Origin: https://localhost:8443" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
             if ($LASTEXITCODE -ne 0) { throw "Failed to register local demo account" }
             $csrf = ($regJson | ConvertFrom-Json).csrf_token
         }
@@ -241,13 +239,16 @@ function Initialize-DemoAndMockNode {
         Write-Utf8JsonFile -Path $bodyFile -Data @{
             amount_piconero = "10000000000"
         }
-        & curl.exe -skf -b $cookieFile -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/dev/deposit" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
+        & curl.exe -skf -b $cookieFile -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/dev/deposit" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
         if ($LASTEXITCODE -ne 0) { throw "Dev deposit failed" }
 
         Write-Utf8JsonFile -Path $bodyFile -Data @{
-            name = "dev-up-key"
+            name                     = "dev-up-key"
+            permissions              = @("chat:write", "models:read", "usage:read")
+            model_ids                = @("cordova-chat-small-v1")
+            daily_spend_cap_piconero = "10000000000"
         }
-        $keyJson = (& curl.exe -skf -b $cookieFile -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/keys" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
+        $keyJson = (& curl.exe -skf -b $cookieFile -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/keys" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
         if ($LASTEXITCODE -ne 0) { throw "Demo API key creation failed" }
         $apiKey = ($keyJson | ConvertFrom-Json).secret
         if (-not $apiKey) { throw "Missing demo API key secret" }
@@ -287,7 +288,7 @@ function Initialize-DemoAndMockNode {
             user_code = $userCode
             name      = "dev-mock-node"
         }
-        & curl.exe -skf -b $cookieFile -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/nodes/link" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
+        & curl.exe -skf -b $cookieFile -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/nodes/link" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
         if ($LASTEXITCODE -ne 0) { throw "mock-node link failed" }
 
         Wait-Job $loginJob | Out-Null
@@ -296,24 +297,24 @@ function Initialize-DemoAndMockNode {
 
         $modelReady = $false
         for ($i = 0; $i -lt 40; $i++) {
-            $models = (& curl.exe -skf "$baseUrl/v1/models") | Out-String
-            if ($models -match '"availability":"available"') {
+            $models = (& curl.exe -skf -H "Authorization: Bearer $apiKey" "$baseUrl/v1/models") | Out-String
+            if ($models -match '"availability":"ready"') {
                 $modelReady = $true
                 break
             }
             Start-Sleep -Milliseconds 500
         }
-        if (-not $modelReady) { throw "Model cordova-tiny-chat did not become available after mock-node started" }
+        if (-not $modelReady) { throw "Model cordova-chat-small-v1 did not become ready after mock-node started" }
 
         Write-Host ""
         Write-Host "Cordova dev environment is ready (with connected mock-node):"
         Write-Host "  Web UI:        https://localhost:8443  (self-signed dev TLS cert)"
         Write-Host "  Demo login:    $demoUser / $demoPass  (saved in .local/demo.env)"
         Write-Host "  Demo API key:  $apiKey"
-        Write-Host "  Model ready:   cordova-tiny-chat (availability: available)"
+        Write-Host "  Model ready:   cordova-chat-small-v1 (availability: ready)"
         Write-Host ""
         Write-Host "Test SSE completion right now (PowerShell):"
-        Write-Host "  '{`"model`":`"cordova-tiny-chat`",`"stream`":true,`"messages`":[{`"role`":`"user`",`"content`":`"hello`"}]}' | curl.exe -skN https://127.0.0.1:8443/v1/chat/completions -H `"Authorization: Bearer $apiKey`" -H `"Content-Type: application/json`" --data-binary `"@-`""
+        Write-Host "  '{`"model`":`"cordova-chat-small-v1`",`"stream`":true,`"messages`":[{`"role`":`"user`",`"content`":`"hello`"}]}' | curl.exe -skN https://127.0.0.1:8443/v1/chat/completions -H `"Authorization: Bearer $apiKey`" -H `"Content-Type: application/json`" --data-binary `"@-`""
         Write-Host ""
         Write-Host "Manage stack:"
         Write-Host "  Status:   .\scripts\cordova-dev.ps1 status"
@@ -371,9 +372,9 @@ function Invoke-Smoke {
         Write-Utf8JsonFile -Path $bodyFile -Data @{
             username               = $uname
             password               = "correcthorsebatterystaple"
-            privacy_notice_version = "v1"
+            privacy_notice_version = "privacy-v1"
         }
-        $regJson = (& curl.exe -skf -c $cookieFile -X POST "$baseUrl/api/auth/register" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
+        $regJson = (& curl.exe -skf -c $cookieFile -X POST "$baseUrl/api/auth/register" -H "Origin: https://localhost:8443" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
         if ($LASTEXITCODE -ne 0) { throw "FAIL: register request failed" }
         $regObj = $regJson | ConvertFrom-Json
         $csrf = $regObj.csrf_token
@@ -382,13 +383,16 @@ function Invoke-Smoke {
         Write-Utf8JsonFile -Path $bodyFile -Data @{
             amount_piconero = "10000000000"
         }
-        & curl.exe -skf -b $cookieFile -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/dev/deposit" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
+        & curl.exe -skf -b $cookieFile -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/dev/deposit" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
         if ($LASTEXITCODE -ne 0) { throw "FAIL: dev deposit failed" }
 
         Write-Utf8JsonFile -Path $bodyFile -Data @{
-            name = "compose-smoke-key"
+            name                     = "compose-smoke-key"
+            permissions              = @("chat:write", "models:read", "usage:read")
+            model_ids                = @("cordova-chat-small-v1")
+            daily_spend_cap_piconero = "10000000000"
         }
-        $keyJson = (& curl.exe -skf -b $cookieFile -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/keys" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
+        $keyJson = (& curl.exe -skf -b $cookieFile -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/keys" -H "Content-Type: application/json" --data-binary "@$bodyFile") | Out-String
         if ($LASTEXITCODE -ne 0) { throw "FAIL: API key creation failed" }
         $apiKey = ($keyJson | ConvertFrom-Json).secret
         if (-not $apiKey) { throw "FAIL: missing API key secret" }
@@ -420,7 +424,7 @@ function Invoke-Smoke {
             user_code = $userCode
             name      = "compose-mock-node"
         }
-        & curl.exe -skf -b $cookieFile -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/nodes/link" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
+        & curl.exe -skf -b $cookieFile -H "Origin: https://localhost:8443" -H "X-CSRF-Token: $csrf" -X POST "$baseUrl/api/nodes/link" -H "Content-Type: application/json" --data-binary "@$bodyFile" *> $null
         if ($LASTEXITCODE -ne 0) { throw "FAIL: node link failed" }
 
         Wait-Job $loginJob | Out-Null
@@ -429,17 +433,17 @@ function Invoke-Smoke {
 
         $modelReady = $false
         for ($i = 0; $i -lt 40; $i++) {
-            $models = (& curl.exe -skf "$baseUrl/v1/models") | Out-String
-            if ($models -match '"availability":"available"') {
+            $models = (& curl.exe -skf -H "Authorization: Bearer $apiKey" "$baseUrl/v1/models") | Out-String
+            if ($models -match '"availability":"ready"') {
                 $modelReady = $true
                 break
             }
             Start-Sleep -Milliseconds 500
         }
-        if (-not $modelReady) { throw "FAIL: model did not become available after mock-node started" }
+        if (-not $modelReady) { throw "FAIL: model did not become ready after mock-node started" }
 
         Write-Utf8JsonFile -Path $bodyFile -Data @{
-            model    = "cordova-tiny-chat"
+            model    = "cordova-chat-small-v1"
             messages = @(
                 @{
                     role    = "user"
@@ -456,7 +460,7 @@ function Invoke-Smoke {
         }
 
         Write-Utf8JsonFile -Path $bodyFile -Data @{
-            model    = "cordova-tiny-chat"
+            model    = "cordova-chat-small-v1"
             stream   = $true
             messages = @(
                 @{

@@ -67,6 +67,21 @@ func main() {
 	proc := ranking.NewProcessor(st, bus, "ranker-v1")
 	log.Println("cordova-ranker worker started")
 
+	go func() {
+		decayTicker := time.NewTicker(time.Minute)
+		defer decayTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-decayTicker.C:
+				if dErr := proc.DecayAll(ctx); dErr != nil && ctx.Err() == nil {
+					log.Printf("ranker decay error: %v", dErr)
+				}
+			}
+		}
+	}()
+
 	if len(brokers) > 0 {
 		cfg, err := events.FranzConfigFromEnv(brokers)
 		if err != nil {
@@ -88,18 +103,22 @@ func main() {
 					return
 				}
 				log.Printf("ranker poll error: %v", err)
+				cons.AllowRebalance()
 				time.Sleep(500 * time.Millisecond)
 				continue
 			}
 			for _, rec := range recs {
 				if _, _, hErr := proc.HandleRawEvent(ctx, rec.Topic, rec.Partition, rec.Offset, rec.Value); hErr != nil {
-					log.Printf("ranker handle error (offset NOT committed): %v", hErr)
+					cleanTopic := strings.NewReplacer("\r", "", "\n", "").Replace(rec.Topic)
+					log.Printf("ranker handle error (offset NOT committed, seeking %s[%d]@%d): %v", cleanTopic, rec.Partition, rec.Offset, hErr) // #nosec G706 -- sanitized topic name and numeric offset
+					cons.SeekToRecord(rec)
 					break
 				}
 				if cErr := cons.Commit(ctx, rec); cErr != nil {
 					log.Printf("ranker commit error: %v", cErr)
 				}
 			}
+			cons.AllowRebalance()
 		}
 	}
 

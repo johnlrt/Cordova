@@ -37,13 +37,23 @@ for _ in $(seq 1 40); do
 done
 curl -sf "http://127.0.0.1:8080/healthz" >/dev/null
 
-NGINX_IMAGE="nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8"
+NGINX_IMAGE="cordova-nginx:local-test"
+docker build -q -f "$ROOT/infra/Dockerfile.nginx" -t "$NGINX_IMAGE" "$ROOT" >/dev/null
+mkdir -p "$TMP/nginx-certs"
+chmod 755 "$TMP" "$TMP/nginx-certs"
+cp "$ROOT/.local/certs/server.crt" "$ROOT/.local/certs/server.key" "$TMP/nginx-certs/"
+chmod 644 "$TMP/nginx-certs/server.crt" "$TMP/nginx-certs/server.key"
+
 docker run -d --name "$NGINX_NAME" \
+  --read-only \
+  --tmpfs /var/cache/nginx:mode=1777 \
+  --tmpfs /var/run:mode=1777 \
+  --tmpfs /tmp:mode=1777 \
   --add-host=server:host-gateway \
   -p 127.0.0.1:8443:8443 \
   -v "$ROOT/infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
   -v "$ROOT/infra/nginx/headers.conf:/etc/nginx/headers.conf:ro" \
-  -v "$ROOT/.local/certs:/etc/nginx/certs:ro" \
+  -v "$TMP/nginx-certs:/etc/nginx/certs:ro" \
   "$NGINX_IMAGE" >/dev/null
 
 for _ in $(seq 1 40); do

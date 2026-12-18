@@ -100,6 +100,10 @@ func TestOutboxPublisherDeterministicConsumerAndAutoClaim(t *testing.T) {
 						xackIDs = append(xackIDs, args[3])
 						mu.Unlock()
 						_, _ = w.WriteString(":1\r\n")
+					case "XDEL":
+						_, _ = w.WriteString(":1\r\n")
+					case "XINFO":
+						_, _ = w.WriteString("*0\r\n")
 					default:
 						_, _ = w.WriteString("-ERR unsupported " + cmd + "\r\n")
 					}

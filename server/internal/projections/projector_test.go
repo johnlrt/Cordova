@@ -91,4 +91,48 @@ func TestProjectorUsageAnalyticsPrecisionAndOffsetDedupe(t *testing.T) {
 	if err != nil || len(liveEntries) != 2 {
 		t.Fatalf("expected 2 entries in live:acc-1 stream, got %d err=%v", len(liveEntries), err)
 	}
+
+	// 2. OccurredAt determines hour bucket even when consumer clock lags 4 days behind (LOG-H10).
+	laggingNow := now.Add(96 * time.Hour)
+	rsLag := store.NewRedisStoreFromClient(rdb, prefix, false, func() time.Time { return laggingNow })
+	projLag := projections.New(rsLag, bus, "projections-v1")
+	reqPast := uuid.NewString()
+	pastEvt, _ := json.Marshal(events.EventEnvelope{
+		V:          1,
+		EventID:    uuid.NewString(),
+		EventType:  "request.updated",
+		OccurredAt: "2026-12-10T04:15:00Z",
+		ObservedAt: laggingNow.Format(time.RFC3339),
+		RequestID:  &reqPast,
+		Sequence:   1,
+		Payload: map[string]any{
+			"account_id": "acc-p2", "model_id": "m1", "status": "settled",
+			"input_tokens": 5, "output_tokens": 10, "charged_piconero": "42",
+		},
+	})
+	if app, err := projLag.HandleRawEvent(ctx, events.TopicAccountUsage, 0, 10, pastEvt); err != nil || !app {
+		t.Fatalf("OccurredAt event failed: app=%v err=%v", app, err)
+	}
+	fPast, err := rdb.HGetAll(ctx, prefix+"analytics:acc-p2:2026121004").Result()
+	if err != nil || fPast["spend_piconero"] != "42" {
+		t.Fatalf("expected OccurredAt bucket 2026121004 spend=42, got %+v err=%v", fPast, err)
+	}
+
+	// 3. MAX_MONEY overflow inside luaStringDecAdd fails closed instead of exceeding 9e18 (LOG-H10).
+	overEvt, _ := json.Marshal(events.EventEnvelope{
+		V:          1,
+		EventID:    uuid.NewString(),
+		EventType:  "request.updated",
+		OccurredAt: "2026-12-10T04:20:00Z",
+		ObservedAt: laggingNow.Format(time.RFC3339),
+		RequestID:  &reqPast,
+		Sequence:   2,
+		Payload: map[string]any{
+			"account_id": "acc-p2", "model_id": "m1", "status": "settled",
+			"input_tokens": 1, "output_tokens": 1, "charged_piconero": "9000000000000000000",
+		},
+	})
+	if _, err := projLag.HandleRawEvent(ctx, events.TopicAccountUsage, 0, 11, overEvt); err == nil {
+		t.Fatal("expected MAX_MONEY overflow error from ApplyUsageProjectionScript")
+	}
 }

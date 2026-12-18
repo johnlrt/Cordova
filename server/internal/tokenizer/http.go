@@ -76,12 +76,12 @@ func (d *DevFallbackBackend) Prepare(_ context.Context, modelID, catalogVer stri
 		return PrepareResponseDetailed{}, ErrContextExceeded
 	}
 	// Non-hex marker ensures HelperClient with real SHA-256 pins NEVER marks SimpleEstimator Verified.
-	return PrepareResponseDetailed{
+	return PrepareResponseDetailed{ // #nosec G101 -- non-hex dev fallback marker intentionally fails SHA-256 verification
 		InputTokenIDs:   ids,
 		InputTokens:     n,
 		ContextTokens:   ctxTok,
-		TokenizerSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
-		TemplateSHA256:  "0000000000000000000000000000000000000000000000000000000000000000",
+		TokenizerSHA256: "unverified-dev-mode",
+		TemplateSHA256:  "unverified-dev-mode",
 	}, nil
 }
 
@@ -155,7 +155,7 @@ func strPtr(s string) *string { return &s }
 func NewHTTPHandler(backend ServerBackend, secret string) http.Handler {
 	authOK := func(r *http.Request) bool {
 		if secret == "" {
-			return true
+			return false
 		}
 		const prefix = "Bearer "
 		ah := r.Header.Get("Authorization")

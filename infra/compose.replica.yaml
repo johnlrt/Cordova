@@ -1,6 +1,7 @@
 services:
   redis-replica:
     image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    user: "999:999"
     read_only: true
     tmpfs:
       - /tmp:mode=1777
@@ -14,21 +15,17 @@ services:
           cpus: "1.0"
           memory: 1024M
     command:
-      - "redis-server"
-      - "/etc/redis/replica.conf"
-      - "--replicaof"
-      - "${REDIS_PRIMARY_HOST:-redis}"
-      - "${REDIS_PRIMARY_PORT:-6379}"
-      - "--masteruser"
-      - "cordova-replica"
-      - "--masterauth"
-      - "${REDIS_PASSWORD_REPLICA:?REDIS_PASSWORD_REPLICA required}"
+      - "sh"
+      - "-c"
+      - "umask 077 && printf 'masterauth %s\n' \"$(cat /run/secrets/redis_password_replica)\" > /tmp/replica-auth.conf && exec redis-server /etc/redis/replica.conf --include /tmp/replica-auth.conf --port 0 --tls-port 6379 --tls-replication yes --tls-cert-file /etc/redis/certs/replica.crt --tls-key-file /etc/redis/certs/replica.key --tls-ca-cert-file /etc/redis/certs/ca.crt --tls-auth-clients yes --aclfile /etc/redis/users.acl --replicaof \"${REDIS_PRIMARY_HOST:-redis}\" \"${REDIS_PRIMARY_PORT:-6379}\" --masteruser cordova-replica"
     volumes:
       - ./redis/replica.conf:/etc/redis/replica.conf:ro
-      - ./redis/acl.template:/etc/redis/acl.template:ro
+      - ${REDIS_ACL_FILE:?REDIS_ACL_FILE must point to rendered users.acl}:/etc/redis/users.acl:ro
+      - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
+      - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
       - redis_replica_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$(cat /run/secrets/redis_password_replica)\" redis-cli --no-auth-warning --tls --cacert /etc/redis/certs/ca.crt --cert /etc/redis/certs/replica.crt --key /etc/redis/certs/replica.key --user cordova-replica ping"]
       interval: 5s
       timeout: 3s
       retries: 10

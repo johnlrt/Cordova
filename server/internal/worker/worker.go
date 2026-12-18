@@ -358,12 +358,18 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 			}
 		}
 		if held {
-			if applied, err := ledger.ExecCancelPayoutReserve(ctx, st, "payout:"+qp.ID+":cancel-held", qp.AccountID, qp.ID, qp.AmountPiconero, now); err == nil && applied {
+			if _, err := ledger.ExecCancelPayoutReserve(ctx, st, "payout:"+qp.ID+":cancel-held", qp.AccountID, qp.ID, qp.AmountPiconero, now); err == nil {
 				_ = st.WithLock(func(tx *store.Tx) error {
 					for i := range tx.Payouts {
 						if tx.Payouts[i].ID == qp.ID && tx.Payouts[i].Status == "queued" {
 							tx.Payouts[i].Status = "cancelled"
 							tx.Payouts[i].UpdatedAt = now
+						}
+					}
+					for _, lot := range tx.EarningLots {
+						if lot.OwnerAccountID == qp.AccountID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
+							lot.Status = "available"
+							lot.PayoutID = ""
 						}
 					}
 					return nil
@@ -378,7 +384,11 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 		if addr == "" || qp.AmountPiconero <= 0 {
 			continue
 		}
-		totalBatchAmount += qp.AmountPiconero
+		nextTotal, sumErr := addMoneyChecked(totalBatchAmount, qp.AmountPiconero)
+		if sumErr != nil {
+			return sumErr
+		}
+		totalBatchAmount = nextTotal
 		cands = append(cands, batchCand{
 			accountID: qp.AccountID,
 			address:   addr,
@@ -424,7 +434,11 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 		if err != nil || amt < minPayout {
 			continue
 		}
-		plannedTotal += amt
+		nextPlanned, pErr := addMoneyChecked(plannedTotal, amt)
+		if pErr != nil {
+			return pErr
+		}
+		plannedTotal = nextPlanned
 		planned = append(planned, plannedPayout{
 			accountID: e.accountID,
 			address:   e.address,
@@ -447,10 +461,6 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 
 	for _, pl := range planned {
 		pid := uuid.NewString()
-		applied, err := ledger.ExecReservePayout(ctx, st, "payout:"+pid+":reserve", pl.accountID, pid, pl.amount, now)
-		if err != nil || !applied {
-			continue
-		}
 		if err := st.WithLock(func(tx *store.Tx) error {
 			tx.Payouts = append(tx.Payouts, store.PayoutRecord{
 				ID:             pid,
@@ -467,12 +477,45 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 				CreatedAt:    now,
 				UpdatedAt:    now,
 			})
+			for _, lot := range tx.EarningLots {
+				if lot.OwnerAccountID == pl.accountID && lot.Status == "available" {
+					lot.Status = "payout_reserved"
+					lot.PayoutID = pid
+				}
+			}
 			return nil
 		}); err != nil {
 			return err
 		}
 
-		totalBatchAmount += pl.amount
+		_, err := ledger.ExecReservePayout(ctx, st, "payout:"+pid+":reserve", pl.accountID, pid, pl.amount, now)
+		if err != nil {
+			if errors.Is(err, store.ErrStorageDurability) {
+				return err
+			}
+			_ = st.WithLock(func(tx *store.Tx) error {
+				for i := range tx.Payouts {
+					if tx.Payouts[i].ID == pid && tx.Payouts[i].Status == "queued" {
+						tx.Payouts[i].Status = "cancelled"
+						tx.Payouts[i].UpdatedAt = now
+					}
+				}
+				for _, lot := range tx.EarningLots {
+					if lot.OwnerAccountID == pl.accountID && lot.Status == "payout_reserved" && lot.PayoutID == pid {
+						lot.Status = "available"
+						lot.PayoutID = ""
+					}
+				}
+				return nil
+			})
+			continue
+		}
+
+		nextBatch, bErr := addMoneyChecked(totalBatchAmount, pl.amount)
+		if bErr != nil {
+			return bErr
+		}
+		totalBatchAmount = nextBatch
 		cands = append(cands, batchCand{
 			accountID: pl.accountID,
 			address:   pl.address,
@@ -731,6 +774,11 @@ func relayPreparedList(
 				tx.Payouts[i].UpdatedAt = st.Now().UTC()
 			}
 		}
+		for _, lot := range tx.EarningLots {
+			if lot.Status == "payout_reserved" && candSet[lot.PayoutID] {
+				lot.Status = "paid"
+			}
+		}
 		return nil
 	})
 }
@@ -883,8 +931,7 @@ func MaturePendingEarnings(st store.Store) {
 		if lot.HoldGeneration > 0 {
 			matOpID = fmt.Sprintf("mature-lot:%s:g%d", lot.ID, lot.HoldGeneration)
 		}
-		applied, err := ledger.ExecMatureEarnings(ctx, st, matOpID, lot.OwnerAccountID, lot.AmountPiconero, now)
-		if err == nil && applied {
+		if _, err := ledger.ExecMatureEarnings(ctx, st, matOpID, lot.OwnerAccountID, lot.AmountPiconero, now); err == nil {
 			maturedIDs = append(maturedIDs, lot.ID)
 		}
 	}
@@ -1071,6 +1118,7 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 	}
 	sort.Strings(curKeys)
 
+	var reorgDeferredErr error
 	for _, key := range curKeys {
 		credited := cursor.CumulativeCredits[key]
 		obsAmt := observed[key]
@@ -1110,6 +1158,13 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 
 		applied, deficit, rErr := ledger.ExecReorgReversal(ctx, st, opID, accID, txid, drop, now)
 		if rErr != nil {
+			if errors.Is(rErr, ledger.ErrInsufficientCashHot) {
+				_ = store.SetControl(ctx, st, "payouts", "closed:reorg_insufficient_cash_hot")
+				if reorgDeferredErr == nil {
+					reorgDeferredErr = rErr
+				}
+				continue
+			}
 			return rErr
 		}
 		cursor.CumulativeCredits[key] = obsAmt
@@ -1141,9 +1196,12 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 	} else if cfg.Metrics != nil {
 		cfg.Metrics.DepositLagBlocks.Store(0)
 	}
-	if fullRecheck {
+	if fullRecheck && reorgDeferredErr == nil {
 		tCopy := now
 		cursor.LastFullRecheckAt = &tCopy
 	}
-	return store.SaveWalletCursor(ctx, st, cursor)
+	if err := store.SaveWalletCursor(ctx, st, cursor); err != nil {
+		return err
+	}
+	return reorgDeferredErr
 }

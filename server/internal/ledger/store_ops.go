@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -53,6 +52,8 @@ func mapLuaError(msg string) error {
 	switch msg {
 	case "insufficient_funds":
 		return ErrInsufficientFunds
+	case "insufficient_cash_hot":
+		return ErrInsufficientCashHot
 	case "spend_cap_exceeded":
 		return ErrSpendCapExceeded
 	case "account_frozen":
@@ -88,7 +89,9 @@ func getRedisHead(ctx context.Context, rs *store.RedisStore, headKey string) (st
 func latchBillingClosed(rs *store.RedisStore, reason string) {
 	bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = rs.SetControl(bgCtx, "billing", "closed:"+reason)
+	val := "closed:" + reason
+	_ = rs.SetControl(bgCtx, "billing", val)
+	_ = rs.SetControl(bgCtx, "payouts", val)
 }
 
 func runWithHeadRetry(ctx context.Context, rs *store.RedisStore, headKey string, attemptFn func(prevHead string) (res any, err error)) (bool, error) {
@@ -151,10 +154,8 @@ func ExecDeposit(ctx context.Context, st store.Store, opID, accountID, refID str
 		return false, ErrInvalidAmount
 	}
 	var exists bool
-	if err := st.WithReadLock(func(tx *store.Tx) error {
-		_, exists = tx.Accounts[accountID]
-		return nil
-	}); err != nil {
+	exists, err := rs.AccountExists(ctx, accountID)
+	if err != nil {
 		return false, err
 	}
 	if !exists {
@@ -190,12 +191,16 @@ func ExecDeposit(ctx context.Context, st store.Store, opID, accountID, refID str
 }
 
 func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID, reqID, attemptID string, amount types.Money, now time.Time) (bool, error) {
+	return ExecReserveWithPrice(ctx, st, opID, accountID, apiKeyID, reqID, attemptID, "", amount, now)
+}
+
+func ExecReserveWithPrice(ctx context.Context, st store.Store, opID, accountID, apiKeyID, reqID, attemptID, priceVersion string, amount types.Money, now time.Time) (bool, error) {
 	rs, ok := st.(*store.RedisStore)
 	if !ok {
 		var applied bool
 		err := st.WithLock(func(tx *store.Tx) error {
 			var e error
-			applied, e = Reserve(tx, opID, accountID, apiKeyID, reqID, attemptID, amount, now)
+			applied, e = ReserveWithPrice(tx, opID, accountID, apiKeyID, reqID, attemptID, priceVersion, amount, now)
 			return e
 		})
 		return applied, err
@@ -204,37 +209,31 @@ func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID,
 	if amount < 0 || amount > MaxMoney {
 		return false, ErrInvalidAmount
 	}
-	var accExists, accFrozen bool
 	hasAPIKey := "0"
 	hasKeyCap := "0"
 	dailyCap := "0"
 	acctDailyCap := DefaultAccountDailySpendCap.String()
-	if err := st.WithReadLock(func(tx *store.Tx) error {
-		if acc, ok := tx.Accounts[accountID]; ok && acc != nil {
-			accExists = true
-			accFrozen = acc.Frozen
-			if acc.DailySpendCapPiconero != nil {
-				acctDailyCap = acc.DailySpendCapPiconero.String()
-			}
-		}
-		if apiKeyID != "" {
-			if k, exists := tx.APIKeys[apiKeyID]; exists {
-				hasAPIKey = "1"
-				if k.DailySpendCapPiconero != nil {
-					hasKeyCap = "1"
-					dailyCap = k.DailySpendCapPiconero.String()
-				}
-			}
-		}
-		return nil
-	}); err != nil {
+	acc, err := rs.GetAccountRaw(ctx, accountID)
+	if err != nil {
 		return false, err
 	}
-	if !accExists {
-		return false, store.ErrNotFound
-	}
-	if accFrozen {
+	if acc.Frozen {
 		return false, ErrAccountFrozen
+	}
+	if acc.DailySpendCapPiconero != nil {
+		acctDailyCap = acc.DailySpendCapPiconero.String()
+	}
+	if apiKeyID != "" {
+		k, kErr := rs.GetAPIKeyRaw(ctx, apiKeyID)
+		if kErr == nil && k != nil {
+			hasAPIKey = "1"
+			if k.DailySpendCapPiconero != nil {
+				hasKeyCap = "1"
+				dailyCap = k.DailySpendCapPiconero.String()
+			}
+		} else if kErr != nil && !errors.Is(kErr, store.ErrNotFound) {
+			return false, kErr
+		}
 	}
 
 	opPref, balPref, _, keySpendPref, ledgerKey, headKey, _, outboxKey := redisKeys(rs)
@@ -252,23 +251,32 @@ func ExecReserve(ctx context.Context, st store.Store, opID, accountID, apiKeyID,
 	nowStr := now.UTC().Format(time.RFC3339Nano)
 	keys := []string{opPref + opID, balPref + accountID, keySpendKey, acctSpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "control:billing"}
 
+	var pvPtr *string
+	if priceVersion != "" {
+		pv := priceVersion
+		pvPtr = &pv
+	}
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
-		entry, err := newEntry(opID, "reserve", &reqID, &attemptID, nil, reqID, prevHead, now, postings)
+		entry, err := newEntry(opID, "reserve", &reqID, &attemptID, pvPtr, reqID, prevHead, now, postings)
 		if err != nil {
 			return nil, err
 		}
 		return rs.EvalFinancialScript(ctx, LuaReserveScript, true, keys,
-			amount.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), hasKeyCap, dailyCap, hasAPIKey, acctDailyCap)
+			amount.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), hasKeyCap, dailyCap, hasAPIKey, acctDailyCap, priceVersion)
 	})
 }
 
 func ExecRefund(ctx context.Context, st store.Store, opID, accountID, apiKeyID, spendDay, reqID, attemptID string, amount types.Money, now time.Time) (bool, error) {
+	return ExecRefundWithPrice(ctx, st, opID, accountID, apiKeyID, spendDay, reqID, attemptID, "", amount, now)
+}
+
+func ExecRefundWithPrice(ctx context.Context, st store.Store, opID, accountID, apiKeyID, spendDay, reqID, attemptID, priceVersion string, amount types.Money, now time.Time) (bool, error) {
 	rs, ok := st.(*store.RedisStore)
 	if !ok {
 		var applied bool
 		err := st.WithLock(func(tx *store.Tx) error {
 			var e error
-			applied, e = RefundWithKey(tx, opID, accountID, apiKeyID, spendDay, reqID, attemptID, amount, now)
+			applied, e = RefundWithKeyAndPrice(tx, opID, accountID, apiKeyID, spendDay, reqID, attemptID, priceVersion, amount, now)
 			return e
 		})
 		return applied, err
@@ -277,11 +285,8 @@ func ExecRefund(ctx context.Context, st store.Store, opID, accountID, apiKeyID, 
 	if amount < 0 || amount > MaxMoney {
 		return false, ErrInvalidAmount
 	}
-	var accExists bool
-	if err := st.WithReadLock(func(tx *store.Tx) error {
-		_, accExists = tx.Accounts[accountID]
-		return nil
-	}); err != nil {
+	accExists, err := rs.AccountExists(ctx, accountID)
+	if err != nil {
 		return false, err
 	}
 	if !accExists {
@@ -307,23 +312,32 @@ func ExecRefund(ctx context.Context, st store.Store, opID, accountID, apiKeyID, 
 	nowStr := now.UTC().Format(time.RFC3339Nano)
 	keys := []string{opPref + opID, balPref + accountID, keySpendKey, acctSpendKey, ledgerKey, headKey, outboxKey, rs.KeyPrefix() + "req-terminal:" + reqID + ":" + attemptID}
 
+	var pvPtr *string
+	if priceVersion != "" {
+		pv := priceVersion
+		pvPtr = &pv
+	}
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
-		entry, err := newEntry(opID, "refund", &reqID, &attemptID, nil, reqID, prevHead, now, postings)
+		entry, err := newEntry(opID, "refund", &reqID, &attemptID, pvPtr, reqID, prevHead, now, postings)
 		if err != nil {
 			return nil, err
 		}
 		return rs.EvalFinancialScript(ctx, LuaRefundScript, true, keys,
-			amount.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), hasAPIKey)
+			amount.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), hasAPIKey, priceVersion)
 	})
 }
 
 func ExecSettle(ctx context.Context, st store.Store, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID string, reserved, actualCost, ownerCredit types.Money, now time.Time) (bool, error) {
+	return ExecSettleWithPrice(ctx, st, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID, "", reserved, actualCost, ownerCredit, now)
+}
+
+func ExecSettleWithPrice(ctx context.Context, st store.Store, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID, priceVersion string, reserved, actualCost, ownerCredit types.Money, now time.Time) (bool, error) {
 	rs, ok := st.(*store.RedisStore)
 	if !ok {
 		var applied bool
 		err := st.WithLock(func(tx *store.Tx) error {
 			var e error
-			applied, e = SettleForDay(tx, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID, reserved, actualCost, ownerCredit, now)
+			applied, e = SettleForDayWithPrice(tx, opID, userAccountID, ownerAccountID, apiKeyID, spendDay, reqID, attemptID, priceVersion, reserved, actualCost, ownerCredit, now)
 			return e
 		})
 		return applied, err
@@ -332,12 +346,12 @@ func ExecSettle(ctx context.Context, st store.Store, opID, userAccountID, ownerA
 	if reserved < 0 || reserved > MaxMoney || actualCost < 0 || actualCost > reserved || ownerCredit < 0 || ownerCredit > actualCost {
 		return false, ErrInvalidAmount
 	}
-	var userExists, ownerExists bool
-	if err := st.WithReadLock(func(tx *store.Tx) error {
-		_, userExists = tx.Accounts[userAccountID]
-		_, ownerExists = tx.Accounts[ownerAccountID]
-		return nil
-	}); err != nil {
+	userExists, err := rs.AccountExists(ctx, userAccountID)
+	if err != nil {
+		return false, err
+	}
+	ownerExists, err := rs.AccountExists(ctx, ownerAccountID)
+	if err != nil {
 		return false, err
 	}
 	if !userExists || !ownerExists {
@@ -413,13 +427,18 @@ func ExecSettle(ctx context.Context, st store.Store, opID, userAccountID, ownerA
 		rs.KeyPrefix() + "req-terminal:" + reqID + ":" + attemptID,
 	}
 
+	var pvPtr *string
+	if priceVersion != "" {
+		pv := priceVersion
+		pvPtr = &pv
+	}
 	return runWithHeadRetry(ctx, rs, headKey, func(prevHead string) (any, error) {
-		entry, err := newEntry(opID, "settle", &reqID, &attemptID, nil, reqID, prevHead, now, postings)
+		entry, err := newEntry(opID, "settle", &reqID, &attemptID, pvPtr, reqID, prevHead, now, postings)
 		if err != nil {
 			return nil, err
 		}
 		return rs.EvalFinancialScript(ctx, LuaSettleScript, true, keys,
-			reserved.String(), actualCost.String(), ownerCredit.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), userRowStr, ownerRowStr, hasAPIKey, sameAccount)
+			reserved.String(), actualCost.String(), ownerCredit.String(), opID, reqID, attemptID, nowStr, prevHead, entry.EntryHash, entry.LedgerID, string(postingsJSON), userRowStr, ownerRowStr, hasAPIKey, sameAccount, priceVersion)
 	})
 }
 
@@ -651,61 +670,30 @@ func ExecReconcile(ctx context.Context, st store.Store) (liabilitiesPlusEquity t
 	}
 
 	_, balPref, platKey, _, _, _, _, _ := redisKeys(rs)
-	var total types.Money
-	var cursor uint64
-	for {
-		keys, next, err := rs.Client().Scan(ctx, cursor, balPref+"*", 200).Result()
-		if err != nil {
-			return 0, 0, false, err
-		}
-		for _, k := range keys {
-			if strings.HasPrefix(k, balPref) {
-				fields, err := rs.Client().HGetAll(ctx, k).Result()
-				if err != nil {
-					return 0, 0, false, err
-				}
-				for _, f := range []string{"available", "reserved", "earnings_pending", "earnings_available", "payout_reserved"} {
-					v, err := parseMoneyField(fields, f)
-					if err != nil {
-						return 0, 0, false, err
-					}
-					total, err = addMoney(total, v)
-					if err != nil {
-						return 0, 0, false, err
-					}
-				}
-			}
-		}
-		cursor = next
-		if cursor == 0 {
-			break
-		}
-	}
-
-	platFields, err := rs.Client().HGetAll(ctx, platKey).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return 0, 0, false, err
-	}
-	equity, err := parseMoneyField(platFields, "equity")
+	res, err := rs.EvalFinancialScript(ctx, LuaReconcileScript, false, []string{platKey}, balPref)
 	if err != nil {
 		return 0, 0, false, err
 	}
-	var assetsAndExp types.Money
-	for _, f := range []string{"cash_hot", "cash_cold", "cash_in_transit", "network_fee_expense", "verification_expense", "chain_loss_expense"} {
-		v, ferr := parseMoneyField(platFields, f)
-		if ferr != nil {
-			return 0, 0, false, ferr
-		}
-		assetsAndExp, err = addMoney(assetsAndExp, v)
-		if err != nil {
-			return 0, 0, false, err
-		}
+	code, msg, extra, parseErr := parseScriptResult(res)
+	if parseErr != nil {
+		return 0, 0, false, parseErr
 	}
-	total, err = addMoney(total, equity)
+	if code < 0 {
+		latchBillingClosed(rs, "corrupt_ledger")
+		if extra != "" {
+			return 0, 0, false, fmt.Errorf("%w: %s (%s)", ErrCorruptLedger, msg, extra)
+		}
+		return 0, 0, false, fmt.Errorf("%w: %s", ErrCorruptLedger, msg)
+	}
+	total, err := types.ParseMoney(msg)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, fmt.Errorf("%w: invalid reconcile liabilities %q: %v", ErrCorruptLedger, msg, err)
 	}
-	return total, assetsAndExp, total == assetsAndExp, nil
+	assetsAndExp, err := types.ParseMoney(extra)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("%w: invalid reconcile assets %q: %v", ErrCorruptLedger, extra, err)
+	}
+	return total, assetsAndExp, code == 1, nil
 }
 
 type PlatformBalances struct {
@@ -726,13 +714,28 @@ func GetPlatformBalances(ctx context.Context, st store.Store) (PlatformBalances,
 			return PlatformBalances{}, err
 		}
 		var out PlatformBalances
-		out.Equity, _ = parseMoneyField(f, "equity")
-		out.CashHot, _ = parseMoneyField(f, "cash_hot")
-		out.CashCold, _ = parseMoneyField(f, "cash_cold")
-		out.CashInTransit, _ = parseMoneyField(f, "cash_in_transit")
-		out.NetworkFeeExpense, _ = parseMoneyField(f, "network_fee_expense")
-		out.VerificationExpense, _ = parseMoneyField(f, "verification_expense")
-		out.ChainLossExpense, _ = parseMoneyField(f, "chain_loss_expense")
+		var pErr error
+		if out.Equity, pErr = parseMoneyField(f, "equity"); pErr != nil {
+			return PlatformBalances{}, pErr
+		}
+		if out.CashHot, pErr = parseMoneyField(f, "cash_hot"); pErr != nil {
+			return PlatformBalances{}, pErr
+		}
+		if out.CashCold, pErr = parseMoneyField(f, "cash_cold"); pErr != nil {
+			return PlatformBalances{}, pErr
+		}
+		if out.CashInTransit, pErr = parseMoneyField(f, "cash_in_transit"); pErr != nil {
+			return PlatformBalances{}, pErr
+		}
+		if out.NetworkFeeExpense, pErr = parseMoneyField(f, "network_fee_expense"); pErr != nil {
+			return PlatformBalances{}, pErr
+		}
+		if out.VerificationExpense, pErr = parseMoneyField(f, "verification_expense"); pErr != nil {
+			return PlatformBalances{}, pErr
+		}
+		if out.ChainLossExpense, pErr = parseMoneyField(f, "chain_loss_expense"); pErr != nil {
+			return PlatformBalances{}, pErr
+		}
 		return out, nil
 	}
 	var out PlatformBalances
@@ -765,11 +768,8 @@ func ExecPayShadow(ctx context.Context, st store.Store, opID, ownerAccountID, re
 	if amount <= 0 || amount > MaxMoney {
 		return false, ErrInvalidAmount
 	}
-	var exists bool
-	if err := st.WithReadLock(func(tx *store.Tx) error {
-		_, exists = tx.Accounts[ownerAccountID]
-		return nil
-	}); err != nil {
+	exists, err := rs.AccountExists(ctx, ownerAccountID)
+	if err != nil {
 		return false, err
 	}
 	if !exists {

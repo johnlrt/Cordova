@@ -555,3 +555,135 @@ func TestRedisSSECancelAndQuarantineConservation(t *testing.T) {
 		t.Fatalf("integrity check failed: %v", err)
 	}
 }
+
+func TestRedisP16IncrementalCheckpointAtomicReconcileAndDualCircuit(t *testing.T) {
+	now := time.Date(2026, 12, 18, 13, 0, 0, 0, time.UTC)
+	stores, prefix := setupRealRedisStores(t, 1)
+	rs := stores[0]
+	rsNoClk := store.NewRedisStoreFromClient(rs.Client(), prefix, false, func() time.Time { return now })
+	ctx := context.Background()
+
+	_ = rsNoClk.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "u1", BalanceUpdatedAt: now}
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", BalanceUpdatedAt: now}
+		return nil
+	})
+	if _, err := ledger.ExecDeposit(ctx, rsNoClk, "dep-r16", "u1", "tx1", 50_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.ExecReserveWithPrice(ctx, rsNoClk, "res-r16", "u1", "", "req-r16", "att1", "pv-1", 10_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.VerifyLedgerIntegrity(ctx, rsNoClk); err != nil {
+		t.Fatalf("first VerifyLedgerIntegrity failed: %v", err)
+	}
+	cpRaw, err := rs.Client().Get(ctx, prefix+"ledger-verify-checkpoint").Result()
+	if err != nil || cpRaw == "" {
+		t.Fatalf("expected persisted ledger-verify-checkpoint, got %q err=%v", cpRaw, err)
+	}
+	// Second transaction + incremental verification + PriceVersion hash reconstruction.
+	if _, err := ledger.ExecSettleWithPrice(ctx, rsNoClk, "set-r16", "u1", "o1", "", "2026-12-18", "req-r16", "att1", "pv-1", 10_000, 4_000, 3_200, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.VerifyLedgerIntegrity(ctx, rsNoClk); err != nil {
+		t.Fatalf("incremental VerifyLedgerIntegrity failed: %v", err)
+	}
+
+	// Drain cash_hot below reversal amount -> must return ErrInsufficientCashHot immediately (not ErrConflict).
+	if err := rs.Client().HSet(ctx, prefix+"platform-balance", "cash_hot", "100").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ledger.ExecReorgReversal(ctx, rsNoClk, "reorg-r16", "u1", "tx1", 1_000, now); !errors.Is(err, ledger.ErrInsufficientCashHot) {
+		t.Fatalf("expected ErrInsufficientCashHot in Redis Lua, got %v", err)
+	}
+
+	// Corrupt balance field -> ExecReconcile returns ErrCorruptLedger AND closes BOTH control:billing and control:payouts.
+	if err := rs.Client().HSet(ctx, prefix+"balance:u1", "available", "corrupt").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := ledger.ExecReconcile(ctx, rsNoClk); !errors.Is(err, ledger.ErrCorruptLedger) {
+		t.Fatalf("expected ErrCorruptLedger on corrupt balance, got %v", err)
+	}
+	cBill, _ := store.GetControl(ctx, rsNoClk, "billing")
+	cPay, _ := store.GetControl(ctx, rsNoClk, "payouts")
+	if cBill != "closed:corrupt_ledger" || cPay != "closed:corrupt_ledger" {
+		t.Fatalf("expected BOTH billing and payouts circuits closed, got billing=%q payouts=%q", cBill, cPay)
+	}
+}
+
+func TestRedisP2MigrateFromLegacyHistoryAndTargetedOps(t *testing.T) {
+	now := time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
+	stores, prefix := setupRealRedisStores(t, 1)
+	rs := stores[0]
+	rsNoClk := store.NewRedisStoreFromClient(rs.Client(), prefix, false, func() time.Time { return now })
+	ctx := context.Background()
+
+	// Build a populated MemoryStore Tx with full ledger, account ledger, tombstones, req-terminals, and wallet cursor.
+	ms, err := store.NewMemoryStore("", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ms.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["u1"] = &store.Account{ID: "u1", Username: "alice", DepositAddress: "5addr", BalanceUpdatedAt: now, CreatedAt: now}
+		tx.APIKeys["k1"] = &store.APIKeyRecord{ID: "k1", AccountID: "u1", Prefix: "cdv_k1", CreatedAt: now}
+		tx.WalletCursor = &store.WalletCursor{LastHeight: 420, CumulativeCredits: map[string]types.Money{"tx1:5addr": 10_000}}
+		return nil
+	})
+	if _, err := ledger.ExecDeposit(ctx, ms, "dep-mig-1", "u1", "tx1", 10_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.ExecReserve(ctx, ms, "res-mig-1", "u1", "k1", "req-m1", "att1", 3_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.ExecRefund(ctx, ms, "ref-mig-1", "u1", "k1", "2026-12-18", "req-m1", "att1", 3_000, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var legacyRaw []byte
+	_ = ms.WithReadLock(func(tx *store.Tx) error {
+		var mErr error
+		legacyRaw, mErr = json.Marshal(tx)
+		return mErr
+	})
+	legacyKey := prefix + "legacy:state"
+	if err := rs.Client().Set(ctx, legacyKey, string(legacyRaw), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := rsNoClk.MigrateFromLegacy(ctx, legacyKey)
+	if err != nil || !migrated {
+		t.Fatalf("MigrateFromLegacy failed: migrated=%v err=%v", migrated, err)
+	}
+	if err := ledger.VerifyLedgerIntegrity(ctx, rsNoClk); err != nil {
+		t.Fatalf("VerifyLedgerIntegrity failed after legacy migration: %v", err)
+	}
+	hasOp, err := store.HasOperation(ctx, rsNoClk, "dep-mig-1")
+	if err != nil || !hasOp {
+		t.Fatalf("expected migrated operation tombstone dep-mig-1, hasOp=%v err=%v", hasOp, err)
+	}
+	amt, ok, err := store.GetOperationAmount(ctx, rsNoClk, "ref-mig-1")
+	if err != nil || !ok || amt != 3_000 {
+		t.Fatalf("expected migrated tombstone amount=3000, got amt=%d ok=%v err=%v", amt, ok, err)
+	}
+	rows, err := ledger.GetAccountLedger(ctx, rsNoClk, "u1")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected 1 migrated account ledger row, got %d err=%v", len(rows), err)
+	}
+	cur, err := store.GetWalletCursor(ctx, rsNoClk)
+	if err != nil || cur.LastHeight != 420 {
+		t.Fatalf("expected migrated wallet cursor LastHeight=420, got %+v err=%v", cur, err)
+	}
+
+	// Targeted O(1) lookups without full-DB load
+	accRaw, err := rsNoClk.GetAccountRaw(ctx, "u1")
+	if err != nil || accRaw.AvailablePiconero != 10_000 {
+		t.Fatalf("GetAccountRaw mismatch: %+v err=%v", accRaw, err)
+	}
+	keyRaw, err := rsNoClk.GetAPIKeyRaw(ctx, "k1")
+	if err != nil || keyRaw.AccountID != "u1" {
+		t.Fatalf("GetAPIKeyRaw mismatch: %+v err=%v", keyRaw, err)
+	}
+	if _, err := ledger.ExecReserve(ctx, rsNoClk, "res-post-mig", "u1", "k1", "req-m2", "att1", 2_000, now); err != nil {
+		t.Fatalf("ExecReserve after migration failed: %v", err)
+	}
+}

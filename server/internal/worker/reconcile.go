@@ -191,6 +191,16 @@ type ReconcileReport struct {
 	CheckedAt              time.Time   `json:"checked_at"`
 }
 
+func addMoneyChecked(a, b types.Money) (types.Money, error) {
+	if a < 0 || b < 0 || a > ledger.MaxMoney || b > ledger.MaxMoney {
+		return 0, ledger.ErrInvalidAmount
+	}
+	if a > ledger.MaxMoney-b {
+		return 0, ledger.ErrOverflow
+	}
+	return a + b, nil
+}
+
 // ReconcileWalletAndLedger verifies C5/C8 conservation, cold treasury attestation freshness,
 // exact 1-piconero hot wallet/ledger parity, and unlocked liquidity. Any ledger/wallet discrepancy
 // immediately closes control:payouts.
@@ -261,7 +271,46 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 	rep.WalletTotalPiconero = types.Money(balTotal)
 	rep.WalletUnlockedPiconero = types.Money(balUnlocked)
 
-	expectedHot := pb.CashHot + cfg.UncreditedInFlightPiconero
+	inFlight := cfg.UncreditedInFlightPiconero
+	if inFlight == 0 && rpc != nil {
+		tr, trErr := rpc.GetTransfers(ctx, 0)
+		cur, cErr := store.GetWalletCursor(ctx, st)
+		if trErr == nil && cErr == nil && tr != nil {
+			obsByKey := make(map[string]types.Money)
+			for _, in := range tr.In {
+				if in.DoubleSpend || in.Amount == 0 {
+					continue
+				}
+				if in.Amount > uint64(ledger.MaxMoney) {
+					rep.FailureReason = "uncredited_inflight_overflow"
+					return rep, ledger.ErrOverflow
+				}
+				key := in.TxID + ":" + in.Address
+				sum, sErr := addMoneyChecked(obsByKey[key], types.Money(in.Amount))
+				if sErr != nil {
+					rep.FailureReason = "uncredited_inflight_overflow"
+					return rep, sErr
+				}
+				obsByKey[key] = sum
+			}
+			for key, obs := range obsByKey {
+				credited := cur.CumulativeCredits[key]
+				if obs > credited {
+					inFlight, err = addMoneyChecked(inFlight, obs-credited)
+					if err != nil {
+						rep.FailureReason = "uncredited_inflight_overflow"
+						return rep, err
+					}
+				}
+			}
+		}
+	}
+
+	expectedHot, err := addMoneyChecked(pb.CashHot, inFlight)
+	if err != nil {
+		rep.FailureReason = "expected_hot_overflow"
+		return rep, err
+	}
 	diff := int64(rep.WalletTotalPiconero) - int64(expectedHot)
 	rep.DiffPiconero = diff
 	if diff != 0 {
@@ -271,7 +320,15 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 			ErrReconciliationMismatch, rep.WalletTotalPiconero, expectedHot, diff)
 	}
 
-	needed := cfg.NextBatchPiconero + cfg.EstimatedFeePiconero
+	estFee := cfg.EstimatedFeePiconero
+	if cfg.NextBatchPiconero > 0 && estFee == 0 && cfg.RequireColdAttestation {
+		estFee = 1
+	}
+	needed, err := addMoneyChecked(cfg.NextBatchPiconero, estFee)
+	if err != nil {
+		rep.FailureReason = "needed_liquidity_overflow"
+		return rep, err
+	}
 	if rep.WalletUnlockedPiconero < needed {
 		rep.FailureReason = "insufficient_unlocked_liquidity"
 		return rep, fmt.Errorf("%w: unlocked=%d needed=%d",

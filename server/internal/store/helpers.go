@@ -119,6 +119,40 @@ func HasOperation(ctx context.Context, st Store, opID string) (bool, error) {
 	return found, err
 }
 
+// GetOperationAmount returns the recorded piconero amount of an idempotency tombstone operation, if present.
+func GetOperationAmount(ctx context.Context, st Store, opID string) (types.Money, bool, error) {
+	if opID == "" {
+		return 0, false, nil
+	}
+	if rs, ok := st.(*RedisStore); ok && rs != nil {
+		raw, err := rs.Client().HGet(ctx, rs.KeyPrefix()+"operation:"+opID, "amount").Result()
+		if errors.Is(err, redis.Nil) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		if raw == "" {
+			return 0, true, nil
+		}
+		amt, pErr := types.ParseMoney(raw)
+		if pErr != nil {
+			return 0, false, pErr
+		}
+		return amt, true, nil
+	}
+	var amt types.Money
+	var found bool
+	err := st.WithReadLock(func(tx *Tx) error {
+		if t, ok := tx.Tombstones[opID]; ok && t != nil {
+			amt = t.Amount
+			found = true
+		}
+		return nil
+	})
+	return amt, found, err
+}
+
 func SaveHold(ctx context.Context, st Store, hold *HoldRecord) error {
 	if hold == nil || hold.NodeID == "" {
 		return nil
