@@ -771,30 +771,8 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var ownerID string
-	var isQuarantined bool
 	nowAuth := h.store.Now()
-	err = h.store.WithLock(func(tx *store.Tx) error {
-		for k, ts := range tx.UsedJTIs {
-			if nowAuth.Sub(ts) > 15*time.Minute {
-				delete(tx.UsedJTIs, k)
-			}
-		}
-		if _, used := tx.UsedJTIs[claims.JTI]; used {
-			return errors.New("replayed jti")
-		}
-		rec, ok := tx.Nodes[claims.Sub]
-		if !ok || rec.RevokedAt != nil || rec.SecretVersion != claims.SecretVersion {
-			return errors.New("node revoked or version mismatch")
-		}
-		if rec.Status == "quarantined" {
-			isQuarantined = true
-			return errors.New("node quarantined")
-		}
-		tx.UsedJTIs[claims.JTI] = nowAuth
-		ownerID = rec.OwnerAccountID
-		return nil
-	})
+	ownerID, isQuarantined, err := store.ConsumeNodeJTIAndLoad(r.Context(), h.store, claims.Sub, claims.JTI, claims.SecretVersion, nowAuth)
 	if err != nil {
 		if isQuarantined {
 			http.Error(w, err.Error(), http.StatusForbidden)
@@ -1027,29 +1005,26 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 		var sanitizedModels []types.NodeModel
 		prevModelsLen := 0
 		var benchFresh bool
-		_ = h.store.WithLock(func(tx *store.Tx) error {
-			if rec, ok := tx.Nodes[nc.nodeID]; ok {
-				recStatus = rec.Status
-				prevModelsLen = len(rec.Models)
-				rec.LastSeenAt = &now
-				rec.Hardware = &hwCopy
-				sanitizedModels = h.sanitizeHeartbeatModels(rec.Models, p.Models)
-				rec.Models = sanitizedModels
-				maxS := 0
-				actS := 0
-				for _, m := range sanitizedModels {
-					maxS += m.MaxSlots
-					actS += m.ActiveSlots
-				}
-				if maxS > 0 {
-					rec.MaxSlots = maxS
-					rec.ActiveSlots = actS
-				}
-				if rec.LastBenchmarkAt != nil && now.Sub(*rec.LastBenchmarkAt) <= 23*time.Hour {
-					benchFresh = true
-				}
+		_ = store.UpdateNodeHeartbeat(context.Background(), h.store, nc.nodeID, func(rec *store.NodeRecord) {
+			recStatus = rec.Status
+			prevModelsLen = len(rec.Models)
+			rec.LastSeenAt = &now
+			rec.Hardware = &hwCopy
+			sanitizedModels = h.sanitizeHeartbeatModels(rec.Models, p.Models)
+			rec.Models = sanitizedModels
+			maxS := 0
+			actS := 0
+			for _, m := range sanitizedModels {
+				maxS += m.MaxSlots
+				actS += m.ActiveSlots
 			}
-			return nil
+			if maxS > 0 {
+				rec.MaxSlots = maxS
+				rec.ActiveSlots = actS
+			}
+			if rec.LastBenchmarkAt != nil && now.Sub(*rec.LastBenchmarkAt) <= 23*time.Hour {
+				benchFresh = true
+			}
 		})
 		if prevModelsLen == 0 && len(sanitizedModels) > 0 {
 			log.Printf("node models ready: node_id=%s models=%d", nc.nodeID, len(sanitizedModels))

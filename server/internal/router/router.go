@@ -746,101 +746,104 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 		now = r.store.Now().UTC()
 	}
 
-	_ = r.store.WithReadLock(func(tx *store.Tx) error {
-		for nodeID, sid := range connected {
-			if req.ExcludeNodes != nil && req.ExcludeNodes[nodeID] {
-				continue
-			}
-			rec, ok := tx.Nodes[nodeID]
-			if !ok || rec.RevokedAt != nil || isUnavailableStatus(rec.Status) {
-				continue
-			}
-			if req.ExcludeOwners != nil && req.ExcludeOwners[rec.OwnerAccountID] {
-				continue
-			}
-			if rec.Rank != nil && *rec.Rank == 0 {
-				continue // Quarantined rank 0
-			}
-			// C6 routing gates: enforce <45s heartbeat freshness and <24h benchmark validity.
-			if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
-				continue
-			}
-			if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
-				continue
-			}
-			rank := 10
-			if rec.Rank != nil {
-				rank = *rec.Rank
-			}
-			p50 := int64(10000)
-			if rec.LatencyMS != nil && *rec.LatencyMS > 0 {
-				p50 = clampLatencyMS(*rec.LatencyMS)
-			}
-			base := nodeCandidate{
-				nodeID:             nodeID,
-				ownerID:            rec.OwnerAccountID,
-				sessionID:          sid,
-				rank:               rank,
-				p50MS:              p50,
-				calibratedMaxSlots: 1,
-			}
+	nodeIDs := make([]string, 0, len(connected))
+	for nodeID := range connected {
+		if req.ExcludeNodes != nil && req.ExcludeNodes[nodeID] {
+			continue
+		}
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	nodesByID, _ := store.GetNodesByIDs(ctx, r.store, nodeIDs)
+	for _, nodeID := range nodeIDs {
+		sid := connected[nodeID]
+		rec, ok := nodesByID[nodeID]
+		if !ok || rec.RevokedAt != nil || isUnavailableStatus(rec.Status) {
+			continue
+		}
+		if req.ExcludeOwners != nil && req.ExcludeOwners[rec.OwnerAccountID] {
+			continue
+		}
+		if rec.Rank != nil && *rec.Rank == 0 {
+			continue // Quarantined rank 0
+		}
+		// C6 routing gates: enforce <45s heartbeat freshness and <24h benchmark validity.
+		if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
+			continue
+		}
+		if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
+			continue
+		}
+		rank := 10
+		if rec.Rank != nil {
+			rank = *rec.Rank
+		}
+		p50 := int64(10000)
+		if rec.LatencyMS != nil && *rec.LatencyMS > 0 {
+			p50 = clampLatencyMS(*rec.LatencyMS)
+		}
+		base := nodeCandidate{
+			nodeID:             nodeID,
+			ownerID:            rec.OwnerAccountID,
+			sessionID:          sid,
+			rank:               rank,
+			p50MS:              p50,
+			calibratedMaxSlots: 1,
+		}
 
-			if len(rec.Models) == 0 {
-				if !r.AllowLegacyEmptyModels {
-					continue
-				}
-				// Opt-in legacy mock compatibility only (disabled by default in production and tests).
-				c := base
-				c.tier = 1
-				c.implicitLegacy = true
-				tier1 = append(tier1, c)
+		if len(rec.Models) == 0 {
+			if !r.AllowLegacyEmptyModels {
 				continue
 			}
+			// Opt-in legacy mock compatibility only (disabled by default in production and tests).
+			c := base
+			c.tier = 1
+			c.implicitLegacy = true
+			tier1 = append(tier1, c)
+			continue
+		}
 
-			var found *types.NodeModel
-			for i := range rec.Models {
-				if rec.Models[i].ModelID == req.ModelID {
-					found = &rec.Models[i]
-					break
-				}
-			}
-			if found == nil {
-				c := base
-				c.tier = 4
-				tier4Absent = append(tier4Absent, c)
-				continue
-			}
-			if found.MaxSlots > 0 {
-				base.calibratedMaxSlots = found.MaxSlots
-			}
-			switch found.State {
-			case "loaded":
-				if found.MaxSlots > 0 && found.ActiveSlots < found.MaxSlots {
-					c := base
-					if found.ActiveSlots == 0 {
-						c.tier = 1
-						tier1 = append(tier1, c)
-					} else {
-						c.tier = 2
-						tier2 = append(tier2, c)
-					}
-				}
-			case "on_disk":
-				c := base
-				c.tier = 3
-				tier3 = append(tier3, c)
-			case "loading", "downloading":
-				c := base
-				c.tier = 4
-				tier4Warming = append(tier4Warming, c)
-			case "absent":
-				c := base
-				c.tier = 4
-				tier4Absent = append(tier4Absent, c)
+		var found *types.NodeModel
+		for i := range rec.Models {
+			if rec.Models[i].ModelID == req.ModelID {
+				found = &rec.Models[i]
+				break
 			}
 		}
-		return nil
-	})
+		if found == nil {
+			c := base
+			c.tier = 4
+			tier4Absent = append(tier4Absent, c)
+			continue
+		}
+		if found.MaxSlots > 0 {
+			base.calibratedMaxSlots = found.MaxSlots
+		}
+		switch found.State {
+		case "loaded":
+			if found.MaxSlots > 0 && found.ActiveSlots < found.MaxSlots {
+				c := base
+				if found.ActiveSlots == 0 {
+					c.tier = 1
+					tier1 = append(tier1, c)
+				} else {
+					c.tier = 2
+					tier2 = append(tier2, c)
+				}
+			}
+		case "on_disk":
+			c := base
+			c.tier = 3
+			tier3 = append(tier3, c)
+		case "loading", "downloading":
+			c := base
+			c.tier = 4
+			tier4Warming = append(tier4Warming, c)
+		case "absent":
+			c := base
+			c.tier = 4
+			tier4Absent = append(tier4Absent, c)
+		}
+	}
 
 	// Tier 1 (idle loaded) & Tier 2 (busy loaded with spare slot)
 	tryClaimLoaded := func(cands []nodeCandidate, tier int) (*ClaimedRoute, bool) {

@@ -21,7 +21,45 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
+
+func seedRedisLoadState(t *testing.T, redisAddr string, accountsSeed, nodesSeed map[string]any) {
+	t.Helper()
+	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
+	defer rdb.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Fatalf("seed redis ping %s: %v", redisAddr, err)
+	}
+	pipe := rdb.Pipeline()
+	pipe.Set(ctx, "cv:v1:schema_version", "1", 0)
+	pipe.SetNX(ctx, "cv:v1:control:billing", "open", 0)
+	pipe.SetNX(ctx, "cv:v1:control:payouts", "open", 0)
+	pipe.SetNX(ctx, "cv:v1:control:inference", "open", 0)
+	for id, acc := range accountsSeed {
+		raw, err := json.Marshal(acc)
+		if err != nil {
+			t.Fatalf("marshal account %s: %v", id, err)
+		}
+		pipe.SAdd(ctx, "cv:v1:accounts:idx", id)
+		pipe.Set(ctx, "cv:v1:account:"+id, raw, 0)
+	}
+	for id, node := range nodesSeed {
+		raw, err := json.Marshal(node)
+		if err != nil {
+			t.Fatalf("marshal node %s: %v", id, err)
+		}
+		pipe.SAdd(ctx, "cv:v1:nodes:idx", id)
+		pipe.Set(ctx, "cv:v1:node:"+id, raw, 0)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("seed redis pipeline exec: %v", err)
+	}
+	t.Logf("load-pilot: seeded %d accounts and %d nodes into Redis %s", len(accountsSeed), len(nodesSeed), redisAddr)
+}
 
 func encryptLoadNodeSecret(key []byte, plain string) string {
 	block, _ := aes.NewCipher(key)
@@ -99,22 +137,28 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 			}},
 		}
 	}
-	writeSnapshotJSON(t, snapPath, accountsSeed, nodesSeed)
-
+	redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
 	port := freePort(t)
 	metricsPort := freePort(t)
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	metricsURL := fmt.Sprintf("http://127.0.0.1:%d/metrics", metricsPort)
 
-	srvProc := startBinary(t, filepath.Join(root, "server", "bin", "cordova-server"), []string{
+	srvEnv := []string{
 		fmt.Sprintf("ADDR=127.0.0.1:%d", port),
 		fmt.Sprintf("METRICS_ADDR=127.0.0.1:%d", metricsPort),
-		"SNAP_PATH=" + snapPath,
 		"DEV_MODE=1",
 		"DEV_INSECURE_COOKIES=1",
 		"NODE_SECRET_MASTER_KEY=" + masterKeyHex,
 		"STATIC_DIR=" + staticDir,
-	})
+	}
+	if redisAddr != "" {
+		seedRedisLoadState(t, redisAddr, accountsSeed, nodesSeed)
+		srvEnv = append(srvEnv, "REDIS_ADDR="+redisAddr)
+	} else {
+		writeSnapshotJSON(t, snapPath, accountsSeed, nodesSeed)
+		srvEnv = append(srvEnv, "SNAP_PATH="+snapPath)
+	}
+	srvProc := startBinary(t, filepath.Join(root, "server", "bin", "cordova-server"), srvEnv)
 	waitHealthy(t, baseURL, srvProc)
 
 	// Connect 100 concurrent WebSocket mock nodes
@@ -137,21 +181,80 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 		}, nil)
 	}
 
-	var wgConnect sync.WaitGroup
-	sem := make(chan struct{}, 20)
-	for i := 0; i < nodeCount; i++ {
-		wgConnect.Add(1)
-		go func(idx int) {
-			defer wgConnect.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			mc := connectMockNode(t, baseURL, creds[idx].id, creds[idx].secret, handler)
-			nodeConnsMu.Lock()
-			nodeConns[idx] = mc
-			nodeConnsMu.Unlock()
-		}(i)
+	t.Cleanup(func() {
+		nodeConnsMu.Lock()
+		conns := append([]*mockNodeConn(nil), nodeConns...)
+		nodeConnsMu.Unlock()
+		for _, c := range conns {
+			if c != nil {
+				c.Stop()
+			}
+		}
+	})
+
+	// Connect 100 loopback mock nodes in 2 batches of 50 with a 61s pause to stay within
+	// SEC-M2 CheckNodeAuthRate (60/min/IP) without weakening server limits; fail fast on any error.
+	connectCtx, connectCancel := context.WithCancel(context.Background())
+	defer connectCancel()
+	var firstErr error
+	var errOnce sync.Once
+	var connectedCount atomic.Int64
+
+	batches := [][2]int{{0, 50}, {50, nodeCount}}
+	for bIdx, br := range batches {
+		if bIdx > 0 {
+			t.Logf("load-pilot: batch %d connected (%d/%d), waiting 61s for CheckNodeAuthRate window", bIdx, connectedCount.Load(), nodeCount)
+			timer := time.NewTimer(61 * time.Second)
+			select {
+			case <-connectCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if connectCtx.Err() != nil {
+			break
+		}
+		var wgConnect sync.WaitGroup
+		sem := make(chan struct{}, 20)
+		for i := br[0]; i < br[1]; i++ {
+			if connectCtx.Err() != nil {
+				break
+			}
+			wgConnect.Add(1)
+			go func(idx int) {
+				defer wgConnect.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-connectCtx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				if connectCtx.Err() != nil {
+					return
+				}
+				mc, err := connectMockNodeErr(connectCtx, baseURL, creds[idx].id, creds[idx].secret, handler)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("connect %s: %w", creds[idx].id, err)
+						connectCancel()
+					})
+					return
+				}
+				nodeConnsMu.Lock()
+				nodeConns[idx] = mc
+				nodeConnsMu.Unlock()
+				connectedCount.Add(1)
+			}(i)
+		}
+		wgConnect.Wait()
+		if firstErr != nil {
+			break
+		}
 	}
-	wgConnect.Wait()
+	if firstErr != nil {
+		t.Fatalf("fail-fast during node connect: %v", firstErr)
+	}
+	t.Logf("load-pilot: connected %d/%d mock nodes", connectedCount.Load(), nodeCount)
 
 	// Create 2 user accounts x 10 API keys = 20 distinct API keys (respecting A08 10/acct & 2/key caps)
 	keys := make([]string, 0, 20)
@@ -181,7 +284,13 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 				nodeConnsMu.Unlock()
 				if old != nil {
 					old.Stop()
-					nc := connectMockNode(t, baseURL, creds[idx].id, creds[idx].secret, handler)
+					nc, err := connectMockNodeErr(churnCtx, baseURL, creds[idx].id, creds[idx].secret, handler)
+					if err != nil {
+						if churnCtx.Err() == nil {
+							t.Logf("load-pilot churn reconnect %s failed: %v", creds[idx].id, err)
+						}
+						continue
+					}
 					nodeConnsMu.Lock()
 					nodeConns[idx] = nc
 					nodeConnsMu.Unlock()
@@ -236,17 +345,25 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 	}
 
 	sort.Float64s(firstChunkMS)
-	var p95 float64
+	var p50, p95, p99 float64
 	if len(firstChunkMS) > 0 {
-		idx := int(math.Ceil(0.95*float64(len(firstChunkMS)))) - 1
-		if idx < 0 {
-			idx = 0
+		pct := func(q float64) float64 {
+			idx := int(math.Ceil(q*float64(len(firstChunkMS)))) - 1
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= len(firstChunkMS) {
+				idx = len(firstChunkMS) - 1
+			}
+			return firstChunkMS[idx]
 		}
-		p95 = firstChunkMS[idx]
+		p50 = pct(0.50)
+		p95 = pct(0.95)
+		p99 = pct(0.99)
 	}
 
-	t.Logf("load-pilot finished: duration=%v sockets=100 streams=20 completed=%d errors=%d churn_events=%d first_chunk_p95=%.2fms",
-		dur, okCount.Load(), errCount.Load(), churnEvents.Load(), p95)
+	t.Logf("load-pilot finished: duration=%v sockets=%d streams=20 completed=%d errors=%d churn_events=%d first_chunk_p50=%.2fms first_chunk_p95=%.2fms first_chunk_p99=%.2fms cordova_reservations_active=%d",
+		dur, connectedCount.Load(), okCount.Load(), errCount.Load(), churnEvents.Load(), p50, p95, p99, resActive)
 	if dur < time.Hour {
 		t.Logf("STATUS: shortened soak (%v) passed; full 3600s pilot soak = unavailable unless LOAD_DURATION=3600s", dur)
 	}

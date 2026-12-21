@@ -471,23 +471,8 @@ func (s *Server) handleNodeChallenge(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.Store.Now()
 	exp := now.Add(60 * time.Second)
-	var exists bool
-	if err := s.Store.WithLock(func(tx *store.Tx) error {
-		for k, ch := range tx.NodeChallenges {
-			if now.After(ch.ExpiresAt) {
-				delete(tx.NodeChallenges, k)
-			}
-		}
-		if n, ok := tx.Nodes[req.NodeID]; ok && n.RevokedAt == nil {
-			exists = true
-			tx.NodeChallenges[nonce] = &store.NodeChallenge{
-				Nonce:     nonce,
-				NodeID:    req.NodeID,
-				ExpiresAt: exp,
-			}
-		}
-		return nil
-	}); err != nil {
+	exists, err := store.CreateNodeChallenge(r.Context(), s.Store, req.NodeID, nonce, now, exp)
+	if err != nil {
 		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
 		return
 	}
@@ -520,33 +505,17 @@ func (s *Server) handleNodeAuthToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	now := s.Store.Now()
-	var secretVer int
-	err := s.Store.WithLock(func(tx *store.Tx) error {
-		for k, ch := range tx.NodeChallenges {
-			if now.After(ch.ExpiresAt) {
-				delete(tx.NodeChallenges, k)
-			}
-		}
-		ch, ok := tx.NodeChallenges[req.Nonce]
-		if !ok || ch.NodeID != req.NodeID || now.After(ch.ExpiresAt) {
-			return store.ErrNotFound
-		}
-		delete(tx.NodeChallenges, req.Nonce)
-		n, ok := tx.Nodes[req.NodeID]
-		if !ok || n.RevokedAt != nil {
-			return store.ErrNotFound
-		}
-		plainSecret, err := s.Auth.DecryptNodeSecret(n.SecretHash)
-		if err != nil || !auth.VerifyNodeProof(plainSecret, req.NodeID, req.Nonce, req.Proof) {
-			return store.ErrConflict
-		}
-		secretVer = n.SecretVersion
-		return nil
-	})
+	nodeRec, err := store.ConsumeNodeChallengeAndGetNode(r.Context(), s.Store, req.NodeID, req.Nonce, now)
 	if err != nil {
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid node proof or expired challenge", nil)
 		return
 	}
+	plainSecret, err := s.Auth.DecryptNodeSecret(nodeRec.SecretHash)
+	if err != nil || !auth.VerifyNodeProof(plainSecret, req.NodeID, req.Nonce, req.Proof) {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid node proof or expired challenge", nil)
+		return
+	}
+	secretVer := nodeRec.SecretVersion
 	jti := uuid.NewString()
 	tok, exp, err := s.Auth.MintNodeJWT(req.NodeID, secretVer, jti, now)
 	if err != nil {

@@ -36,22 +36,7 @@ func (s *Server) resolveAPIKey(r *http.Request) (*store.APIKeyRecord, error) {
 	secret := strings.TrimPrefix(ah, "Bearer ")
 	verifier := s.Auth.HashWithPepper(secret)
 	now := s.Store.Now()
-	var out *store.APIKeyRecord
-	err := s.Store.WithLock(func(tx *store.Tx) error {
-		id, ok := tx.KeyHashIndex[verifier]
-		if !ok {
-			return store.ErrNotFound
-		}
-		k := tx.APIKeys[id]
-		if k == nil || k.RevokedAt != nil {
-			return store.ErrNotFound
-		}
-		k.LastUsedAt = &now
-		cp := *k
-		out = &cp
-		return nil
-	})
-	return out, err
+	return store.ResolveAPIKeyByHash(r.Context(), s.Store, verifier, now)
 }
 
 func (s *Server) findCatalogModel(id string) (types.Model, bool) {
@@ -534,20 +519,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if s.Metrics != nil {
 			s.Metrics.RequestsTotal.Add(1)
 		}
-		if err := s.Store.WithLock(func(tx *store.Tx) error {
-			tx.Usage = append(tx.Usage, store.UsageRecord{
-				RequestID:            requestID,
-				AccountID:            key.AccountID,
-				APIKeyID:             key.ID,
-				ModelID:              model.ID,
-				Status:               "accepted",
-				InputTokens:          inputTokens,
-				Billable:             billable,
-				TokenizationVerified: prep.Verified,
-				BillingNote:          billingNote,
-				CreatedAt:            now,
-			})
-			return nil
+		if err := store.RecordUsageAccepted(context.Background(), s.Store, store.UsageRecord{
+			RequestID:            requestID,
+			AccountID:            key.AccountID,
+			APIKeyID:             key.ID,
+			ModelID:              model.ID,
+			Status:               "accepted",
+			InputTokens:          inputTokens,
+			Billable:             billable,
+			TokenizationVerified: prep.Verified,
+			BillingNote:          billingNote,
+			CreatedAt:            now,
 		}); err != nil {
 			return false
 		}
@@ -670,24 +652,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			claimedLeaseID = claimed.LeaseID
 		} else {
 			candidates := s.Hub.CandidateNodesForModel(model.ID)
-			_ = s.Store.WithReadLock(func(tx *store.Tx) error {
-				for _, nid := range candidates {
-					if tried[nid] {
-						continue
-					}
-					var owner string
-					if n, ok := tx.Nodes[nid]; ok {
-						owner = n.OwnerAccountID
-					}
-					if owner != "" && triedOwners[owner] {
-						continue
-					}
-					chosenNode = nid
-					ownerAccountID = owner
-					break
+			candNodes, _ := store.GetNodesByIDs(r.Context(), s.Store, candidates)
+			for _, nid := range candidates {
+				if tried[nid] {
+					continue
 				}
-				return nil
-			})
+				var owner string
+				if n, ok := candNodes[nid]; ok && n != nil {
+					owner = n.OwnerAccountID
+				}
+				if owner != "" && triedOwners[owner] {
+					continue
+				}
+				chosenNode = nid
+				ownerAccountID = owner
+				break
+			}
 			if chosenNode == "" {
 				if rErr := refundAttempt(); rErr != nil {
 					w.Header().Set("Retry-After", "5")
@@ -1127,12 +1107,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			elapsedDur := time.Since(startTime)
 			elapsedMS := elapsedDur.Milliseconds()
 			var benchTPS float64
-			_ = s.Store.WithReadLock(func(tx *store.Tx) error {
-				if n, ok := tx.Nodes[chosenNode]; ok && n != nil && n.ThroughputTPS != nil {
+			if nodesMap, err := store.GetNodesByIDs(context.Background(), s.Store, []string{chosenNode}); err == nil {
+				if n, ok := nodesMap[chosenNode]; ok && n != nil && n.ThroughputTPS != nil {
 					benchTPS = *n.ThroughputTPS
 				}
-				return nil
-			})
+			}
 			throughputSignal := antifraud.CheckThroughputAnomaly(outTok, elapsedDur, benchTPS)
 			if throughputSignal == antifraud.SignalT03InflatedTPS {
 				log.Printf("antifraud signal=%s node_id=%s request_id=%s", throughputSignal, chosenNode, requestID)
@@ -1193,13 +1172,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				}(qCtx, chosenNode)
 			}
 			if billable {
-				_ = s.Store.WithLock(func(tx *store.Tx) error {
-					store.EmitEventLocked(tx, key.AccountID, "billing", key.AccountID)
-					if ownerAccountID != "" && ownerAccountID != key.AccountID {
-						store.EmitEventLocked(tx, ownerAccountID, "billing", ownerAccountID)
-					}
-					return nil
-				})
+				_ = store.EmitLiveEvent(context.Background(), s.Store, key.AccountID, "billing", key.AccountID)
+				if ownerAccountID != "" && ownerAccountID != key.AccountID {
+					_ = store.EmitLiveEvent(context.Background(), s.Store, ownerAccountID, "billing", ownerAccountID)
+				}
 			}
 			s.Hub.NotifyAccount(key.AccountID, "usage", requestID)
 			if billable {
@@ -1402,25 +1378,7 @@ func (s *Server) markUsageTerminal(requestID, status string, outTokens int, char
 	}
 	now := s.Store.Now()
 	lat := time.Since(start).Milliseconds()
-	matched := false
-	_ = s.Store.WithLock(func(tx *store.Tx) error {
-		for i := len(tx.Usage) - 1; i >= 0; i-- {
-			if tx.Usage[i].RequestID == requestID {
-				matched = true
-				tx.Usage[i].Status = status
-				tx.Usage[i].OutputTokens = outTokens
-				if status != "recovering" {
-					c := charged
-					tx.Usage[i].ChargedPiconero = &c
-				}
-				tx.Usage[i].LatencyMS = &lat
-				tx.Usage[i].FinishedAt = &now
-				store.EmitEventLocked(tx, tx.Usage[i].AccountID, "usage", requestID)
-				break
-			}
-		}
-		return nil
-	})
+	_, matched, _ := store.UpdateUsageTerminal(context.Background(), s.Store, requestID, status, outTokens, charged, lat, now)
 	if matched && s.Metrics != nil {
 		if status == "settled" {
 			s.Metrics.RequestsSettled.Add(1)

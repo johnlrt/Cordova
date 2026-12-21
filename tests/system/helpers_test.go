@@ -297,42 +297,80 @@ func (m *mockNodeConn) Stop() {
 
 func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler mockInferenceHandler) *mockNodeConn {
 	t.Helper()
+	mc, err := connectMockNodeErr(context.Background(), baseURL, nodeID, nodeSecret, handler)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	t.Cleanup(func() { mc.Stop() })
+	return mc
+}
+
+func connectMockNodeErr(parentCtx context.Context, baseURL, nodeID, nodeSecret string, handler mockInferenceHandler) (*mockNodeConn, error) {
 	cli := &http.Client{Timeout: 5 * time.Second}
 	cBody, _ := json.Marshal(map[string]any{"node_id": nodeID})
-	cResp, err := cli.Post(baseURL+"/api/node/auth/challenge", "application/json", bytes.NewReader(cBody))
+	cReq, err := http.NewRequestWithContext(parentCtx, http.MethodPost, baseURL+"/api/node/auth/challenge", bytes.NewReader(cBody))
 	if err != nil {
-		t.Fatalf("node challenge: %v", err)
+		return nil, fmt.Errorf("node challenge req: %w", err)
+	}
+	cReq.Header.Set("Content-Type", "application/json")
+	cResp, err := cli.Do(cReq)
+	if err != nil {
+		return nil, fmt.Errorf("node challenge: %w", err)
+	}
+	cRespBody, _ := io.ReadAll(cResp.Body)
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("node challenge status=%d body=%s", cResp.StatusCode, strings.TrimSpace(string(cRespBody)))
 	}
 	var chal struct {
 		Nonce string `json:"nonce"`
 	}
-	_ = json.NewDecoder(cResp.Body).Decode(&chal)
-	cResp.Body.Close()
+	if err := json.Unmarshal(cRespBody, &chal); err != nil {
+		return nil, fmt.Errorf("node challenge decode: %w", err)
+	}
+	if chal.Nonce == "" {
+		return nil, fmt.Errorf("node challenge returned empty nonce: %s", strings.TrimSpace(string(cRespBody)))
+	}
 
 	tBody, _ := json.Marshal(map[string]any{
 		"node_id": nodeID,
 		"nonce":   chal.Nonce,
 		"proof":   computeNodeProof(nodeSecret, nodeID, chal.Nonce),
 	})
-	tResp, err := cli.Post(baseURL+"/api/node/auth/token", "application/json", bytes.NewReader(tBody))
-	if err != nil || tResp.StatusCode != 200 {
-		t.Fatalf("node token status=%v err=%v", tResp.StatusCode, err)
+	tReq, err := http.NewRequestWithContext(parentCtx, http.MethodPost, baseURL+"/api/node/auth/token", bytes.NewReader(tBody))
+	if err != nil {
+		return nil, fmt.Errorf("node token req: %w", err)
+	}
+	tReq.Header.Set("Content-Type", "application/json")
+	tResp, err := cli.Do(tReq)
+	if err != nil {
+		return nil, fmt.Errorf("node token err=%w", err)
+	}
+	tRespBody, _ := io.ReadAll(tResp.Body)
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("node token status=%d body=%s", tResp.StatusCode, strings.TrimSpace(string(tRespBody)))
 	}
 	var tok struct {
 		AccessToken string `json:"access_token"`
 	}
-	_ = json.NewDecoder(tResp.Body).Decode(&tok)
-	tResp.Body.Close()
+	if err := json.Unmarshal(tRespBody, &tok); err != nil || tok.AccessToken == "" {
+		return nil, fmt.Errorf("node token decode err=%v body=%s", err, strings.TrimSpace(string(tRespBody)))
+	}
 
 	wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/api/node/ws"
-	ctx, cancel := context.WithCancel(context.Background())
-	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+	wsConn, wsResp, err := websocket.Dial(parentCtx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok.AccessToken}},
 	})
 	if err != nil {
-		cancel()
-		t.Fatalf("node ws dial: %v", err)
+		if wsResp != nil && wsResp.Body != nil {
+			b, _ := io.ReadAll(wsResp.Body)
+			_ = wsResp.Body.Close()
+			return nil, fmt.Errorf("node ws dial (status=%d body=%s): %w", wsResp.StatusCode, strings.TrimSpace(string(b)), err)
+		}
+		return nil, fmt.Errorf("node ws dial: %w", err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 
 	hw := map[string]any{
 		"platform": "linux", "arch": "x86_64", "backend": "cpu",
@@ -371,10 +409,11 @@ func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler m
 		"hardware": hw, "hwid_hash": strings.Repeat("a", 64),
 	}, nil)
 
-	_, rawWelcome, err := wsConn.Read(ctx)
+	_, rawWelcome, err := wsConn.Read(parentCtx)
 	if err != nil {
 		cancel()
-		t.Fatalf("read welcome: %v", err)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "welcome_err")
+		return nil, fmt.Errorf("read welcome: %w", err)
 	}
 	var welcome struct {
 		Type      string  `json:"type"`
@@ -383,7 +422,8 @@ func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler m
 	_ = json.Unmarshal(rawWelcome, &welcome)
 	if welcome.Type != "welcome" || welcome.SessionID == nil {
 		cancel()
-		t.Fatalf("expected welcome, got %s", string(rawWelcome))
+		_ = wsConn.Close(websocket.StatusNormalClosure, "bad_welcome")
+		return nil, fmt.Errorf("expected welcome, got %s", string(rawWelcome))
 	}
 	sessionID = *welcome.SessionID
 
@@ -464,10 +504,11 @@ func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler m
 	}}
 	sendFrame("heartbeat", nil, map[string]any{"active_leases": []string{}, "hardware": hw, "models": models}, nil)
 	for {
-		_, rawAck, rErr := wsConn.Read(ctx)
+		_, rawAck, rErr := wsConn.Read(parentCtx)
 		if rErr != nil {
 			cancel()
-			t.Fatalf("read heartbeat.ack: %v", rErr)
+			_ = wsConn.Close(websocket.StatusNormalClosure, "ack_err")
+			return nil, fmt.Errorf("read heartbeat.ack: %w", rErr)
 		}
 		if handleFrame(rawAck) == "heartbeat.ack" {
 			break
@@ -486,8 +527,7 @@ func connectMockNode(t *testing.T, baseURL, nodeID, nodeSecret string, handler m
 		}
 	}()
 
-	t.Cleanup(func() { mc.Stop() })
-	return mc
+	return mc, nil
 }
 
 func doChatCompletion(t *testing.T, baseURL, apiKey string, stream bool, prompt string) (int, string, time.Duration) {
