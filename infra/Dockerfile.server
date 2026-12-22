@@ -21,7 +21,8 @@ RUN CGO_ENABLED=0 go build -o /cordova-server ./cmd/cordova-server \
  && CGO_ENABLED=0 go build -o /cordova-migrate ./cmd/migrate
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
-RUN adduser -D -u 10001 cordova
+RUN apk upgrade --no-cache \
+ && adduser -D -u 10001 cordova
 WORKDIR /app
 COPY --from=back /cordova-* /app/
 COPY --from=front /app/frontend/build /app/frontend-build

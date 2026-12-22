@@ -8,7 +8,8 @@ RUN npm run build
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # hadolint ignore=SC2016
-RUN apk add --no-cache nginx=1.30.9-r0 \
+RUN apk upgrade --no-cache \
+ && apk add --no-cache nginx=1.30.9-r0 \
  && sed -i -e '/^user[[:space:]]\+/d' -e 's|^pid[[:space:]]\+.*|pid /tmp/nginx.pid;|' /etc/nginx/nginx.conf \
  && (grep -q '^pid ' /etc/nginx/nginx.conf || sed -i '1i pid /tmp/nginx.pid;' /etc/nginx/nginx.conf) \
  && printf 'server {\n  listen 8081;\n  server_tokens off;\n  root /usr/share/nginx/html;\n  index index.html;\n  location / {\n    try_files $uri $uri/ /index.html;\n  }\n}\n' > /etc/nginx/http.d/default.conf \

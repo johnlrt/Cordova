@@ -1,6 +1,7 @@
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # hadolint ignore=SC2016
-RUN apk add --no-cache nginx=1.30.9-r0 \
+RUN apk upgrade --no-cache \
+ && apk add --no-cache nginx=1.30.9-r0 \
  && rm -rf /etc/nginx/http.d/* \
  && mkdir -p /etc/nginx/conf.d /etc/nginx/certs /var/cache/nginx /var/lib/nginx/tmp /var/lib/nginx/logs /var/log/nginx \
  && ln -sf /dev/stderr /var/lib/nginx/logs/error.log \

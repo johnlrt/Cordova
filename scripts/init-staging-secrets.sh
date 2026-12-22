@@ -164,8 +164,12 @@ case "$MONERO_NET" in
   *) die "--network must be stagenet or testnet (got: $MONERO_NET)" ;;
 esac
 
-[[ "$CERT_DAYS" =~ ^[0-9]+$ ]] && [ "$CERT_DAYS" -gt 0 ] || die "--cert-days must be a positive integer"
-[[ "$CA_DAYS" =~ ^[0-9]+$ ]] && [ "$CA_DAYS" -gt 0 ] || die "--ca-days must be a positive integer"
+if ! { [[ "$CERT_DAYS" =~ ^[0-9]+$ ]] && [ "$CERT_DAYS" -gt 0 ]; }; then
+  die "--cert-days must be a positive integer"
+fi
+if ! { [[ "$CA_DAYS" =~ ^[0-9]+$ ]] && [ "$CA_DAYS" -gt 0 ]; }; then
+  die "--ca-days must be a positive integer"
+fi
 [ -f "$ACL_TEMPLATE" ] || die "missing Redis ACL template: $ACL_TEMPLATE"
 
 # Convert path for native Windows tools (OpenSSL / Docker) when running under Git Bash/MSYS2
@@ -824,7 +828,9 @@ fi
 
 # 2. Redis mTLS PKI
 if [ -n "$CA_DIR" ] && [ "$DRY_RUN" -eq 0 ]; then
-  [ -s "$CA_DIR/ca.crt" ] && [ -s "$CA_DIR/ca.key" ] || die "--ca-dir must contain ca.crt and ca.key"
+  if ! { [ -s "$CA_DIR/ca.crt" ] && [ -s "$CA_DIR/ca.key" ]; }; then
+    die "--ca-dir must contain ca.crt and ca.key"
+  fi
   if should_write "$REDIS_TLS_DIR/ca.crt"; then
     cp "$CA_DIR/ca.crt" "$REDIS_TLS_DIR/ca.crt"
     chmod 0644 "$REDIS_TLS_DIR/ca.crt"
