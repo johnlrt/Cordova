@@ -602,8 +602,8 @@ func (r *Router) onNodeStateChange(nodeID, sessionID, ownerID, status string, mo
 	var p50MS int64 = 10000
 	var storeModels []types.NodeModel
 	if r.store != nil {
-		_ = r.store.WithReadLock(func(tx *store.Tx) error {
-			if rec, ok := tx.Nodes[nodeID]; ok {
+		if nodes, err := store.GetNodesByIDs(ctx, r.store, []string{nodeID}); err == nil {
+			if rec, ok := nodes[nodeID]; ok && rec != nil {
 				if ownerID == "" {
 					ownerID = rec.OwnerAccountID
 				}
@@ -618,8 +618,7 @@ func (r *Router) onNodeStateChange(nodeID, sessionID, ownerID, status string, mo
 				}
 				storeModels = rec.Models
 			}
-			return nil
-		})
+		}
 	}
 	if len(models) == 0 {
 		models = storeModels
@@ -687,14 +686,13 @@ func (r *Router) sortCandidates(cands []nodeCandidate) {
 
 func (r *Router) syncNodeFromStore(ctx context.Context, nodeID, sessionID, reqModelID string, implicitLegacy bool) error {
 	var recCopy *store.NodeRecord
-	_ = r.store.WithReadLock(func(tx *store.Tx) error {
-		if rec, ok := tx.Nodes[nodeID]; ok {
+	if nodes, err := store.GetNodesByIDs(ctx, r.store, []string{nodeID}); err == nil {
+		if rec, ok := nodes[nodeID]; ok && rec != nil {
 			cp := *rec
 			cp.Models = append([]types.NodeModel(nil), rec.Models...)
 			recCopy = &cp
 		}
-		return nil
-	})
+	}
 	if recCopy == nil {
 		return ErrNoCapacity
 	}
@@ -1048,29 +1046,21 @@ func (r *Router) ClaimNodeLease(ctx context.Context, targetNodeID string, req Ro
 	now := r.store.Now().UTC()
 	var ownerID string
 	var eligible bool
-	_ = r.store.WithReadLock(func(tx *store.Tx) error {
-		rec, exists := tx.Nodes[targetNodeID]
-		if !exists || rec == nil || rec.RevokedAt != nil || isUnavailableStatus(rec.Status) {
-			return nil
-		}
-		if rec.Rank != nil && *rec.Rank == 0 {
-			return nil
-		}
-		if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
-			return nil
-		}
-		if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
-			return nil
-		}
-		for _, m := range rec.Models {
-			if m.ModelID == req.ModelID && m.State == "loaded" && m.MaxSlots > 0 && m.ActiveSlots < m.MaxSlots {
-				ownerID = rec.OwnerAccountID
-				eligible = true
-				break
+	if nodes, err := store.GetNodesByIDs(ctx, r.store, []string{targetNodeID}); err == nil {
+		if rec, exists := nodes[targetNodeID]; exists && rec != nil && rec.RevokedAt == nil && !isUnavailableStatus(rec.Status) {
+			if (rec.Rank == nil || *rec.Rank != 0) &&
+				rec.LastSeenAt != nil && now.Sub(*rec.LastSeenAt) <= 45*time.Second &&
+				rec.LastBenchmarkAt != nil && now.Sub(*rec.LastBenchmarkAt) <= 24*time.Hour {
+				for _, m := range rec.Models {
+					if m.ModelID == req.ModelID && m.State == "loaded" && m.MaxSlots > 0 && m.ActiveSlots < m.MaxSlots {
+						ownerID = rec.OwnerAccountID
+						eligible = true
+						break
+					}
+				}
 			}
 		}
-		return nil
-	})
+	}
 	if !eligible {
 		return nil, ErrNoCapacity
 	}

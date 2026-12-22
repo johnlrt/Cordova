@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -441,8 +442,8 @@ func UpdateUsageTerminal(ctx context.Context, st Store, requestID, status string
 	return accountID, matched, err
 }
 
-// EmitLiveEvent appends a live invalidation event using direct INCR/HINCRBY + RPUSH/LTRIM on live:<account>.
-// Uses live:<account> (not live-cache:<account>) so RedisStore.loadTx never hits WRONGTYPE.
+// EmitLiveEvent appends a live invalidation event using direct HINCRBY + XADD (MAXLEN ~ 1000)
+// on live:<account>, matching Hub.NotifyAccount's XRevRangeN stream schema.
 func EmitLiveEvent(ctx context.Context, st Store, accountID, topic, resourceID string) error {
 	if accountID == "" {
 		return nil
@@ -458,25 +459,19 @@ func EmitLiveEvent(ctx context.Context, st Store, accountID, topic, resourceID s
 		}); err != nil {
 			return err
 		}
-		ev := LiveEvent{
-			EventID:    formatEventID(seqCmd.Val()),
-			AccountID:  accountID,
-			Topic:      topic,
-			ResourceID: resourceID,
-			Revision:   revCmd.Val(),
-			Action:     "invalidate",
-		}
-		b, err := json.Marshal(&ev)
-		if err != nil {
-			return err
-		}
-		liveKey := p + "live:" + accountID
-		_, err = rs.Client().Pipelined(ctx, func(pipe redis.Pipeliner) error {
-			pipe.RPush(ctx, liveKey, b)
-			pipe.LTrim(ctx, liveKey, -1000, -1)
-			return nil
-		})
-		return err
+		return rs.Client().XAdd(ctx, &redis.XAddArgs{
+			Stream: p + "live:" + accountID,
+			MaxLen: 1000,
+			Approx: true,
+			Values: map[string]any{
+				"event_id":    formatEventID(seqCmd.Val()),
+				"account_id":  accountID,
+				"topic":       topic,
+				"resource_id": resourceID,
+				"revision":    strconv.FormatInt(revCmd.Val(), 10),
+				"action":      "invalidate",
+			},
+		}).Err()
 	}
 	return st.WithLock(func(tx *Tx) error {
 		EmitEventLocked(tx, accountID, topic, resourceID)

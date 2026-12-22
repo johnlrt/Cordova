@@ -256,18 +256,15 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 	}
 	t.Logf("load-pilot: connected %d/%d mock nodes", connectedCount.Load(), nodeCount)
 
-	// Create 8 user accounts x 10 API keys = 80 distinct API keys (respecting A08 60 req/min/key,
+	// Create 10 user accounts x 8 high-cap API keys = 80 distinct API keys (respecting A08 60 req/min/key,
 	// 10 keys/acct, 2 concurrent/key, 10 concurrent/acct, and RegisterPerMin=20 without weakening limits).
-	// Each worker rotates across 4 keys so ~160 req/min/worker stays at ~40 req/min/key.
-	const numAccounts = 8
-	const keysPerAcct = 10
-	keys := make([]string, 0, numAccounts*keysPerAcct)
+	// Every one of the 20 workers gets exactly 4 disjoint keys (~40 req/min/key < 60).
+	const numAccounts = 10
+	const highCapKeysPerAcct = 8
+	keys := make([]string, 0, numAccounts*highCapKeysPerAcct)
 	for u := 0; u < numAccounts; u++ {
 		uc, _ := registerUserAndKey(t, baseURL, fmt.Sprintf("loadu%d_%s", u, now.Format("150405")), "500000000000000")
-		// Create 9 additional keys with 100 XMR daily cap; keep the first default-cap key unused or replace?
-		// Use the 9 high-cap keys + replace k0 limit? We can't create 11 keys, so create 9 high-cap keys and
-		// use them cleanly across 20 workers (8*9 = 72 high-cap keys -> 3-4 keys per worker).
-		for k := 1; k < keysPerAcct; k++ {
+		for k := 0; k < highCapKeysPerAcct; k++ {
 			raw := uc.postJSON(t, "/api/keys", map[string]any{
 				"name":                     fmt.Sprintf("lk-%d-%d", u, k),
 				"permissions":              []string{"chat:write", "models:read", "usage:read"},
@@ -283,8 +280,8 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 			}
 		}
 	}
-	if len(keys) < 60 {
-		t.Fatalf("expected at least 60 load-pilot API keys, got %d", len(keys))
+	if len(keys) != numAccounts*highCapKeysPerAcct {
+		t.Fatalf("expected %d load-pilot API keys, got %d", numAccounts*highCapKeysPerAcct, len(keys))
 	}
 
 	// Node churn goroutine: 10%/minute (10 churn events per 60s -> every 6s disconnect + reconnect)

@@ -542,34 +542,44 @@ func (h *Hub) RevokeAccountSessions(accountID string) {
 func (h *Hub) CandidateNodesForModel(modelID string) []string {
 	var candidates []string
 	now := h.store.Now().UTC()
-	_ = h.store.WithReadLock(func(tx *store.Tx) error {
-		h.nodesMu.RLock()
-		defer h.nodesMu.RUnlock()
-		for nodeID := range h.nodes {
-			rec, ok := tx.Nodes[nodeID]
-			if !ok || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" || rec.Status == "quarantined" || (rec.Rank != nil && *rec.Rank == 0) {
-				continue
-			}
-			if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
-				continue
-			}
-			if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
-				continue
-			}
-			eligible := len(rec.Models) == 0
-			for _, m := range rec.Models {
-				if m.ModelID == modelID && m.State == "loaded" && m.ActiveSlots < m.MaxSlots {
-					eligible = true
-					break
-				}
-			}
-			if eligible {
-				candidates = append(candidates, nodeID)
+	h.nodesMu.RLock()
+	nodeIDs := make([]string, 0, len(h.nodes))
+	for nodeID := range h.nodes {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	h.nodesMu.RUnlock()
+	if len(nodeIDs) == 0 {
+		return candidates
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	nodesMap, err := store.GetNodesByIDs(ctx, h.store, nodeIDs)
+	cancel()
+	if err != nil {
+		return candidates
+	}
+	for _, nodeID := range nodeIDs {
+		rec, ok := nodesMap[nodeID]
+		if !ok || rec == nil || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" || rec.Status == "quarantined" || (rec.Rank != nil && *rec.Rank == 0) {
+			continue
+		}
+		if rec.LastSeenAt == nil || now.Sub(*rec.LastSeenAt) > 45*time.Second {
+			continue
+		}
+		if rec.LastBenchmarkAt == nil || now.Sub(*rec.LastBenchmarkAt) > 24*time.Hour {
+			continue
+		}
+		eligible := len(rec.Models) == 0
+		for _, m := range rec.Models {
+			if m.ModelID == modelID && m.State == "loaded" && m.ActiveSlots < m.MaxSlots {
+				eligible = true
+				break
 			}
 		}
-		ranking.SortNodeIDs(candidates, tx.Nodes)
-		return nil
-	})
+		if eligible {
+			candidates = append(candidates, nodeID)
+		}
+	}
+	ranking.SortNodeIDs(candidates, nodesMap)
 	return candidates
 }
 
@@ -577,26 +587,31 @@ func (h *Hub) ModelAvailability(modelID string) string {
 	if len(h.CandidateNodesForModel(modelID)) > 0 {
 		return "ready"
 	}
-	warming := false
-	_ = h.store.WithReadLock(func(tx *store.Tx) error {
-		h.nodesMu.RLock()
-		defer h.nodesMu.RUnlock()
-		for nodeID := range h.nodes {
-			rec, ok := tx.Nodes[nodeID]
-			if !ok || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" || rec.Status == "quarantined" || (rec.Rank != nil && *rec.Rank == 0) {
-				continue
-			}
-			for _, m := range rec.Models {
-				if m.ModelID == modelID && (m.State == "loaded" || m.State == "on_disk" || m.State == "loading" || m.State == "downloading") {
-					warming = true
-					return nil
-				}
+	h.nodesMu.RLock()
+	nodeIDs := make([]string, 0, len(h.nodes))
+	for nodeID := range h.nodes {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	h.nodesMu.RUnlock()
+	if len(nodeIDs) == 0 {
+		return "unavailable"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	nodesMap, err := store.GetNodesByIDs(ctx, h.store, nodeIDs)
+	cancel()
+	if err != nil {
+		return "unavailable"
+	}
+	for _, nodeID := range nodeIDs {
+		rec, ok := nodesMap[nodeID]
+		if !ok || rec == nil || rec.RevokedAt != nil || rec.Status == "revoked" || rec.Status == "draining" || rec.Status == "quarantined" || (rec.Rank != nil && *rec.Rank == 0) {
+			continue
+		}
+		for _, m := range rec.Models {
+			if m.ModelID == modelID && (m.State == "loaded" || m.State == "on_disk" || m.State == "loading" || m.State == "downloading") {
+				return "warming"
 			}
 		}
-		return nil
-	})
-	if warming {
-		return "warming"
 	}
 	return "unavailable"
 }
@@ -699,6 +714,17 @@ func liveEventFromStream(msg redis.XMessage) (store.LiveEvent, bool) {
 }
 
 func (h *Hub) NotifyAccount(accountID, topic, resourceID string) {
+	h.liveMu.RLock()
+	clients := h.liveClients[accountID]
+	list := make([]*liveClient, 0, len(clients))
+	for c := range clients {
+		list = append(list, c)
+	}
+	h.liveMu.RUnlock()
+	if len(list) == 0 {
+		return
+	}
+
 	var matched *store.LiveEvent
 	if rs, ok := h.store.(*store.RedisStore); ok && rs != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -717,8 +743,7 @@ func (h *Hub) NotifyAccount(accountID, topic, resourceID string) {
 				break
 			}
 		}
-	}
-	if matched == nil {
+	} else {
 		_ = h.store.WithReadLock(func(tx *store.Tx) error {
 			evs := tx.LiveEvents[accountID]
 			for i := len(evs) - 1; i >= 0; i-- {
@@ -738,13 +763,6 @@ func (h *Hub) NotifyAccount(accountID, topic, resourceID string) {
 	if matched == nil {
 		return
 	}
-	h.liveMu.RLock()
-	clients := h.liveClients[accountID]
-	list := make([]*liveClient, 0, len(clients))
-	for c := range clients {
-		list = append(list, c)
-	}
-	h.liveMu.RUnlock()
 
 	wire := toLiveEventWire(*matched)
 	for _, c := range list {
