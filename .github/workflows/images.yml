@@ -61,11 +61,11 @@ jobs:
             DIGEST_REF="$(docker inspect --format='{{index .RepoDigests 0}}' "$DST")"
             printf '%s=%s\n' "$svc" "$DIGEST_REF" >> dist-oci/digests.txt
             if [ -n "$COSIGN_KEY" ]; then
-              docker run --rm -e COSIGN_KEY -e COSIGN_PASSWORD -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 sign --yes --key env://COSIGN_KEY "$DIGEST_REF"
-              docker run --rm -e COSIGN_KEY -e COSIGN_PASSWORD -v "$PWD/dist-oci:/sbom:ro" -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 attest --yes --key env://COSIGN_KEY --predicate "/sbom/sbom-${svc}.cdx.json" --type cyclonedx "$DIGEST_REF"
+              docker run --rm -u 0:0 -e DOCKER_CONFIG=/root/.docker -e COSIGN_KEY -e COSIGN_PASSWORD -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 sign --yes --key env://COSIGN_KEY "$DIGEST_REF"
+              docker run --rm -u 0:0 -e DOCKER_CONFIG=/root/.docker -e COSIGN_KEY -e COSIGN_PASSWORD -v "$PWD/dist-oci:/sbom:ro" -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 attest --yes --key env://COSIGN_KEY --predicate "/sbom/sbom-${svc}.cdx.json" --type cyclonedx "$DIGEST_REF"
             else
-              docker run --rm -e ACTIONS_ID_TOKEN_REQUEST_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 sign --yes "$DIGEST_REF"
-              docker run --rm -e ACTIONS_ID_TOKEN_REQUEST_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -v "$PWD/dist-oci:/sbom:ro" -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 attest --yes --predicate "/sbom/sbom-${svc}.cdx.json" --type cyclonedx "$DIGEST_REF"
+              docker run --rm -u 0:0 -e DOCKER_CONFIG=/root/.docker -e ACTIONS_ID_TOKEN_REQUEST_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 sign --yes "$DIGEST_REF"
+              docker run --rm -u 0:0 -e DOCKER_CONFIG=/root/.docker -e ACTIONS_ID_TOKEN_REQUEST_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -v "$PWD/dist-oci:/sbom:ro" -v "$HOME/.docker:/root/.docker:ro" gcr.io/projectsigstore/cosign:v2.4.3@sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7 attest --yes --predicate "/sbom/sbom-${svc}.cdx.json" --type cyclonedx "$DIGEST_REF"
             fi
           done
           python3 - <<'PY'
