@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
@@ -128,6 +129,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  MONERO_NETWORK           stagenet | testnet | mainnet (default stagenet)\n")
 		fmt.Fprintf(os.Stderr, "  PUBLIC_ORIGIN            Public base URL (e.g. https://cordova.example.invalid)\n")
 		fmt.Fprintf(os.Stderr, "  CATALOG_VERSION          UUIDv4 catalog version (default %s)\n", defaultCatalogVersion)
+		fmt.Fprintf(os.Stderr, "  CATALOG_MANIFESTS_FILE   Optional path to signed CatalogManifest JSON file\n")
+		fmt.Fprintf(os.Stderr, "  CATALOG_PUBKEY_HEX       Optional 64-hex Ed25519 key to verify CATALOG_MANIFESTS_FILE at startup\n")
 		fmt.Fprintf(os.Stderr, "  API_KEY_PEPPER           Secret pepper (>=32 chars in prod)\n")
 		fmt.Fprintf(os.Stderr, "  NODE_SECRET_MASTER_KEY   32-byte/64-hex master key for node secrets\n")
 		fmt.Fprintf(os.Stderr, "  NODE_JWT_PRIVATE_KEY     Ed25519 private key (PEM/hex/base64)\n")
@@ -318,6 +321,20 @@ func main() {
 
 	hub := ws.NewHub(st, authCfg, catalog, bus)
 	hub.SetCatalogVersion(catalogVersion)
+	catalogManifests, err := configureCatalogManifests(
+		os.Getenv("CATALOG_MANIFESTS_FILE"),
+		os.Getenv("CATALOG_PUBKEY_HEX"),
+		catalogVersion,
+	)
+	if err != nil {
+		fatal("catalog manifests init: %v", err)
+	}
+	if len(catalogManifests) > 0 {
+		if err := hub.SetCatalogManifests(catalogManifests); err != nil {
+			fatal("catalog manifests apply: %v", err)
+		}
+		log.Printf("loaded signed catalog manifests (%s): %d", strings.NewReplacer("\r", "", "\n", "").Replace(catalogVersion), len(catalogManifests)) // #nosec G706 -- operator startup env config sanitized
+	}
 	srv := httpapi.NewServer(st, authCfg, tok, wal, hub, catalog, devMode, staticDir)
 	benchTracker := antifraud.NewBenchmarkTracker(st, bus)
 	benchTracker.Metrics = srv.Metrics
@@ -477,4 +494,19 @@ func configureTokenizer(tokURL, tokSecret, catalogVersion, pinsPath string) (tok
 		return nil, 0, err
 	}
 	return hc, len(pins), nil
+}
+
+func configureCatalogManifests(manifestsPath, pubKeyHex, catalogVersion string) ([]contracts.CatalogManifest, error) {
+	var pub ed25519.PublicKey
+	if strings.TrimSpace(pubKeyHex) != "" {
+		parsed, err := ws.ParseCatalogPublicKeyHex(pubKeyHex)
+		if err != nil {
+			return nil, err
+		}
+		pub = parsed
+	}
+	if strings.TrimSpace(manifestsPath) == "" {
+		return nil, nil
+	}
+	return ws.LoadCatalogManifestsFile(manifestsPath, strings.TrimSpace(catalogVersion), pub)
 }

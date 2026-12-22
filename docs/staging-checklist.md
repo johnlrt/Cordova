@@ -288,6 +288,6 @@
 - [ ] Поднять `redis-replica` на Host B (`infra/compose.replica.yaml`) и подтвердить `INFO replication` (`role:master`, `connected_slaves:1`) на Host A и успешные записи с `REDIS_REQUIRE_REPLICA=1`.
 - [ ] Зарегистрировать SCRAM-SHA-256 пользователей, топики (`infra/kafka/topics.json`) и ACL (`infra/kafka/acl-plan.json`) в Kafka 4.0 KRaft.
 - [ ] Выполнить живую проверку `I7` (раздел 3: `firing` -> webhook -> `resolved`).
-- [ ] Пройти оба живых гейта из [docs/staging-m0-stagenet-runbook.md](staging-m0-stagenet-runbook.md): Gate 1 (`CORDOVA_LIVE_GGUF` + pinned `llama-server` + подписанный `CatalogManifest`) и Gate 2 (синхронизированный `monerod --stagenet` + `make test-payments-stagenet` + сверка `diff = 0`).
+- [ ] Пройти оба живых гейта из [docs/staging-m0-stagenet-runbook.md](staging-m0-stagenet-runbook.md): Gate 1 (`CORDOVA_TEST_GGUF` + pinned `llama-server` + подписанный `CatalogManifest`) и Gate 2 (синхронизированный `monerod --stagenet` + `MONERO_WALLET_RPC` + `make test-payments-stagenet` + сверка `diff = 0`).
 - [ ] Провести `bash scripts/restore-drill.sh` против staging `restic`-репозитория и зафиксировать `RPO`/`RTO`.
 - [ ] Выполнить `LOAD_DURATION=3600s make load-pilot` и 10m fuzz-прогоны (если ещё не закрыты в stress-test коммите) — **только после всех галочек** рассматривать вопрос о `production-pilot` и отдельном решении по `MONERO_NETWORK=mainnet`.

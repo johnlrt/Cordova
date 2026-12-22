@@ -52,7 +52,8 @@ fi
 
 echo "=== Spike 3: Tokenizer / Template Parity ==="
 (cd server && go test -race -v ./internal/tokenizer)
-if [ -n "${LLAMA_SERVER_BIN:-}" ] && [ -n "${LLAMA_MODEL_GGUF:-}" ]; then
+GGUF_PATH="${CORDOVA_TEST_GGUF:-${CORDOVA_LIVE_GGUF:-${LLAMA_MODEL_GGUF:-}}}"
+if [ -n "${LLAMA_SERVER_BIN:-}" ] && [ -n "$GGUF_PATH" ]; then
   echo "SPIKE_3_TOKENIZER_LIVE_GGUF: configured"
 else
   echo "SPIKE_3_TOKENIZER_LIVE_GGUF: unavailable (no llama-server binary / signed Qwen2.5-1.5B GGUF artifact present)"
@@ -63,7 +64,8 @@ echo "=== Spike 4: SOCKS5h Remote DNS & Node WS Transport ==="
 
 echo "=== Spike 5: Monero Stagenet Wallet Prepare / Relay Faults ==="
 (cd server && go test -race -v ./internal/wallet ./internal/worker)
-if [ -n "${MONERO_STAGENET_RPC_URL:-}" ]; then
+RPC_URL="${MONERO_WALLET_RPC:-${MONERO_STAGENET_RPC:-${MONERO_STAGENET_RPC_URL:-}}}"
+if [ -n "$RPC_URL" ]; then
   echo "SPIKE_5_MONERO_STAGENET_LIVE: configured"
 else
   echo "SPIKE_5_MONERO_STAGENET_LIVE: unavailable (no synced stagenet wallet RPC configured)"

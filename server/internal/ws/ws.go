@@ -337,6 +337,7 @@ type Hub struct {
 	authCfg           *auth.Config
 	bus               events.Bus
 	catalog           []types.Model
+	catalogManifests  []contracts.CatalogManifest
 	catalogVer        string
 	modelPins         map[string]tokenizer.ModelPin
 	tok               tokenizer.Tokenizer
@@ -381,6 +382,35 @@ func (h *Hub) catalogVersion() string {
 	h.nodesMu.RLock()
 	defer h.nodesMu.RUnlock()
 	return h.catalogVer
+}
+
+// SetCatalogManifests validates and stores the signed CatalogManifest slice served in catalog.snapshot.
+func (h *Hub) SetCatalogManifests(manifests []contracts.CatalogManifest) error {
+	cp := make([]contracts.CatalogManifest, len(manifests))
+	seen := make(map[string]struct{}, len(manifests))
+	for i, m := range manifests {
+		if err := ValidateCatalogManifest(m); err != nil {
+			return err
+		}
+		if _, dup := seen[m.Model.ID]; dup {
+			return errors.New("duplicate catalog manifest model id: " + m.Model.ID)
+		}
+		seen[m.Model.ID] = struct{}{}
+		cp[i] = m
+	}
+	h.nodesMu.Lock()
+	h.catalogManifests = cp
+	h.nodesMu.Unlock()
+	return nil
+}
+
+// CatalogManifests returns a non-nil copy of the configured signed catalog manifests.
+func (h *Hub) CatalogManifests() []contracts.CatalogManifest {
+	h.nodesMu.RLock()
+	defer h.nodesMu.RUnlock()
+	out := make([]contracts.CatalogManifest, len(h.catalogManifests))
+	copy(out, h.catalogManifests)
+	return out
 }
 
 func (h *Hub) SetTokenizer(tok tokenizer.Tokenizer) {
@@ -1081,14 +1111,11 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 		}
 
 	case "catalog.get":
-		models := h.catalog
-		if models == nil {
-			models = []types.Model{}
-		}
+		manifests := h.CatalogManifests()
 		wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = nc.sendEnvelope(wCtx, "catalog.snapshot", msg.RequestID, map[string]any{
-			"version": h.catalogVersion(),
-			"models":  models,
+		_ = nc.sendEnvelope(wCtx, "catalog.snapshot", msg.RequestID, contracts.WsCatalogSnapshotPayload{
+			Version: h.catalogVersion(),
+			Models:  manifests,
 		}, nil)
 		wCancel()
 

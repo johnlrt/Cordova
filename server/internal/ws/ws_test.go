@@ -1,10 +1,15 @@
 package ws
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
@@ -562,5 +568,241 @@ func TestServeNodeWSWelcomeAlwaysFirstFrame(t *testing.T) {
 		if err := json.Unmarshal(rawFirst, &first); err != nil || first.Type != "welcome" {
 			t.Fatalf("iter %d expected welcome as first frame, got %s", iter, string(rawFirst))
 		}
+	}
+}
+
+func TestCatalogSnapshotEmitsSignedCatalogManifest(t *testing.T) {
+	const catalogVer = "11111111-1111-4111-8111-111111111111"
+	seed := bytes.Repeat([]byte{7}, ed25519.SeedSize)
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	pubHex := hex.EncodeToString(pub)
+
+	parsedPub, err := ParseCatalogPublicKeyHex(pubHex)
+	if err != nil || !bytes.Equal(parsedPub, pub) {
+		t.Fatalf("ParseCatalogPublicKeyHex failed: err=%v", err)
+	}
+
+	st, err := store.NewMemoryStore("", time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now().UTC()
+	cat := tokenizer.DefaultCatalog()
+	accID := uuid.NewString()
+	nodeID := uuid.NewString()
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts[accID] = &store.Account{ID: accID, Username: "u1", CreatedAt: now}
+		tx.Nodes[nodeID] = &store.NodeRecord{ID: nodeID, OwnerAccountID: accID, Status: "offline", SecretVersion: 1, CreatedAt: now}
+		return nil
+	})
+
+	hub := NewHub(st, authCfg, cat)
+	hub.SetCatalogVersion(catalogVer)
+
+	nodeSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+	defer nodeSrv.Close()
+
+	dialAndGetSnapshot := func(t *testing.T, reqID string) ([]byte, Envelope, contracts.WsCatalogSnapshotPayload) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tok, _, _ := authCfg.MintNodeJWT(nodeID, 1, uuid.NewString(), now)
+		nc, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(nodeSrv.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
+		})
+		if err != nil {
+			t.Fatalf("dial node: %v", err)
+		}
+		defer nc.Close(websocket.StatusNormalClosure, "")
+
+		hp, _ := json.Marshal(map[string]any{
+			"node_id": nodeID, "node_version": "0.2.0", "protocol_versions": []int{1},
+			"hardware":  types.Hardware{Platform: "linux", Arch: "x86_64", Backend: "cpu", RAMBytes: 1 << 30},
+			"hwid_hash": strings.Repeat("d", 64),
+		})
+		hb, _ := json.Marshal(Envelope{V: 1, Type: "hello", MessageID: uuid.NewString(), Seq: 1, SentAt: now.Format(time.RFC3339), Payload: hp})
+		if err := nc.Write(ctx, websocket.MessageText, hb); err != nil {
+			t.Fatalf("write hello: %v", err)
+		}
+		_, rawWelcome, err := nc.Read(ctx)
+		if err != nil {
+			t.Fatalf("read welcome: %v", err)
+		}
+		var wel Envelope
+		if err := contracts.DecodeStrictJSON(rawWelcome, MaxFrameBytes, &wel); err != nil || wel.Type != "welcome" || wel.SessionID == nil {
+			t.Fatalf("expected valid welcome, got %s (err=%v)", string(rawWelcome), err)
+		}
+
+		gb, _ := json.Marshal(Envelope{
+			V: 1, Type: "catalog.get", MessageID: uuid.NewString(), RequestID: &reqID,
+			SessionID: wel.SessionID, Seq: 2, SentAt: now.Format(time.RFC3339),
+			Payload: json.RawMessage(`{"known_version":null}`),
+		})
+		if err := nc.Write(ctx, websocket.MessageText, gb); err != nil {
+			t.Fatalf("write catalog.get: %v", err)
+		}
+		_, rawSnap, err := nc.Read(ctx)
+		if err != nil {
+			t.Fatalf("read catalog.snapshot: %v", err)
+		}
+		var env Envelope
+		if err := contracts.DecodeStrictJSON(rawSnap, MaxFrameBytes, &env); err != nil {
+			t.Fatalf("strict decode envelope failed: %v\nraw=%s", err, string(rawSnap))
+		}
+		if env.Type != "catalog.snapshot" || env.Error != nil {
+			t.Fatalf("expected catalog.snapshot without error, got %s", string(rawSnap))
+		}
+		if env.RequestID == nil || *env.RequestID != reqID {
+			t.Fatalf("expected echoed request_id %q, got %v", reqID, env.RequestID)
+		}
+		var snap contracts.WsCatalogSnapshotPayload
+		if err := contracts.DecodeStrictJSON(env.Payload, MaxFrameBytes, &snap); err != nil {
+			t.Fatalf("strict decode CatalogSnapshotPayload failed: %v\npayload=%s", err, string(env.Payload))
+		}
+		return rawSnap, env, snap
+	}
+
+	// 1. Without configured manifests, catalog.snapshot must return an empty CatalogManifest array
+	//    (never raw []types.Model with availability).
+	_, _, emptySnap := dialAndGetSnapshot(t, "11111111-1111-4111-8111-000000000001")
+	if emptySnap.Version != catalogVer || emptySnap.Models == nil || len(emptySnap.Models) != 0 {
+		t.Fatalf("expected empty CatalogSnapshotPayload for version %s, got %+v", catalogVer, emptySnap)
+	}
+
+	// 2. Configure a signed CatalogManifest and verify the emitted wire frame matches C3 schema & fixture.
+	def := ModelDefinitionFromModel(cat[0])
+	def.PriceVersion = catalogVer
+	manifest := contracts.CatalogManifest{
+		Model:              def,
+		ArtifactURL:        "https://models.cordova.invalid/cordova-chat-small-v1.gguf",
+		ArtifactSHA256:     contracts.Hash(strings.Repeat("a", 64)),
+		ArtifactSizeBytes:  1024000000,
+		TokenizerSHA256:    contracts.Hash(strings.Repeat("b", 64)),
+		TemplateSHA256:     contracts.Hash(strings.Repeat("c", 64)),
+		LlamaCommit:        "5dbb191752a217f1269217fbaa3cb71b811da5d8",
+		AddBOS:             true,
+		MinMemoryBytes:     2147483648,
+		MemoryPerSlotBytes: 536870912,
+		LicenseSPDX:        "Apache-2.0",
+		Version:            catalogVer,
+	}
+	if err := SignCatalogManifest(&manifest, priv); err != nil {
+		t.Fatalf("SignCatalogManifest: %v", err)
+	}
+	if err := VerifyCatalogManifestSignature(manifest, pub); err != nil {
+		t.Fatalf("VerifyCatalogManifestSignature: %v", err)
+	}
+	if err := hub.SetCatalogManifests([]contracts.CatalogManifest{manifest}); err != nil {
+		t.Fatalf("SetCatalogManifests: %v", err)
+	}
+
+	rawSnap, env, snap := dialAndGetSnapshot(t, "11111111-1111-4111-8111-000000000002")
+	if snap.Version != catalogVer || len(snap.Models) != 1 {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	if strings.Contains(string(env.Payload), `"availability"`) {
+		t.Fatalf("catalog.snapshot leaked server-only availability field: %s", string(env.Payload))
+	}
+	if err := VerifyCatalogManifestSignature(snap.Models[0], pub); err != nil {
+		t.Fatalf("emitted catalog.snapshot failed Ed25519 verification: %v", err)
+	}
+
+	// Verify exact match with shared cross-language Go->Rust test fixture.
+	fixturePath := filepath.Join("testdata", "catalog_snapshot_signed.json")
+	if os.Getenv("UPDATE_CATALOG_FIXTURE") == "1" {
+		if err := os.MkdirAll(filepath.Dir(fixturePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, rawSnap, "", "  "); err != nil {
+			t.Fatal(err)
+		}
+		pretty.WriteByte('\n')
+		if err := os.WriteFile(fixturePath, pretty.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("wrote fixture %s (pubkey_hex=%s)", fixturePath, pubHex)
+	} else {
+		fixBytes, err := os.ReadFile(fixturePath)
+		if err != nil {
+			t.Fatalf("read fixture %s: %v", fixturePath, err)
+		}
+		var fixEnv Envelope
+		if err := contracts.DecodeStrictJSON(fixBytes, MaxFrameBytes, &fixEnv); err != nil {
+			t.Fatalf("decode fixture envelope: %v", err)
+		}
+		var fixSnap contracts.WsCatalogSnapshotPayload
+		if err := contracts.DecodeStrictJSON(fixEnv.Payload, MaxFrameBytes, &fixSnap); err != nil {
+			t.Fatalf("decode fixture payload: %v", err)
+		}
+		if fixSnap.Version != snap.Version || len(fixSnap.Models) != len(snap.Models) || fixSnap.Models[0] != snap.Models[0] {
+			t.Fatalf("emitted snapshot differs from fixture:\ngot:  %+v\nwant: %+v", snap, fixSnap)
+		}
+	}
+
+	// 3. Tampering any signed field must fail verification.
+	tampered := snap.Models[0]
+	tampered.MinMemoryBytes++
+	if err := VerifyCatalogManifestSignature(tampered, pub); err == nil {
+		t.Fatal("expected tampered manifest signature verification to fail")
+	}
+	tamperedURL := snap.Models[0]
+	tamperedURL.ArtifactURL = "http://models.cordova.invalid/m.gguf"
+	if err := ValidateCatalogManifest(tamperedURL); err == nil {
+		t.Fatal("expected non-https artifact_url to be rejected")
+	}
+
+	// 4. HTML-sensitive characters (e.g. '&' in signed CDN URL query string) must not be HTML-escaped when signing.
+	queryManifest := manifest
+	queryManifest.ArtifactURL = "https://models.cordova.invalid/m.gguf?a=1&b=2"
+	if err := SignCatalogManifest(&queryManifest, priv); err != nil {
+		t.Fatalf("sign query manifest: %v", err)
+	}
+	canonMsg, err := CanonicalManifestSigningMessage(queryManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(canonMsg), `\u0026`) {
+		t.Fatalf("canonical signing message must not HTML-escape '&': %s", string(canonMsg))
+	}
+	if err := hub.SetCatalogManifests([]contracts.CatalogManifest{queryManifest}); err != nil {
+		t.Fatalf("SetCatalogManifests query manifest: %v", err)
+	}
+	_, _, querySnap := dialAndGetSnapshot(t, "11111111-1111-4111-8111-000000000003")
+	if err := VerifyCatalogManifestSignature(querySnap.Models[0], pub); err != nil {
+		t.Fatalf("query URL manifest failed signature verification after JSON round-trip: %v", err)
+	}
+
+	// 5. LoadCatalogManifestsFile accepts single manifest, array, and snapshot payload, and rejects bad sig/version.
+	dir := t.TempDir()
+	singleBytes, _ := json.Marshal(manifest)
+	singlePath := filepath.Join(dir, "single.json")
+	_ = os.WriteFile(singlePath, singleBytes, 0o600)
+	if loaded, err := LoadCatalogManifestsFile(singlePath, catalogVer, pub); err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadCatalogManifestsFile single failed: len=%d err=%v", len(loaded), err)
+	}
+	arrBytes, _ := json.Marshal([]contracts.CatalogManifest{manifest})
+	arrPath := filepath.Join(dir, "arr.json")
+	_ = os.WriteFile(arrPath, arrBytes, 0o600)
+	if loaded, err := LoadCatalogManifestsFile(arrPath, catalogVer, pub); err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadCatalogManifestsFile array failed: len=%d err=%v", len(loaded), err)
+	}
+	wrapBytes, _ := json.Marshal(contracts.WsCatalogSnapshotPayload{Version: catalogVer, Models: []contracts.CatalogManifest{manifest}})
+	wrapPath := filepath.Join(dir, "wrap.json")
+	_ = os.WriteFile(wrapPath, wrapBytes, 0o600)
+	if loaded, err := LoadCatalogManifestsFile(wrapPath, catalogVer, pub); err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadCatalogManifestsFile snapshot failed: len=%d err=%v", len(loaded), err)
+	}
+	if _, err := LoadCatalogManifestsFile(singlePath, "22222222-2222-4222-8222-222222222222", pub); err == nil {
+		t.Fatal("expected version mismatch error")
+	}
+	wrongPub := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	if _, err := LoadCatalogManifestsFile(singlePath, catalogVer, wrongPub); err == nil {
+		t.Fatal("expected wrong pubkey verification error")
 	}
 }

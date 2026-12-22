@@ -1441,4 +1441,63 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn test_go_server_catalog_snapshot_fixture_compat() {
+        const FIXTURE: &str =
+            include_str!("../../../../server/internal/ws/testdata/catalog_snapshot_signed.json");
+        const PUBKEY_HEX: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+
+        let vk = parse_catalog_verifying_key(PUBKEY_HEX).expect("parse Go Ed25519 pubkey");
+        let env: cordova_contracts::WsEnvelope =
+            cordova_contracts::parse_strict_json_no_dups(FIXTURE)
+                .expect("strict decode Go WsEnvelope");
+        assert_eq!(env.v, 1);
+        assert_eq!(env.msg_type, "catalog.snapshot");
+        assert!(env.error.is_none());
+        assert!(env.session_id.is_some());
+
+        let payload_raw = serde_json::to_string(&env.payload).unwrap();
+        let snap: cordova_contracts::CatalogSnapshotPayload =
+            cordova_contracts::parse_strict_json_no_dups(&payload_raw)
+                .expect("strict decode Go CatalogSnapshotPayload");
+        assert_eq!(snap.version, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(snap.models.len(), 1);
+
+        verify_manifest_signature(&snap.models[0], &vk)
+            .expect("verify Go canonical JSON Ed25519 signature");
+
+        let mut tampered = snap.models[0].clone();
+        tampered.model.owner_share_bps = 5000;
+        assert!(verify_manifest_signature(&tampered, &vk).is_err());
+
+        let dir = unique_test_dir("cordova-mm-go-fixture");
+        fs::create_dir_all(&dir).unwrap();
+        let prod_policy = DownloadPolicy {
+            allowed_hosts: vec!["models.cordova.invalid".into()],
+            allow_loopback_http_for_tests: false,
+        };
+        let mm = ModelManager::new(dir.clone(), 1024, Some(vk), prod_policy.clone(), None, None);
+        mm.apply_catalog_snapshot(&snap.version, snap.models)
+            .await
+            .expect("apply Go catalog.snapshot");
+        assert!(
+            mm.has_matching_catalog_manifest("cordova-chat-small-v1", &snap.version)
+                .await
+        );
+
+        // Empty models snapshot (default server when CATALOG_MANIFESTS_FILE is unset) also applies cleanly.
+        let empty_snap: cordova_contracts::CatalogSnapshotPayload =
+            cordova_contracts::parse_strict_json_no_dups(
+                r#"{"version":"11111111-1111-4111-8111-111111111111","models":[]}"#,
+            )
+            .expect("strict decode empty CatalogSnapshotPayload");
+        let mm_empty = ModelManager::new(dir.clone(), 1024, Some(vk), prod_policy, None, None);
+        mm_empty
+            .apply_catalog_snapshot(&empty_snap.version, empty_snap.models)
+            .await
+            .expect("apply empty catalog.snapshot");
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }

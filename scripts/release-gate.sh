@@ -73,10 +73,12 @@ for tool in restic shellcheck hadolint actionlint gosec govulncheck trivy cosign
     echo "UNAVAILABLE (CI-only / not installed on VM): $tool"
   fi
 done
-if [ -z "${MONERO_STAGENET_RPC:-}" ]; then
+RPC_URL="${MONERO_WALLET_RPC:-${MONERO_STAGENET_RPC:-${MONERO_STAGENET_RPC_URL:-}}}"
+if [ -z "$RPC_URL" ]; then
   echo "UNAVAILABLE: live synced Monero stagenet daemon (offline RPC contract verified)"
 fi
-if [ -z "${CORDOVA_LIVE_GGUF:-}" ]; then
+GGUF_PATH="${CORDOVA_TEST_GGUF:-${CORDOVA_LIVE_GGUF:-${LLAMA_MODEL_GGUF:-}}}"
+if [ -z "$GGUF_PATH" ]; then
   echo "UNAVAILABLE: live Qwen2.5-1.5B GGUF weights / llama-server / GPU hardware (hermetic fake runner verified)"
 fi
 if [ "${LOAD_DURATION:-15s}" != "3600s" ]; then

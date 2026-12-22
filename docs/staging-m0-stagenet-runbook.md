@@ -391,14 +391,12 @@ export CORDOVA_CATALOG_PUBKEY_HEX="$(tr -d '\r\n' < "$STAGE_DIR/keys/catalog_ed2
 
 ---
 
-### 1.5. Запуск parity-тестов `CORDOVA_LIVE_GGUF` и критерии прохождения
+### 1.5. Запуск parity-тестов (`CORDOVA_TEST_GGUF`) и критерии прохождения
 
-Из-за несогласованности имён переменных между скриптами (см. раздел «Расхождения» ниже) задайте все три переменные одновременно:
+Каноническая переменная Go-теста `TestLiveGGUFTokenizerOptional` (`server/internal/tokenizer/parity_test.go:561`), `scripts/release-gate.sh` и `scripts/verify-foundations.sh` — **`CORDOVA_TEST_GGUF`** (оба скрипта также принимают legacy-алиасы `CORDOVA_LIVE_GGUF` и `LLAMA_MODEL_GGUF` как fallback):
 
 ```bash
-export CORDOVA_LIVE_GGUF="$GGUF_PATH"
 export CORDOVA_TEST_GGUF="$GGUF_PATH"
-export LLAMA_MODEL_GGUF="$GGUF_PATH"
 export LLAMA_SERVER_BIN="$LLAMA_SERVER_BIN"
 
 # 1. Опциональный живой тест Go-пакета tokenizer (TestLiveGGUFTokenizerOptional)
@@ -597,17 +595,16 @@ printf 'user = "%s:%s"\n' "$MONERO_WALLET_RPC_USER" "$MONERO_WALLET_RPC_PASS" | 
 
 #### Автоматический скрипт `make test-payments-stagenet`
 
-`scripts/test-payments-stagenet.sh:8-26` ожидает:
-- `MONERO_STAGENET_RPC` — базовый URL без `/json_rpc` (например, `http://127.0.0.1:38082`)
+`scripts/test-payments-stagenet.sh` использует канонические переменные из `server/cmd/payments/main.go:77-85` (с безопасной передачей пароля через временный `0600` файл `-K` для `curl`, без утечки в argv/`ps`):
+- `MONERO_WALLET_RPC` — базовый URL без `/json_rpc` (например, `http://127.0.0.1:38082`; legacy-алиасы `MONERO_STAGENET_RPC` и `MONERO_STAGENET_RPC_URL` поддерживаются как fallback)
 - `MONERO_WALLET_RPC_USER` — логин HTTP Digest Auth
-- `MONERO_WALLET_RPC_PASS` — пароль HTTP Digest Auth *(скрипт НЕ читает `MONERO_WALLET_RPC_PASS_FILE`!)*
+- `MONERO_WALLET_RPC_PASS_FILE` (приоритетно, как в `auth.ReadSecretEnv`) или `MONERO_WALLET_RPC_PASS` — пароль HTTP Digest Auth
 
 ```bash
 export MONERO_NETWORK="stagenet"
-export MONERO_STAGENET_RPC="http://127.0.0.1:38082"
-export MONERO_STAGENET_RPC_URL="$MONERO_STAGENET_RPC" # для scripts/verify-foundations.sh:66
+export MONERO_WALLET_RPC="http://127.0.0.1:38082"
 export MONERO_WALLET_RPC_USER="cordova-wallet-rpc"
-export MONERO_WALLET_RPC_PASS="$(tr -d '\r\n' < "$STAGE_DIR/secrets/monero_wallet_rpc_pass")"
+export MONERO_WALLET_RPC_PASS_FILE="$STAGE_DIR/secrets/monero_wallet_rpc_pass"
 
 make test-payments-stagenet
 ```
@@ -698,11 +695,11 @@ make test-payment-faults
 | # | Серьёзность | Область | Файл:строка | Описание расхождения |
 | --- | --- | --- | --- | --- |
 | 1 | **Critical** | `CatalogManifest` WS-протокол | `server/internal/ws/ws.go:1083-1093` vs `contracts/ws/v1.schema.json:88-107,176-180` vs `node/crates/ws-client/src/lib.rs:868-881` vs `node/crates/model-manager/src/lib.rs:473-518` | `server` отправляет в `catalog.snapshot` массив сырых `types.Model` и **не формирует / не подписывает `CatalogManifest`** (отсутствуют `artifact_url`, `artifact_sha256`, `artifact_size_bytes`, `tokenizer_sha256`, `template_sha256`, `llama_commit`, `add_bos`, `min_memory_bytes`, `memory_per_slot_bytes`, `license_spdx`, `version`, `signature`). Rust-нода строго декодирует `CatalogSnapshotPayload` (`#[serde(deny_unknown_fields)]`) и требует Ed25519-подпись. |
-| 2 | **High** | Разные env vars для GGUF-гейта | `scripts/release-gate.sh:79` (`CORDOVA_LIVE_GGUF`), `server/internal/tokenizer/parity_test.go:559-564` (`CORDOVA_TEST_GGUF`), `scripts/verify-foundations.sh:55` (`LLAMA_MODEL_GGUF`) | Три разных имени переменной для одного и того же GGUF-файла. Более того, `release-gate.sh` и `verify-foundations.sh` только проверяют непустое значение (не запускают live-тест), а `TestLiveGGUFTokenizerOptional` (`parity_test.go:577-580`) подставляет фиктивные `testTokSHA="111..."` и `testTplSHA="222..."` вместо реальных пинов. |
-| 3 | **High** | Разные env vars для Stagenet RPC | `scripts/test-payments-stagenet.sh:8` и `scripts/release-gate.sh:76` (`MONERO_STAGENET_RPC`), `scripts/verify-foundations.sh:66` (`MONERO_STAGENET_RPC_URL`), `server/cmd/payments/main.go:83` (`MONERO_WALLET_RPC`) | Три разных имени переменной для URL `monero-wallet-rpc`. |
-| 4 | **High** | Поверхностный `test-payments-stagenet.sh` | `scripts/test-payments-stagenet.sh:11-20` vs `docs/plan/PLAN.md:97` | Скрипт выполняет только `get_height` и `get_balance`, **не** тестирует полный цикл deposit→10 confs→`transfer_split`→`relay_tx`→reconcile; передаёт пароль через `--user` в argv (риск утечки в `ps`) и **игнорирует** `MONERO_WALLET_RPC_PASS_FILE`. |
-| 5 | **High** | Несоответствие CLI в `docs/node-setup.md` | `docs/node-setup.md:14,28-30` vs `node/crates/cordova-node/src/main.rs:114,121,164,909-934` | Документация указывает несуществующие подкоманды `cordova-node enroll` (в коде: `cordova-node login`) и `cordova-node install-service` (в коде: флаг `--install-service` у `login` и `config`). Также в `docs/node-setup.md:11` захардкожены пути `file:///home/antigravity/johnlrt/deliciouscow/...`. |
-| 6 | **Medium** | `--api-key` vs `LLAMA_API_KEY` | `docs/node-setup.md:34` vs `node/crates/inference/src/lib.rs:558` и `server/internal/tokenizer/manager.go:644` | В `docs/node-setup.md:34` написано, что передаётся CLI-флаг `--api-key`, фактически обе реализации передают секрет через переменную окружения `LLAMA_API_KEY`. |
+| 2 | **High** *(частично)* | Разные env vars для GGUF-гейта | `server/internal/tokenizer/parity_test.go:559-564`, `scripts/release-gate.sh`, `scripts/verify-foundations.sh` | Имена выровнены на канонический `CORDOVA_TEST_GGUF` (с legacy-fallback `CORDOVA_LIVE_GGUF` / `LLAMA_MODEL_GGUF` в обоих скриптах). Остаётся открытым: `release-gate.sh` и `verify-foundations.sh` только проверяют непустоту, а `TestLiveGGUFTokenizerOptional` (`parity_test.go:577-580`) подставляет фиктивные `testTokSHA="111..."` и `testTplSHA="222..."`. |
+| 3 | **Resolved** | Разные env vars для Stagenet RPC | `server/cmd/payments/main.go:83`, `scripts/{test-payments-stagenet,release-gate,verify-foundations}.sh` | **Исправлено:** все три скрипта и runbook выровнены на канонический `MONERO_WALLET_RPC` с legacy-fallback на `MONERO_STAGENET_RPC` и `MONERO_STAGENET_RPC_URL`. |
+| 4 | **High** | Поверхностный `test-payments-stagenet.sh` | `scripts/test-payments-stagenet.sh` vs `docs/plan/PLAN.md:97` | Передача пароля через `MONERO_WALLET_RPC_PASS_FILE` и временный `0600` `-K`-файл `curl` **исправлена**. Остаётся открытым: скрипт проверяет только `get_height` и `get_balance`, **не** полный цикл deposit→10 confs→`transfer_split`→`relay_tx`→reconcile. |
+| 5 | **Resolved** | Несоответствие CLI в `docs/node-setup.md` | `docs/node-setup.md` vs `node/crates/cordova-node/src/main.rs:114,121,164,909-934` | **Исправлено:** `docs/node-setup.md` обновлён на `cordova-node login`, флаг `--install-service`, актуальные пути `config.json` (`credentials/src/lib.rs:106-139`) и относительные ссылки на `infra/release/verify-artifact.{sh,ps1}`. |
+| 6 | **Resolved** | `--api-key` vs `LLAMA_API_KEY` | `docs/node-setup.md` vs `node/crates/inference/src/lib.rs:476,558` и `server/internal/tokenizer/manager.go:644` | **Исправлено:** в `docs/node-setup.md` задокументированы `LLAMA_API_KEY` env var (без `--api-key` в argv) и `CORDOVA_LLAMA_API_KEY` / `--llama-api-key` для `--llama-url`. |
 | 7 | **Medium** | Расхождение схем `versions.lock.json` / `pins.go` / `manager.go` / `contracts_gen.py` | `contracts/versions.lock.json:43-54` vs `server/internal/tokenizer/pins.go:14-18` vs `server/internal/tokenizer/manager.go:44-53` vs `scripts/contracts_gen.py` | В `versions.lock.json` поле называется `id`, пины `null` (`pending_operator_artifact`), и `contracts_gen.py` не читает этот файл. В `pins.go` поле называется `model_id` (без `artifact_sha256`), `DisallowUnknownFields()`. В `manager.go` добавлены `gguf_path`, `artifact_sha256`, `context_tokens`, `add_bos`, `parse_template_special`. Нет встроенного скрипта для детерминированного вычисления `tokenizer_sha256`/`template_sha256` из GGUF. |
 | 8 | **Medium** | Порт и пользователь Monero RPC в Compose | `infra/compose.yaml:181,400,436,533` vs `infra/compose.prod.yaml:67,153,352,366` | В `infra/compose.yaml:181,533` `MONERO_WALLET_RPC_USER` по умолчанию `cordova`, тогда как в `infra/compose.prod.yaml:67,153` оба сервиса (`payments` и `backup`) уже выровнены на `cordova-wallet-rpc`. Однако RPC-порт stagenet-`monerod` в обоих файлах (`compose.yaml:400,436`, `compose.prod.yaml:352,366`) всё ещё задан как `18081` (порт mainnet) вместо стандартного stagenet-порта `38081`. |
 | 9 | **Resolved** *(было Critical)* | Отсутствовал `--stagenet` в override `compose.prod.yaml` | `infra/compose.yaml:399,434` vs `infra/compose.prod.yaml:351,364` | Ранее `compose.prod.yaml` полностью заменял `command:` без `--stagenet`. **Исправлено:** `infra/compose.prod.yaml:351,364` явно восстанавливает `--stagenet` для `monero-wallet-rpc` и `monerod` (в отрендеренном `docker compose config` присутствуют оба `--stagenet`). При любом новом override проверяйте сохранение `--stagenet`. |

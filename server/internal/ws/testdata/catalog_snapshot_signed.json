@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "type": "catalog.snapshot",
+  "message_id": "7fce4c12-b74d-4e9a-ab2c-d75861cb87cf",
+  "request_id": "11111111-1111-4111-8111-000000000002",
+  "session_id": "c5b0ec6b-25de-4b56-b5d8-992ed9669cd4",
+  "seq": 2,
+  "sent_at": "2026-12-22T07:43:20Z",
+  "payload": {
+    "version": "11111111-1111-4111-8111-111111111111",
+    "models": [
+      {
+        "model": {
+          "id": "cordova-chat-small-v1",
+          "object": "model",
+          "created": 0,
+          "owned_by": "cordova",
+          "context_tokens": 8192,
+          "max_output_tokens": 2048,
+          "input_rate_piconero_per_million": "10000000000",
+          "output_rate_piconero_per_million": "20000000000",
+          "owner_share_bps": 8000,
+          "price_version": "11111111-1111-4111-8111-111111111111"
+        },
+        "artifact_url": "https://models.cordova.invalid/cordova-chat-small-v1.gguf",
+        "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifact_size_bytes": 1024000000,
+        "tokenizer_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "template_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "llama_commit": "5dbb191752a217f1269217fbaa3cb71b811da5d8",
+        "add_bos": true,
+        "min_memory_bytes": 2147483648,
+        "memory_per_slot_bytes": 536870912,
+        "license_spdx": "Apache-2.0",
+        "version": "11111111-1111-4111-8111-111111111111",
+        "signature": "5VfTgcu4Hla8AL9VB3wzcePnlwi3njU83HUKzhTaB/RjuRzTwVOtP8Xm7BimBDgd21qMrd6GD4peN4s4cgEdBw=="
+      }
+    ]
+  },
+  "error": null
+}

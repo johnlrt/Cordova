@@ -2,6 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
 	"github.com/johnlrt/deliciouscow/server/internal/tokenizer"
+	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
 
 func TestConfigureTokenizerModes(t *testing.T) {
@@ -164,5 +169,59 @@ func TestNoAutoInteractiveWizardAndEOFFailsClosed(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(tmpDir, ".dev-keys.json")); !os.IsNotExist(statErr) {
 		t.Fatalf("EOF wizard failure must not create .dev-keys.json, statErr=%v", statErr)
+	}
+}
+
+func TestConfigureCatalogManifests(t *testing.T) {
+	// Empty config is allowed and yields no manifests (server emits empty valid snapshot).
+	manifests, err := configureCatalogManifests("", "", defaultCatalogVersion)
+	if err != nil || len(manifests) != 0 {
+		t.Fatalf("expected empty manifests without error, got len=%d err=%v", len(manifests), err)
+	}
+	// Malformed pubkey fails closed even without manifests file.
+	if _, err := configureCatalogManifests("", "not-hex", defaultCatalogVersion); err == nil {
+		t.Fatal("expected invalid CATALOG_PUBKEY_HEX to fail")
+	}
+
+	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+	pub := priv.Public().(ed25519.PublicKey)
+	pubHex := hex.EncodeToString(pub)
+	wrongPubHex := hex.EncodeToString(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, ed25519.SeedSize)).Public().(ed25519.PublicKey))
+
+	cat := tokenizer.DefaultCatalog()
+	def := ws.ModelDefinitionFromModel(cat[0])
+	def.PriceVersion = defaultCatalogVersion
+	m := contracts.CatalogManifest{
+		Model:              def,
+		ArtifactURL:        "https://models.cordova.invalid/cordova-chat-small-v1.gguf",
+		ArtifactSHA256:     contracts.Hash(strings.Repeat("a", 64)),
+		ArtifactSizeBytes:  1024000000,
+		TokenizerSHA256:    contracts.Hash(strings.Repeat("b", 64)),
+		TemplateSHA256:     contracts.Hash(strings.Repeat("c", 64)),
+		LlamaCommit:        "5dbb191752a217f1269217fbaa3cb71b811da5d8",
+		AddBOS:             true,
+		MinMemoryBytes:     2147483648,
+		MemoryPerSlotBytes: 536870912,
+		LicenseSPDX:        "Apache-2.0",
+		Version:            defaultCatalogVersion,
+	}
+	if err := ws.SignCatalogManifest(&m, priv); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "catalog-manifest.json")
+	b, _ := json.Marshal(m)
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := configureCatalogManifests(p, pubHex, defaultCatalogVersion)
+	if err != nil || len(loaded) != 1 || loaded[0].Model.ID != cat[0].ID {
+		t.Fatalf("expected valid signed manifest loaded, got len=%d err=%v", len(loaded), err)
+	}
+	if _, err := configureCatalogManifests(p, wrongPubHex, defaultCatalogVersion); err == nil {
+		t.Fatal("expected wrong pubkey to fail closed")
+	}
+	if _, err := configureCatalogManifests(p, pubHex, "22222222-2222-4222-8222-222222222222"); err == nil {
+		t.Fatal("expected catalog version mismatch to fail closed")
 	}
 }
