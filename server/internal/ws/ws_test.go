@@ -482,3 +482,85 @@ func TestStartAttemptAndBenchmarkNormalizeNilSlicesToEmptyJSONArrays(t *testing.
 		t.Fatalf("expected benchmark input_token_ids=[], got %s", string(bp["input_token_ids"]))
 	}
 }
+
+func TestServeNodeWSWelcomeAlwaysFirstFrame(t *testing.T) {
+	st, err := store.NewMemoryStore("", time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now().UTC()
+	cat := tokenizer.DefaultCatalog()
+	accID := uuid.NewString()
+	nodeID := uuid.NewString()
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts[accID] = &store.Account{ID: accID, Username: "u1", CreatedAt: now}
+		tx.Nodes[nodeID] = &store.NodeRecord{ID: nodeID, OwnerAccountID: accID, Status: "offline", SecretVersion: 1, CreatedAt: now}
+		return nil
+	})
+	hub := NewHub(st, authCfg, cat)
+	nodeSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+	defer nodeSrv.Close()
+
+	for iter := 0; iter < 5; iter++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopSpam := make(chan struct{})
+		spamDone := make(chan struct{})
+		go func() {
+			defer close(spamDone)
+			for {
+				select {
+				case <-stopSpam:
+					return
+				default:
+					if _, ok := hub.ConnectedNodes()[nodeID]; ok {
+						_, _, _ = hub.StartAttempt(ctx, nodeID, InferenceStartReq{
+							RequestID: uuid.NewString(), AttemptID: uuid.NewString(), LeaseID: uuid.NewString(),
+							ModelID: cat[0].ID, MaxTokens: 8, Temperature: 0.7, TopP: 1.0, DeadlineAt: now.Add(time.Minute),
+						})
+						return
+					}
+				}
+			}
+		}()
+
+		tok, _, _ := authCfg.MintNodeJWT(nodeID, 1, uuid.NewString(), now)
+		nc, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(nodeSrv.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
+		})
+		if err != nil {
+			close(stopSpam)
+			<-spamDone
+			cancel()
+			t.Fatalf("iter %d dial: %v", iter, err)
+		}
+		hp, _ := json.Marshal(map[string]any{
+			"node_id": nodeID, "node_version": "0.2.0", "protocol_versions": []int{1},
+			"hardware":  types.Hardware{Platform: "linux", Arch: "x86_64", Backend: "cpu", RAMBytes: 1 << 30},
+			"hwid_hash": strings.Repeat("c", 64),
+		})
+		hb, _ := json.Marshal(Envelope{V: 1, Type: "hello", MessageID: uuid.NewString(), Seq: 1, SentAt: now.Format(time.RFC3339), Payload: hp})
+		if err := nc.Write(ctx, websocket.MessageText, hb); err != nil {
+			close(stopSpam)
+			<-spamDone
+			_ = nc.Close(websocket.StatusNormalClosure, "")
+			cancel()
+			t.Fatalf("iter %d write hello: %v", iter, err)
+		}
+		_, rawFirst, err := nc.Read(ctx)
+		close(stopSpam)
+		<-spamDone
+		_ = nc.Close(websocket.StatusNormalClosure, "")
+		cancel()
+		if err != nil {
+			t.Fatalf("iter %d read first frame: %v", iter, err)
+		}
+		var first Envelope
+		if err := json.Unmarshal(rawFirst, &first); err != nil || first.Type != "welcome" {
+			t.Fatalf("iter %d expected welcome as first frame, got %s", iter, string(rawFirst))
+		}
+	}
+}

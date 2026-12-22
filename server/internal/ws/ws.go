@@ -836,6 +836,30 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	nc.inSeq = 1
 
+	now := h.store.Now()
+	hwCopy := helloPayload.Hardware
+
+	// Verify node state and send welcome BEFORE registering nc in h.nodes so Router cannot
+	// dispatch inference.start ahead of the welcome frame and welcome failure leaves no ghost session.
+	preNodes, _ := store.GetNodesByIDs(r.Context(), h.store, []string{nc.nodeID})
+	if preRec, ok := preNodes[nc.nodeID]; ok && (preRec.Status == "quarantined" || preRec.RevokedAt != nil) {
+		nc.close(websocket.StatusPolicyViolation, "node quarantined")
+		return
+	}
+	connDeadline := now.Add(h.maxConnAge())
+	welcomePayload := map[string]any{
+		"session_id":            sessionID,
+		"heartbeat_interval_ms": contracts.HeartbeatIntervalMS,
+		"heartbeat_timeout_ms":  contracts.HeartbeatTimeoutMS,
+		"catalog_version":       h.catalogVersion(),
+		"max_frame_bytes":       MaxFrameBytes,
+		"connection_expires_at": connDeadline.Format(time.RFC3339),
+	}
+	if err := nc.sendEnvelope(r.Context(), "welcome", env.RequestID, welcomePayload, nil); err != nil {
+		nc.close(websocket.StatusInternalError, "welcome failed")
+		return
+	}
+
 	// Register node session, fencing any prior session, and ensure cleanup runs on every subsequent return path.
 	h.nodesMu.Lock()
 	old := h.nodes[nc.nodeID]
@@ -856,16 +880,13 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 		log.Printf("node disconnected: node_id=%s session_id=%s", nc.nodeID, sessionID)
 		t := h.store.Now()
 		if wasCurrent {
-			_ = h.store.WithLock(func(tx *store.Tx) error {
-				if rec, ok := tx.Nodes[nc.nodeID]; ok {
-					if rec.RevokedAt == nil && rec.Status != "quarantined" {
-						rec.Status = "offline"
-					}
-					rec.LastSeenAt = &t
-					store.EmitEventLocked(tx, rec.OwnerAccountID, "nodes", rec.ID)
+			_ = store.UpdateNodeHeartbeat(context.Background(), h.store, nc.nodeID, func(rec *store.NodeRecord) {
+				if rec.RevokedAt == nil && rec.Status != "quarantined" {
+					rec.Status = "offline"
 				}
-				return nil
+				rec.LastSeenAt = &t
 			})
+			_ = store.EmitLiveEvent(context.Background(), h.store, ownerID, "nodes", nc.nodeID)
 			h.notifyNodeStateChange(nc.nodeID, sessionID, ownerID, "offline", nil)
 			h.NotifyAccount(ownerID, "nodes", nc.nodeID)
 		}
@@ -884,29 +905,24 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 
-	now := h.store.Now()
-	hwCopy := helloPayload.Hardware
 	var currentModels []types.NodeModel
 	var quarantinedDuringHello bool
-	_ = h.store.WithLock(func(tx *store.Tx) error {
-		if rec, ok := tx.Nodes[nc.nodeID]; ok {
-			if rec.Status == "quarantined" || rec.RevokedAt != nil {
-				quarantinedDuringHello = true
-				return nil
-			}
-			rec.Status = "online"
-			rec.NodeVersion = helloPayload.NodeVersion
-			rec.Hardware = &hwCopy
-			rec.LastSeenAt = &now
-			currentModels = rec.Models
-			store.EmitEventLocked(tx, rec.OwnerAccountID, "nodes", rec.ID)
+	_ = store.UpdateNodeHeartbeat(context.Background(), h.store, nc.nodeID, func(rec *store.NodeRecord) {
+		if rec.Status == "quarantined" || rec.RevokedAt != nil {
+			quarantinedDuringHello = true
+			return
 		}
-		return nil
+		rec.Status = "online"
+		rec.NodeVersion = helloPayload.NodeVersion
+		rec.Hardware = &hwCopy
+		rec.LastSeenAt = &now
+		currentModels = rec.Models
 	})
 	if quarantinedDuringHello {
 		nc.close(websocket.StatusPolicyViolation, "node quarantined")
 		return
 	}
+	_ = store.EmitLiveEvent(context.Background(), h.store, ownerID, "nodes", nc.nodeID)
 	h.notifyNodeStateChange(nc.nodeID, sessionID, ownerID, "online", currentModels)
 	h.NotifyAccount(ownerID, "nodes", nc.nodeID)
 	nodeIDCopy := nc.nodeID
@@ -921,20 +937,6 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 			"session_id": sessionID,
 		},
 	})
-
-	connDeadline := now.Add(h.maxConnAge())
-	welcomePayload := map[string]any{
-		"session_id":            sessionID,
-		"heartbeat_interval_ms": contracts.HeartbeatIntervalMS,
-		"heartbeat_timeout_ms":  contracts.HeartbeatTimeoutMS,
-		"catalog_version":       h.catalogVersion(),
-		"max_frame_bytes":       MaxFrameBytes,
-		"connection_expires_at": connDeadline.Format(time.RFC3339),
-	}
-	if err := nc.sendEnvelope(r.Context(), "welcome", env.RequestID, welcomePayload, nil); err != nil {
-		nc.close(websocket.StatusInternalError, "welcome failed")
-		return
-	}
 	log.Printf("node connected: node_id=%s session_id=%s", nc.nodeID, sessionID)
 
 	for {

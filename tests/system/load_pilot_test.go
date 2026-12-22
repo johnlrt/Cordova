@@ -256,15 +256,35 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 	}
 	t.Logf("load-pilot: connected %d/%d mock nodes", connectedCount.Load(), nodeCount)
 
-	// Create 2 user accounts x 10 API keys = 20 distinct API keys (respecting A08 10/acct & 2/key caps)
-	keys := make([]string, 0, 20)
-	for u := 0; u < 2; u++ {
-		uc, k0 := registerUserAndKey(t, baseURL, fmt.Sprintf("loadu%d_%s", u, now.Format("150405")), "5000000000000")
-		keys = append(keys, k0)
-		for k := 1; k < 10; k++ {
-			_, ks := uc.createKey(t, fmt.Sprintf("lk-%d-%d", u, k))
-			keys = append(keys, ks)
+	// Create 8 user accounts x 10 API keys = 80 distinct API keys (respecting A08 60 req/min/key,
+	// 10 keys/acct, 2 concurrent/key, 10 concurrent/acct, and RegisterPerMin=20 without weakening limits).
+	// Each worker rotates across 4 keys so ~160 req/min/worker stays at ~40 req/min/key.
+	const numAccounts = 8
+	const keysPerAcct = 10
+	keys := make([]string, 0, numAccounts*keysPerAcct)
+	for u := 0; u < numAccounts; u++ {
+		uc, _ := registerUserAndKey(t, baseURL, fmt.Sprintf("loadu%d_%s", u, now.Format("150405")), "500000000000000")
+		// Create 9 additional keys with 100 XMR daily cap; keep the first default-cap key unused or replace?
+		// Use the 9 high-cap keys + replace k0 limit? We can't create 11 keys, so create 9 high-cap keys and
+		// use them cleanly across 20 workers (8*9 = 72 high-cap keys -> 3-4 keys per worker).
+		for k := 1; k < keysPerAcct; k++ {
+			raw := uc.postJSON(t, "/api/keys", map[string]any{
+				"name":                     fmt.Sprintf("lk-%d-%d", u, k),
+				"permissions":              []string{"chat:write", "models:read", "usage:read"},
+				"model_ids":                []string{"cordova-chat-small-v1"},
+				"daily_spend_cap_piconero": "100000000000000",
+			}, http.StatusCreated)
+			var out struct {
+				Secret string `json:"secret"`
+			}
+			_ = json.Unmarshal(raw, &out)
+			if out.Secret != "" {
+				keys = append(keys, out.Secret)
+			}
 		}
+	}
+	if len(keys) < 60 {
+		t.Fatalf("expected at least 60 load-pilot API keys, got %d", len(keys))
 	}
 
 	// Node churn goroutine: 10%/minute (10 churn events per 60s -> every 6s disconnect + reconnect)
@@ -301,8 +321,10 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 		}
 	}()
 
-	// 20 concurrent streaming workers for dur
+	// 20 concurrent streaming workers for dur, rotating across disjoint high-cap API keys.
 	var okCount, errCount atomic.Int64
+	var errMu sync.Mutex
+	errCodes := make(map[int]int64)
 	var latMu sync.Mutex
 	var firstChunkMS []float64
 	deadline := time.Now().Add(dur)
@@ -312,8 +334,14 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 		wgWorkers.Add(1)
 		go func(workerIdx int) {
 			defer wgWorkers.Done()
-			key := keys[workerIdx]
+			var workerKeys []string
+			for i := workerIdx; i < len(keys); i += 20 {
+				workerKeys = append(workerKeys, keys[i])
+			}
+			seq := 0
 			for time.Now().Before(deadline) {
+				key := workerKeys[seq%len(workerKeys)]
+				seq++
 				code, _, firstDur := doChatCompletion(t, baseURL, key, true, "ping")
 				if code == http.StatusOK {
 					okCount.Add(1)
@@ -322,6 +350,9 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 					latMu.Unlock()
 				} else {
 					errCount.Add(1)
+					errMu.Lock()
+					errCodes[code]++
+					errMu.Unlock()
 					time.Sleep(25 * time.Millisecond)
 				}
 			}
@@ -362,8 +393,11 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 		p99 = pct(0.99)
 	}
 
-	t.Logf("load-pilot finished: duration=%v sockets=%d streams=20 completed=%d errors=%d churn_events=%d first_chunk_p50=%.2fms first_chunk_p95=%.2fms first_chunk_p99=%.2fms cordova_reservations_active=%d",
-		dur, connectedCount.Load(), okCount.Load(), errCount.Load(), churnEvents.Load(), p50, p95, p99, resActive)
+	errMu.Lock()
+	errCodesCopy := fmt.Sprintf("%v", errCodes)
+	errMu.Unlock()
+	t.Logf("load-pilot finished: duration=%v sockets=%d streams=20 completed=%d errors=%d error_codes=%s churn_events=%d first_chunk_p50=%.2fms first_chunk_p95=%.2fms first_chunk_p99=%.2fms cordova_reservations_active=%d",
+		dur, connectedCount.Load(), okCount.Load(), errCount.Load(), errCodesCopy, churnEvents.Load(), p50, p95, p99, resActive)
 	if dur < time.Hour {
 		t.Logf("STATUS: shortened soak (%v) passed; full 3600s pilot soak = unavailable unless LOAD_DURATION=3600s", dur)
 	}
