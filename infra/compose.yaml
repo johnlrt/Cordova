@@ -356,6 +356,8 @@ services:
           cpus: "1.5"
           memory: 1536M
     environment:
+      CLUSTER_ID: "${CLUSTER_ID:-5L6g3nShT-eMCtK--X86sw}"
+      LOG_DIR: /tmp/kafka-logs
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
@@ -370,6 +372,7 @@ services:
       KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
     volumes:
       - kafka_data:/var/lib/kafka/data
+      - kafka_config:/opt/kafka/config
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1 || exit 1"]
       interval: 5s
@@ -463,6 +466,7 @@ services:
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy >/dev/null || exit 1"]
       interval: 10s
@@ -564,6 +568,8 @@ networks:
 volumes:
   redis_data:
   kafka_data:
+  kafka_config:
   monero_wallet:
   monero_chain:
   backup_staging:
+  prometheus_data:

@@ -17,7 +17,7 @@ services:
     command:
       - "sh"
       - "-c"
-      - "umask 077 && printf 'masterauth %s\n' \"$(cat /run/secrets/redis_password_replica)\" > /tmp/replica-auth.conf && exec redis-server /etc/redis/replica.conf --include /tmp/replica-auth.conf --port 0 --tls-port 6379 --tls-replication yes --tls-cert-file /etc/redis/certs/replica.crt --tls-key-file /etc/redis/certs/replica.key --tls-ca-cert-file /etc/redis/certs/ca.crt --tls-auth-clients yes --aclfile /etc/redis/users.acl --replicaof \"${REDIS_PRIMARY_HOST:-redis}\" \"${REDIS_PRIMARY_PORT:-6379}\" --masteruser cordova-replica"
+      - "umask 077 && printf 'masterauth %s\n' \"$(tr -d '\\r\\n' < /run/secrets/redis_password_replica)\" > /tmp/replica-auth.conf && exec redis-server /etc/redis/replica.conf --include /tmp/replica-auth.conf --port 0 --tls-port 6379 --tls-replication yes --tls-cert-file /etc/redis/certs/replica.crt --tls-key-file /etc/redis/certs/replica.key --tls-ca-cert-file /etc/redis/certs/ca.crt --tls-auth-clients yes --aclfile /etc/redis/users.acl --replicaof \"${REDIS_PRIMARY_HOST:-redis}\" \"${REDIS_PRIMARY_PORT:-6379}\" --masteruser cordova-replica"
     volumes:
       - ./redis/replica.conf:/etc/redis/replica.conf:ro
       - ${REDIS_ACL_FILE:?REDIS_ACL_FILE must point to rendered users.acl}:/etc/redis/users.acl:ro
@@ -25,7 +25,7 @@ services:
       - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
       - redis_replica_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$(cat /run/secrets/redis_password_replica)\" redis-cli --no-auth-warning --tls --cacert /etc/redis/certs/ca.crt --cert /etc/redis/certs/replica.crt --key /etc/redis/certs/replica.key --user cordova-replica ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$(tr -d '\\r\\n' < /run/secrets/redis_password_replica)\" redis-cli --no-auth-warning --tls --cacert /etc/redis/certs/ca.crt --cert /etc/redis/certs/replica.crt --key /etc/redis/certs/replica.key --user cordova-replica ping"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -33,8 +33,8 @@ services:
       - replica-net
 
 networks:
+  # Must allow outbound mTLS replication from Host B to Host A (restrict via host firewall).
   replica-net:
-    internal: true
 
 volumes:
   redis_replica_data:

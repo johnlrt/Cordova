@@ -34,7 +34,7 @@
         },
         {
           "resource_type": "GROUP",
-          "names": ["cordova-ranker"],
+          "names": ["ranker-v1"],
           "operations": ["READ"]
         }
       ]
@@ -55,7 +55,7 @@
         },
         {
           "resource_type": "GROUP",
-          "names": ["cordova-projections"],
+          "names": ["projections-v1"],
           "operations": ["READ"]
         }
       ]

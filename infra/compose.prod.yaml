@@ -3,6 +3,8 @@ services:
     image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-nginx@sha256:${CORDOVA_NGINX_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
     ports:
       - "443:8443"
+    volumes:
+      - ${NGINX_TLS_DIR:?NGINX_TLS_DIR must provide Nginx TLS certs}:/etc/nginx/certs:ro
 
   frontend:
     image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-frontend@sha256:${CORDOVA_FRONTEND_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
@@ -40,6 +42,8 @@ services:
     image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
     environment:
       DEV_MODE: "0"
+      CATALOG_VERSION: "${CATALOG_VERSION:-00000000-0000-4000-8000-000000000001}"
+      LLAMA_SERVER_BIN: "${LLAMA_SERVER_BIN:?LLAMA_SERVER_BIN required}"
       TOKENIZER_SECRET_FILE: "${TOKENIZER_SECRET_FILE:-/run/secrets/tokenizer_secret}"
       TOKENIZER_MODELS_CONFIG: "${TOKENIZER_MODELS_CONFIG:-/etc/cordova/tokenizer-models.json}"
     volumes:
@@ -60,6 +64,7 @@ services:
       REDIS_TLS_CA: "/etc/redis/certs/ca.crt"
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
+      MONERO_WALLET_RPC_USER: "${MONERO_WALLET_RPC_USER:-cordova-wallet-rpc}"
       MONERO_WALLET_RPC_PASS_FILE: "${MONERO_WALLET_RPC_PASS_FILE:-/run/secrets/monero_wallet_rpc_pass}"
       PAYMENTS_METADATA_KEY_ID: "${PAYMENTS_METADATA_KEY_ID:?PAYMENTS_METADATA_KEY_ID required}"
       PAYMENTS_METADATA_KEY_FILE: "${PAYMENTS_METADATA_KEY_FILE:-/run/secrets/payments_metadata_key}"
@@ -103,9 +108,9 @@ services:
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
       KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
-      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-cordova-publisher}"
-      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
-      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-/run/secrets/kafka_sasl_password}"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER_RANKER:-cordova-ranker}"
+      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD_RANKER:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_RANKER_FILE:-/run/secrets/kafka_sasl_password_ranker}"
       KAFKA_TLS_CA: "${KAFKA_TLS_CA:-/etc/kafka/certs/ca.crt}"
     volumes:
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
@@ -123,9 +128,9 @@ services:
       REDIS_TLS_CERT: "/etc/redis/certs/client.crt"
       REDIS_TLS_KEY: "/etc/redis/certs/client.key"
       KAFKA_BROKERS: "kafka:9092,kafka-2:9092,kafka-3:9092"
-      KAFKA_SASL_USER: "${KAFKA_SASL_USER:-cordova-publisher}"
-      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
-      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_FILE:-/run/secrets/kafka_sasl_password}"
+      KAFKA_SASL_USER: "${KAFKA_SASL_USER_PROJECTIONS:-cordova-projections}"
+      KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD_PROJECTIONS:-}"
+      KAFKA_SASL_PASSWORD_FILE: "${KAFKA_SASL_PASSWORD_PROJECTIONS_FILE:-/run/secrets/kafka_sasl_password_projections}"
       KAFKA_TLS_CA: "${KAFKA_TLS_CA:-/etc/kafka/certs/ca.crt}"
     volumes:
       - ${REDIS_TLS_DIR:?REDIS_TLS_DIR must provide Redis TLS certs}:/etc/redis/certs:ro
@@ -149,6 +154,8 @@ services:
       MONERO_WALLET_RPC_PASS_FILE: "${MONERO_WALLET_RPC_PASS_FILE:-/run/secrets/monero_wallet_rpc_pass}"
       RESTIC_REPOSITORY: "${RESTIC_REPOSITORY:?RESTIC_REPOSITORY required}"
       RESTIC_PASSWORD_FILE: "${RESTIC_PASSWORD_FILE:-/run/secrets/restic_password}"
+      RESTIC_CACHE_DIR: "/tmp/restic-cache"
+      HOME: "/tmp"
     volumes:
       - ./backup:/opt/cordova/backup:ro
       - redis_data:/mnt/redis:ro
@@ -165,13 +172,15 @@ services:
       - ${CORDOVA_SECRETS_DIR:-/run/secrets}:/run/secrets:ro
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$(cat /run/secrets/redis_password_server)\" redis-cli --no-auth-warning --tls --cacert /etc/redis/certs/ca.crt --cert /etc/redis/certs/client.crt --key /etc/redis/certs/client.key --user cordova-server ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$(tr -d '\\r\\n' < /run/secrets/redis_password_server)\" redis-cli --no-auth-warning --tls --cacert /etc/redis/certs/ca.crt --cert /etc/redis/certs/client.crt --key /etc/redis/certs/client.key --user cordova-server ping"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   kafka:
     environment:
+      CLUSTER_ID: "${CLUSTER_ID:?CLUSTER_ID required}"
+      LOG_DIR: /tmp/kafka-logs
       KAFKA_LISTENERS: SASL_SSL://:9092,CONTROLLER://:9093
       KAFKA_ADVERTISED_LISTENERS: SASL_SSL://kafka:9092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: SASL_SSL:SASL_SSL,CONTROLLER:SSL
@@ -185,16 +194,24 @@ services:
       KAFKA_DEFAULT_REPLICATION_FACTOR: 3
       KAFKA_MIN_INSYNC_REPLICAS: 2
       KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-256
-      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/kafka.keystore.p12
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka.keystore.p12
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka.keystore.p12
       KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: kafka_keystore_creds
+      KAFKA_SSL_KEY_CREDENTIALS: kafka_key_creds
       KAFKA_SSL_KEYSTORE_PASSWORD: "${KAFKA_KEYSTORE_PASSWORD:?KAFKA_KEYSTORE_PASSWORD required}"
-      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/certs/kafka.truststore.p12
+      KAFKA_SSL_KEY_PASSWORD: "${KAFKA_KEY_PASSWORD:?KAFKA_KEY_PASSWORD required}"
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.p12
+      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.p12
       KAFKA_SSL_TRUSTSTORE_TYPE: PKCS12
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: kafka_truststore_creds
       KAFKA_SSL_TRUSTSTORE_PASSWORD: "${KAFKA_TRUSTSTORE_PASSWORD:?KAFKA_TRUSTSTORE_PASSWORD required}"
-      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/certs/kafka_jaas.conf"
+      KAFKA_SSL_CLIENT_AUTH: required
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/secrets/kafka_jaas.conf"
     volumes:
       - kafka_data:/var/lib/kafka/data
-      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs and JAAS config}:/etc/kafka/certs:ro
+      - kafka_config:/opt/kafka/config
+      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs and JAAS config}:/etc/kafka/secrets:ro
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9092' || exit 1"]
       interval: 10s
@@ -217,6 +234,8 @@ services:
           cpus: "2.0"
           memory: 2048M
     environment:
+      CLUSTER_ID: "${CLUSTER_ID:?CLUSTER_ID required}"
+      LOG_DIR: /tmp/kafka-logs
       KAFKA_NODE_ID: 2
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: SASL_SSL://:9092,CONTROLLER://:9093
@@ -236,16 +255,24 @@ services:
       KAFKA_MIN_INSYNC_REPLICAS: 2
       KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
       KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-256
-      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/kafka.keystore.p12
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka.keystore.p12
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka.keystore.p12
       KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: kafka_keystore_creds
+      KAFKA_SSL_KEY_CREDENTIALS: kafka_key_creds
       KAFKA_SSL_KEYSTORE_PASSWORD: "${KAFKA_KEYSTORE_PASSWORD:?KAFKA_KEYSTORE_PASSWORD required}"
-      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/certs/kafka.truststore.p12
+      KAFKA_SSL_KEY_PASSWORD: "${KAFKA_KEY_PASSWORD:?KAFKA_KEY_PASSWORD required}"
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.p12
+      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.p12
       KAFKA_SSL_TRUSTSTORE_TYPE: PKCS12
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: kafka_truststore_creds
       KAFKA_SSL_TRUSTSTORE_PASSWORD: "${KAFKA_TRUSTSTORE_PASSWORD:?KAFKA_TRUSTSTORE_PASSWORD required}"
-      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/certs/kafka_jaas.conf"
+      KAFKA_SSL_CLIENT_AUTH: required
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/secrets/kafka_jaas.conf"
     volumes:
       - kafka_data_2:/var/lib/kafka/data
-      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs and JAAS config}:/etc/kafka/certs:ro
+      - kafka_config_2:/opt/kafka/config
+      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs and JAAS config}:/etc/kafka/secrets:ro
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9092' || exit 1"]
       interval: 10s
@@ -270,6 +297,8 @@ services:
           cpus: "2.0"
           memory: 2048M
     environment:
+      CLUSTER_ID: "${CLUSTER_ID:?CLUSTER_ID required}"
+      LOG_DIR: /tmp/kafka-logs
       KAFKA_NODE_ID: 3
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: SASL_SSL://:9092,CONTROLLER://:9093
@@ -289,16 +318,24 @@ services:
       KAFKA_MIN_INSYNC_REPLICAS: 2
       KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
       KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-256
-      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/kafka.keystore.p12
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka.keystore.p12
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka.keystore.p12
       KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: kafka_keystore_creds
+      KAFKA_SSL_KEY_CREDENTIALS: kafka_key_creds
       KAFKA_SSL_KEYSTORE_PASSWORD: "${KAFKA_KEYSTORE_PASSWORD:?KAFKA_KEYSTORE_PASSWORD required}"
-      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/certs/kafka.truststore.p12
+      KAFKA_SSL_KEY_PASSWORD: "${KAFKA_KEY_PASSWORD:?KAFKA_KEY_PASSWORD required}"
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.p12
+      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.p12
       KAFKA_SSL_TRUSTSTORE_TYPE: PKCS12
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: kafka_truststore_creds
       KAFKA_SSL_TRUSTSTORE_PASSWORD: "${KAFKA_TRUSTSTORE_PASSWORD:?KAFKA_TRUSTSTORE_PASSWORD required}"
-      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/certs/kafka_jaas.conf"
+      KAFKA_SSL_CLIENT_AUTH: required
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/secrets/kafka_jaas.conf"
     volumes:
       - kafka_data_3:/var/lib/kafka/data
-      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs and JAAS config}:/etc/kafka/certs:ro
+      - kafka_config_3:/opt/kafka/config
+      - ${KAFKA_TLS_DIR:?KAFKA_TLS_DIR must provide Kafka TLS certs and JAAS config}:/etc/kafka/secrets:ro
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9092' || exit 1"]
       interval: 10s
@@ -307,8 +344,11 @@ services:
     networks:
       - events
 
+  # Pinned to --stagenet by default so staging never silently activates mainnet.
+  # Mainnet cutover must remove --stagenet via a separate reviewed override file.
   monero-wallet-rpc:
     command:
+      - "--stagenet"
       - "--daemon-address=monerod:18081"
       - "--rpc-bind-ip=0.0.0.0"
       - "--rpc-bind-port=18082"
@@ -321,6 +361,7 @@ services:
 
   monerod:
     command:
+      - "--stagenet"
       - "--rpc-restricted-bind-ip=0.0.0.0"
       - "--rpc-restricted-bind-port=18081"
       - "--confirm-external-bind"
@@ -329,3 +370,5 @@ services:
 volumes:
   kafka_data_2:
   kafka_data_3:
+  kafka_config_2:
+  kafka_config_3:
