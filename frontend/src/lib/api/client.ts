@@ -68,6 +68,33 @@ export function validateSafeNextPath(next: string | null | undefined): string {
 	return trimmed;
 }
 
+export interface DevDepositResponse {
+	deposit_id: string;
+	txid: string;
+	available_piconero: string;
+}
+
+export function assertDevDepositResponse(v: unknown, ctx = 'DevDepositResponse'): DevDepositResponse {
+	if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+		throw new TypeError(`${ctx}: expected object`);
+	}
+	const rec = v as Record<string, unknown>;
+	const allowed = new Set(['deposit_id', 'txid', 'available_piconero']);
+	for (const k of Object.keys(rec)) {
+		if (!allowed.has(k)) throw new TypeError(`${ctx}.${k}: unexpected field`);
+	}
+	if (typeof rec.deposit_id !== 'string' || rec.deposit_id.length === 0) {
+		throw new TypeError(`${ctx}.deposit_id: expected non-empty string`);
+	}
+	if (typeof rec.txid !== 'string' || rec.txid.length === 0) {
+		throw new TypeError(`${ctx}.txid: expected non-empty string`);
+	}
+	if (typeof rec.available_piconero !== 'string' || !/^\d+$/.test(rec.available_piconero)) {
+		throw new TypeError(`${ctx}.available_piconero: expected unsigned integer string`);
+	}
+	return rec as unknown as DevDepositResponse;
+}
+
 const USE_MOCK = import.meta.env.VITE_MOCK === '1';
 
 function parseRetryAfter(header: string | null): number | null {
@@ -305,11 +332,15 @@ export const api = {
 		),
 	listPayouts: (signal?: AbortSignal): Promise<PayoutPage> =>
 		request<PayoutPage>('/api/billing/payouts', { signal }, assertPayoutPage),
-	devDeposit: (amount_piconero: string): Promise<{ deposit_id: string; txid: string; available_piconero: string }> =>
-		request('/api/dev/deposit', {
-			method: 'POST',
-			body: JSON.stringify({ amount_piconero })
-		}),
+	devDeposit: (amount_piconero: string): Promise<DevDepositResponse> =>
+		request<DevDepositResponse>(
+			'/api/dev/deposit',
+			{
+				method: 'POST',
+				body: JSON.stringify({ amount_piconero })
+			},
+			assertDevDepositResponse
+		),
 
 	listUsage: (
 		params: string | { model_id?: string; cursor?: string } = {},

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError, setCsrfToken, getCsrfToken, toSafeUserMessage, validateSafeNextPath } from './api';
+import {
+	ApiError,
+	assertDevDepositResponse,
+	setCsrfToken,
+	getCsrfToken,
+	toSafeUserMessage,
+	validateSafeNextPath
+} from './api';
 import { C2_ERROR_CODES } from './types';
 
 describe('API error taxonomy and safe routing', () => {
@@ -26,5 +33,35 @@ describe('API error taxonomy and safe routing', () => {
 		expect(err.status).toBe(429);
 		expect(err.requestId).toBe('req-123');
 		expect(err.retryAfterSeconds).toBe(5);
+	});
+
+	it('validates devDeposit response shape strictly', () => {
+		expect(
+			assertDevDepositResponse({
+				deposit_id: 'dep-1',
+				txid: 'abc123',
+				available_piconero: '100000000000'
+			})
+		).toEqual({
+			deposit_id: 'dep-1',
+			txid: 'abc123',
+			available_piconero: '100000000000'
+		});
+		expect(() => assertDevDepositResponse(null)).toThrow();
+		expect(() =>
+			assertDevDepositResponse({
+				deposit_id: 'dep-1',
+				txid: 'abc123',
+				available_piconero: '-5'
+			})
+		).toThrow();
+		expect(() =>
+			assertDevDepositResponse({
+				deposit_id: 'dep-1',
+				txid: 'abc123',
+				available_piconero: '10',
+				extra: true
+			})
+		).toThrow();
 	});
 });

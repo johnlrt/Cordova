@@ -119,6 +119,47 @@ pub fn parse_nvidia_smi_csv(line: &str) -> Option<(String, u64, u64)> {
     ))
 }
 
+pub fn parse_nvidia_smi_output(output: &str) -> Option<(String, u64, u64)> {
+    let mut name_counts: Vec<(String, usize)> = Vec::new();
+    let mut total_vram: u64 = 0;
+    let mut free_vram: u64 = 0;
+    let mut count: usize = 0;
+
+    for (name, total, free) in output.lines().filter_map(parse_nvidia_smi_csv) {
+        count += 1;
+        total_vram = total_vram.saturating_add(total);
+        free_vram = free_vram.saturating_add(free);
+        if let Some((_, n)) = name_counts
+            .iter_mut()
+            .find(|(existing, _)| existing == &name)
+        {
+            *n += 1;
+        } else {
+            name_counts.push((name, 1));
+        }
+    }
+
+    if count == 0 {
+        return None;
+    }
+
+    let gpu_name = name_counts
+        .into_iter()
+        .map(
+            |(name, n)| {
+                if n > 1 {
+                    format!("{n}x {name}")
+                } else {
+                    name
+                }
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Some((gpu_name, total_vram, free_vram))
+}
+
 fn probe_nvidia_smi() -> Option<(String, u64, u64)> {
     let out = Command::new("nvidia-smi")
         .args([
@@ -131,7 +172,7 @@ fn probe_nvidia_smi() -> Option<(String, u64, u64)> {
         return None;
     }
     let txt = String::from_utf8_lossy(&out.stdout);
-    txt.lines().next().and_then(parse_nvidia_smi_csv)
+    parse_nvidia_smi_output(&txt)
 }
 
 fn probe_macos_metal_present() -> bool {
@@ -189,5 +230,49 @@ mod tests {
         assert_eq!(nv.0, "NVIDIA GeForce RTX 4090");
         assert_eq!(nv.1, 24564 * 1024 * 1024);
         assert_eq!(nv.2, 22100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_parse_nvidia_smi_output_multi_gpu() {
+        let single = "NVIDIA GeForce RTX 4090, 24564, 22100\n";
+        assert_eq!(
+            parse_nvidia_smi_output(single),
+            Some((
+                "NVIDIA GeForce RTX 4090".to_string(),
+                24564 * 1024 * 1024,
+                22100 * 1024 * 1024
+            ))
+        );
+
+        let identical = "\
+NVIDIA GeForce RTX 4090, 24564, 22100
+NVIDIA GeForce RTX 4090, 24564, 20000
+";
+        assert_eq!(
+            parse_nvidia_smi_output(identical),
+            Some((
+                "2x NVIDIA GeForce RTX 4090".to_string(),
+                49128 * 1024 * 1024,
+                42100 * 1024 * 1024
+            ))
+        );
+
+        let mixed = "\
+NVIDIA GeForce RTX 4090, 24564, 22100
+
+malformed line
+NVIDIA GeForce RTX 3090, 24576, 18000
+NVIDIA GeForce RTX 4090, 24564, 15000
+";
+        assert_eq!(
+            parse_nvidia_smi_output(mixed),
+            Some((
+                "2x NVIDIA GeForce RTX 4090, NVIDIA GeForce RTX 3090".to_string(),
+                (24564 + 24576 + 24564) * 1024 * 1024,
+                (22100 + 18000 + 15000) * 1024 * 1024
+            ))
+        );
+
+        assert_eq!(parse_nvidia_smi_output("\n  \nbad,data\n"), None);
     }
 }

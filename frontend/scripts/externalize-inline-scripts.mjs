@@ -36,10 +36,32 @@ for (const htmlFile of walkHtml(buildDir)) {
 		if (!trimmed) {
 			return '';
 		}
-		const hash = crypto.createHash('sha256').update(trimmed, 'utf8').digest('hex').slice(0, 12);
+		const wrapped = [
+			'(function () {',
+			'\tconst __cordovaReportBootError = (err) => {',
+			'\t\twindow.__cordovaBootError = err instanceof Error ? err.message : String(err);',
+			'\t\tconsole.error("[cordova-boot]", err);',
+			'\t};',
+			'\ttry {',
+			trimmed,
+			'\t} catch (err) {',
+			'\t\t__cordovaReportBootError(err);',
+			'\t}',
+			'})();'
+		]
+			.join('\n')
+			.replace(
+				'const element = document.currentScript.parentElement;',
+				'const element = document.currentScript?.parentElement ?? document.body.firstElementChild;\n\tif (!element) { throw new Error("missing app root element"); }'
+			)
+			.replace(
+				/kit\.start\(app,\s*([^)]+)\);\s*\}\);/,
+				'return kit.start(app, $1);\n\t\t\t\t\t}).catch(__cordovaReportBootError);'
+			);
+		const hash = crypto.createHash('sha256').update(wrapped, 'utf8').digest('hex').slice(0, 12);
 		const fileName = `boot-${hash}.js`;
 		const destPath = path.join(appDir, fileName);
-		fs.writeFileSync(destPath, `${trimmed}\n`, 'utf8');
+		fs.writeFileSync(destPath, `${wrapped}\n`, 'utf8');
 		extractedCount += 1;
 		return `<script src="/_app/${fileName}"></script>`;
 	});

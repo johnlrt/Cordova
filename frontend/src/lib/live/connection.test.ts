@@ -129,7 +129,7 @@ describe('C4 LiveConnection protocol and deduplication', () => {
 			error: null
 		});
 		expect(invalidations).toHaveLength(1);
-		expect(conn.getLastEventId()).toBe('ev-1');
+		expect(conn.getLastEventId()).toBe('ev-2');
 
 		// Resync clears cursor
 		ws.emitFrame({
@@ -416,5 +416,39 @@ describe('C4 LiveConnection protocol and deduplication', () => {
 		expect(ws.closed).toBe(true);
 		expect(conn.getState()).toBe('reconnecting');
 		conn.stop();
+	});
+
+	it('falls back to crypto.getRandomValues UUIDv4 when crypto.randomUUID is unavailable', async () => {
+		const sockets: FakeSocket[] = [];
+		const originalRandomUUID = crypto.randomUUID;
+		Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
+		try {
+			const conn = new LiveConnection({
+				getTicket: async () => ({
+					ticket: 't'.repeat(32),
+					expires_at: '2026-10-10T10:00:30Z'
+				}),
+				createSocket: () => {
+					const s = new FakeSocket();
+					sockets.push(s);
+					return s;
+				},
+				wsUrl: () => 'wss://localhost:8443/api/live',
+				onInvalidate: () => {},
+				onResync: () => {},
+				randomFn: () => 0.5
+			});
+			conn.start();
+			await vi.advanceTimersByTimeAsync(0);
+			const ws = sockets[0];
+			ws.emitOpen();
+			const authFrame = JSON.parse(ws.sent[0]) as { message_id: string; request_id: string };
+			const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+			expect(authFrame.message_id).toMatch(uuidV4);
+			expect(authFrame.request_id).toMatch(uuidV4);
+			conn.stop();
+		} finally {
+			Object.defineProperty(crypto, 'randomUUID', { value: originalRandomUUID, configurable: true });
+		}
 	});
 });

@@ -8,8 +8,15 @@ function uid(prefix: string): string {
 
 test('registration, privacy-v1 disclosure, deep-link refresh, logout, login, recover, docs, and no playground', async ({
 	page
-}) => {
+}, testInfo) => {
 	test.setTimeout(60_000);
+	const diagnostics: string[] = [];
+	page.on('pageerror', (e) => diagnostics.push(`pageerror: ${e.message}`));
+	page.on('requestfailed', (r) => diagnostics.push(`requestfailed: ${r.url()} (${r.failure()?.errorText ?? 'unknown'})`));
+	page.on('console', (m) => {
+		if (m.type() === 'error') diagnostics.push(`console.error: ${m.text()}`);
+	});
+	try {
 	const username = uid('authu');
 	const password = 'CorrectHorseBatteryStaple1!';
 
@@ -91,4 +98,14 @@ test('registration, privacy-v1 disclosure, deep-link refresh, logout, login, rec
 	await page.getByLabel(/New password/i).fill('NewCorrectHorseBatteryStaple2!');
 	await page.getByRole('button', { name: 'Recover account' }).click();
 	await expect(page).toHaveURL(/\/dashboard$/);
+	} catch (err) {
+		if (diagnostics.length > 0) {
+			await testInfo.attach('browser-diagnostics', {
+				body: diagnostics.join('\n'),
+				contentType: 'text/plain'
+			});
+			console.error('[auth.spec diagnostics]\n' + diagnostics.join('\n'));
+		}
+		throw err;
+	}
 });

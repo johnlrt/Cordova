@@ -356,6 +356,56 @@ fn find_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
     fallback
 }
 
+fn parse_ollama_list(output: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(name) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("NAME") {
+            continue;
+        }
+        models.push(name.to_string());
+    }
+    models
+}
+
+fn parse_ollama_modelfile_from(output: &str) -> Option<PathBuf> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("FROM ")
+            .or_else(|| trimmed.strip_prefix("from "))
+        {
+            let candidate = clean_path_input(rest);
+            if !candidate.as_os_str().is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn select_ollama_gguf<F>(list_output: &str, mut show_modelfile: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for model in parse_ollama_list(list_output) {
+        if let Some(modelfile) = show_modelfile(&model) {
+            if let Some(candidate) = parse_ollama_modelfile_from(&modelfile) {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn auto_detect_gguf(base_dir: &Path) -> Option<PathBuf> {
     if let Some(p) = find_gguf_in_dir(base_dir) {
         return Some(p);
@@ -363,27 +413,37 @@ fn auto_detect_gguf(base_dir: &Path) -> Option<PathBuf> {
     if let Some(p) = find_gguf_in_dir(Path::new(".")) {
         return Some(p);
     }
-    if let Ok(out) = std::process::Command::new("ollama")
-        .args(["show", "deepseek-r1:1.5b", "--modelfile"])
-        .output()
-    {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed
-                    .strip_prefix("FROM ")
-                    .or_else(|| trimmed.strip_prefix("from "))
-                {
-                    let candidate = clean_path_input(rest);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
+    let list_out = match std::process::Command::new("ollama").arg("list").output() {
+        Ok(out) if out.status.success() => out,
+        Ok(_) => {
+            println!("   [i] No local .gguf found and 'ollama list' failed; enter the path to a .gguf model manually.");
+            return None;
         }
+        Err(_) => {
+            println!("   [i] No local .gguf found and Ollama is unavailable; enter the path to a .gguf model manually.");
+            return None;
+        }
+    };
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    let models = parse_ollama_list(&list_txt);
+    if models.is_empty() {
+        println!("   [i] No local .gguf found and no Ollama models are installed; enter the path to a .gguf model manually.");
+        return None;
     }
-    None
+    let found = select_ollama_gguf(&list_txt, |model| {
+        let out = std::process::Command::new("ollama")
+            .args(["show", model, "--modelfile"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    });
+    if found.is_none() {
+        println!("   [i] No local .gguf found and no usable Ollama model file was detected; enter the path to a .gguf model manually.");
+    }
+    found
 }
 
 async fn enroll_node_interactive(
@@ -1214,5 +1274,50 @@ mod tests {
             clean_path_input(r#"  "C:\Models\deepseek-r1.gguf"  "#),
             PathBuf::from(r#"C:\Models\deepseek-r1.gguf"#)
         );
+    }
+
+    #[test]
+    fn test_ollama_list_parsing_and_selection() {
+        let output = "\
+NAME                    ID              SIZE      MODIFIED
+llama3.2:latest         a80c4f17acd5    2.0 GB    2 days ago
+qwen2.5:3b              357c53fb659c    1.9 GB    5 days ago
+
+";
+        assert_eq!(
+            parse_ollama_list(output),
+            vec!["llama3.2:latest".to_string(), "qwen2.5:3b".to_string()]
+        );
+        assert!(parse_ollama_list("NAME ID SIZE MODIFIED\n\n").is_empty());
+        assert!(parse_ollama_list("").is_empty());
+
+        let dir =
+            std::env::temp_dir().join(format!("cordova-ollama-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_gguf = dir.join("qwen2.5-3b.gguf");
+        std::fs::write(&valid_gguf, b"stub").unwrap();
+        let missing_gguf = dir.join("missing.gguf");
+
+        // First model has missing file; selector falls back to second available model.
+        let mut queried = Vec::new();
+        let selected = select_ollama_gguf(output, |model| {
+            queried.push(model.to_string());
+            match model {
+                "llama3.2:latest" => Some(format!("FROM {}\n", missing_gguf.display())),
+                "qwen2.5:3b" => Some(format!("from \"{}\"\n", valid_gguf.display())),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            queried,
+            vec!["llama3.2:latest".to_string(), "qwen2.5:3b".to_string()]
+        );
+        assert_eq!(selected, Some(valid_gguf));
+
+        // Returns None cleanly when no modelfile resolves to an existing file.
+        let none_selected = select_ollama_gguf(output, |_| None);
+        assert_eq!(none_selected, None);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -24,18 +24,18 @@
 </script>
 
 <div class="card warn" role="region" aria-label={title} data-testid="secret-reveal">
-	<div class="row" style="justify-content: space-between; align-items: center;">
+	<div class="row row-between">
 		<strong>{title}</strong>
 		<span class="badge warn">Shown once in memory</span>
 	</div>
-	<p class="mut" style="margin: 6px 0;">
+	<p class="mut my-1">
 		Store this credential now. It cannot be retrieved again after you close this panel or leave the page.
 	</p>
 	<pre class="mono" data-testid="secret-value">{secret}</pre>
 	{#if copyErr}
 		<p class="bad">{copyErr}</p>
 	{/if}
-	<div class="row" style="margin-top: 8px;">
+	<div class="row mt-2">
 		<button type="button" onclick={copySecret}>{copied ? 'Copied' : 'Copy secret'}</button>
 		<button type="button" class="sec" onclick={onDismiss}>I have saved it — hide secret</button>
 	</div>

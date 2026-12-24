@@ -11,7 +11,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -22,6 +22,40 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const MAX_SEEN_COMMANDS: usize = 4096;
+
+struct BoundedSeenSet {
+    max_len: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedSeenSet {
+    fn new(max_len: usize) -> Self {
+        Self {
+            max_len: max_len.max(1),
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        self.set.contains(value)
+    }
+
+    fn insert(&mut self, value: String) -> bool {
+        if !self.set.insert(value.clone()) {
+            return false;
+        }
+        self.order.push_back(value);
+        while self.order.len() > self.max_len {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        true
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ModelRecord {
@@ -378,7 +412,7 @@ struct ManagerState {
     catalog_version: Option<String>,
     manifests: HashMap<String, CatalogManifest>,
     models: HashMap<String, ModelRecord>,
-    seen_commands: HashSet<String>,
+    seen_commands: BoundedSeenSet,
 }
 
 fn scan_existing_models_on_disk(model_dir: &Path) -> HashMap<String, ModelRecord> {
@@ -455,7 +489,7 @@ impl ModelManager {
                 catalog_version: None,
                 manifests: HashMap::new(),
                 models: initial_models,
-                seen_commands: HashSet::new(),
+                seen_commands: BoundedSeenSet::new(MAX_SEEN_COMMANDS),
             })),
         }
     }
@@ -1497,6 +1531,91 @@ mod tests {
             .apply_catalog_snapshot(&empty_snap.version, empty_snap.models)
             .await
             .expect("apply empty catalog.snapshot");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_bounded_seen_set_evicts_oldest_and_ignores_duplicates() {
+        let mut seen = BoundedSeenSet::new(3);
+        assert!(seen.insert("cmd-1".into()));
+        assert!(seen.insert("cmd-2".into()));
+        assert!(seen.insert("cmd-3".into()));
+        // Duplicate insert must not evict an existing entry.
+        assert!(!seen.insert("cmd-1".into()));
+        assert!(seen.contains("cmd-1"));
+        assert!(seen.contains("cmd-2"));
+        assert!(seen.contains("cmd-3"));
+
+        // Overflow evicts the oldest entry (cmd-1).
+        assert!(seen.insert("cmd-4".into()));
+        assert!(!seen.contains("cmd-1"));
+        assert!(seen.contains("cmd-2"));
+        assert!(seen.contains("cmd-3"));
+        assert!(seen.contains("cmd-4"));
+
+        // Re-inserting evicted entry succeeds and evicts cmd-2.
+        assert!(seen.insert("cmd-1".into()));
+        assert!(seen.contains("cmd-1"));
+        assert!(!seen.contains("cmd-2"));
+        assert!(seen.contains("cmd-3"));
+        assert!(seen.contains("cmd-4"));
+    }
+
+    #[tokio::test]
+    async fn test_manager_seen_commands_evicts_oldest_on_overflow() {
+        let dir = unique_test_dir("cordova-mm-seen-bound");
+        fs::create_dir_all(&dir).unwrap();
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = sk.verifying_key();
+        let cat_ver = "22222222-2222-4222-8222-222222222222";
+        let m = sample_manifest("https://models.cordova.invalid/test.gguf", b"stub", &sk);
+        let model_id = m.model.id.clone();
+
+        let mm = ModelManager::new(
+            dir.clone(),
+            1024,
+            Some(vk),
+            DownloadPolicy {
+                allowed_hosts: vec!["models.cordova.invalid".into()],
+                allow_loopback_http_for_tests: false,
+            },
+            None,
+            None,
+        );
+        mm.apply_catalog_snapshot(cat_ver, vec![m])
+            .await
+            .expect("apply signed catalog");
+
+        for i in 0..MAX_SEEN_COMMANDS {
+            let cid = format!("cmd-{i}");
+            assert!(
+                mm.validate_and_begin_command(&model_id, cat_ver, &cid, "download")
+                    .await
+                    .is_ok(),
+                "command {cid} should be accepted"
+            );
+        }
+        // Duplicate of cmd-0 is rejected before overflow.
+        let dup_err = mm
+            .validate_and_begin_command(&model_id, cat_ver, "cmd-0", "download")
+            .await
+            .expect_err("cmd-0 should be deduplicated");
+        assert_eq!(dup_err.code, "busy");
+
+        // Next unique command evicts cmd-0.
+        mm.validate_and_begin_command(&model_id, cat_ver, "cmd-overflow", "download")
+            .await
+            .expect("overflow command should succeed");
+        // cmd-1 is still deduplicated; cmd-0 has been evicted and is accepted again.
+        let still_seen = mm
+            .validate_and_begin_command(&model_id, cat_ver, "cmd-1", "download")
+            .await
+            .expect_err("cmd-1 should still be deduplicated");
+        assert_eq!(still_seen.code, "busy");
+        mm.validate_and_begin_command(&model_id, cat_ver, "cmd-0", "download")
+            .await
+            .expect("evicted cmd-0 should be accepted again");
 
         let _ = fs::remove_dir_all(dir);
     }

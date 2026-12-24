@@ -98,8 +98,8 @@
 {#if loading}
 	<div class="card" role="status">Loading node details…</div>
 {:else if node}
-	<div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 12px;">
-		<h1 style="margin: 0;">{node.name}</h1>
+	<div class="row row-between mb-3">
+		<h1 class="m-0">{node.name}</h1>
 		<span class="badge">{node.status}</span>
 	</div>
 	<p class="mut mono">Node ID: {node.id}</p>
@@ -110,7 +110,7 @@
 			<div class="big">{node.rank !== null ? `${node.rank} / 100` : 'Unavailable'}</div>
 			<div class="mut">Rank updated: {formatUTC(node.rank_updated_at)}</div>
 			<div class="mut">Last seen: {formatUTC(node.last_seen_at)}</div>
-			<p class="mut" style="margin: 8px 0 0 0;">
+			<p class="mut mt-2">
 				Rank measures historical benchmark throughput, uptime, and completion reliability only; it does not attest confidentiality or physical hardware identity.
 			</p>
 		</div>
@@ -163,7 +163,7 @@
 			<div>Available earnings: <strong class="num">{formatXMR(node.earnings_available_piconero)}</strong></div>
 			<div>Pending maturity: <strong class="num">{formatXMR(node.earnings_pending_piconero)}</strong></div>
 			<div>Hold until: <strong>{formatUTC(node.hold_until, 'None')}</strong></div>
-			<p class="mut" style="margin: 8px 0 0 0;">
+			<p class="mut mt-2">
 				See <a href="/dashboard/billing/payouts">Payouts</a> for 24-hour earning maturity and fraud-hold policy.
 			</p>
 		</div>
@@ -216,7 +216,7 @@
 			Revoking <strong>{node.name}</strong> immediately terminates active WebSocket leases, interrupts running attempts
 			(users are refunded), and invalidates the node credential permanently.
 		</p>
-		<div class="row" style="justify-content: flex-end;">
+		<div class="row row-end">
 			<button type="button" class="sec" onclick={() => (revokeOpen = false)}>Cancel</button>
 			<button type="button" class="del" disabled={revoking} onclick={confirmRevoke}>
 				{revoking ? 'Revoking…' : 'Confirm revoke'}

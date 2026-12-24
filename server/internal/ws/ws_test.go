@@ -432,6 +432,16 @@ func TestStartAttemptAndBenchmarkNormalizeNilSlicesToEmptyJSONArrays(t *testing.
 		t.Fatalf("expected welcome, got %s", string(rawWelcome))
 	}
 
+	// ServeNodeWS sends welcome before registering the session in h.nodes so
+	// inference.start can never precede welcome on the wire; wait for registration.
+	regDeadline := time.Now().Add(2 * time.Second)
+	for !hub.IsNodeConnected(nodeID) {
+		if time.Now().After(regDeadline) {
+			t.Fatalf("timed out waiting for node %s registration", nodeID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	if _, _, err := hub.StartAttempt(ctx, nodeID, InferenceStartReq{
 		RequestID:     uuid.NewString(),
 		AttemptID:     uuid.NewString(),

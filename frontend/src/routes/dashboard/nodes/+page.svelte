@@ -9,6 +9,8 @@
 	import type { Node } from '$lib/types';
 
 	let nodes = $state<Node[]>([]);
+	let nextCursor = $state<string | null>(null);
+	let loadingMore = $state(false);
 	let search = $state('');
 	let statusFilter = $state('all');
 	let userCode = $state('');
@@ -24,6 +26,7 @@
 			const res = await api.listNodes({}, signal);
 			if (signal?.aborted || gen !== sessionStore.generation) return;
 			nodes = res.data;
+			nextCursor = res.next_cursor;
 			err = '';
 		} catch (x: unknown) {
 			if (!signal?.aborted && gen === sessionStore.generation) {
@@ -33,6 +36,27 @@
 			if (!signal?.aborted) {
 				loading = false;
 			}
+		}
+	}
+
+	async function loadMore() {
+		if (!nextCursor || loadingMore) return;
+		const gen = sessionStore.generation;
+		const cursor = nextCursor;
+		loadingMore = true;
+		err = '';
+		try {
+			const res = await api.listNodes({ cursor });
+			if (gen !== sessionStore.generation) return;
+			const seen = new Set(nodes.map((n) => n.id));
+			nodes = [...nodes, ...res.data.filter((n) => !seen.has(n.id))];
+			nextCursor = res.next_cursor;
+		} catch (x: unknown) {
+			if (gen === sessionStore.generation) {
+				err = x instanceof Error ? x.message : 'Failed to load more nodes.';
+			}
+		} finally {
+			loadingMore = false;
 		}
 	}
 
@@ -117,7 +141,7 @@
 </div>
 
 <div class="card">
-	<div class="row" style="margin-bottom: 12px;">
+	<div class="row mb-3">
 		<label>
 			Search by name or ID
 			<input bind:value={search} placeholder="Search…" />
@@ -181,4 +205,11 @@
 			</tbody>
 		</table>
 	</div>
+	{#if nextCursor}
+		<div class="row pagination-row">
+			<button type="button" class="sec" disabled={loadingMore} onclick={loadMore}>
+				{loadingMore ? 'Loading more…' : 'Load more nodes'}
+			</button>
+		</div>
+	{/if}
 </div>

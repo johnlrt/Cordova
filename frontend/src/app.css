@@ -455,6 +455,80 @@ pre {
 	overflow-wrap: anywhere;
 }
 
+.app-root {
+	display: contents;
+}
+
+.row-between {
+	justify-content: space-between;
+	align-items: center;
+}
+
+.row-end {
+	justify-content: flex-end;
+}
+
+.m-0 {
+	margin: 0;
+}
+
+.my-1 {
+	margin: 6px 0;
+}
+
+.mt-2 {
+	margin: 8px 0 0 0;
+}
+
+.mt-3 {
+	margin-top: 14px;
+}
+
+.mb-1 {
+	margin-bottom: 6px;
+}
+
+.mb-2 {
+	margin-bottom: 10px;
+}
+
+.mb-3 {
+	margin-bottom: 12px;
+}
+
+.deposit-layout {
+	align-items: center;
+	gap: 20px;
+}
+
+.qr-box {
+	background: #ffffff;
+	padding: 10px;
+	border-radius: 8px;
+	flex: 0 0 auto;
+}
+
+.deposit-meta {
+	min-width: 0;
+	flex: 1;
+}
+
+.pagination-row {
+	justify-content: center;
+	margin-top: var(--sp-3);
+}
+
+.bars-svg {
+	display: block;
+	width: 100%;
+	height: 110px;
+	margin: var(--sp-3) 0;
+}
+
+.bar-rect {
+	fill: var(--ac);
+}
+
 .bars {
 	display: flex;
 	align-items: flex-end;

@@ -105,6 +105,23 @@ func validateStartupConfig(cfg startupConfig) error {
 	return nil
 }
 
+func buildCatalog(devMode bool, rawExtra string) []types.Model {
+	if !devMode || strings.TrimSpace(rawExtra) == "" {
+		return tokenizer.DefaultCatalog()
+	}
+	extraModels := strings.Split(rawExtra, ",")
+	devCat := tokenizer.DevCatalog(extraModels...)
+	out := make([]types.Model, 0, len(devCat))
+	for _, m := range devCat {
+		if !contracts.IsValidModelSlug(m.ID) {
+			log.Printf("skipping non-slug dev model id: %q", strings.NewReplacer("\r", "", "\n", "").Replace(m.ID)) // #nosec G706 -- operator startup env config sanitized
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 func getenv(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
@@ -305,14 +322,7 @@ func main() {
 	if err != nil {
 		fatal("auth init: %v", err)
 	}
-	catalog := tokenizer.DefaultCatalog()
-	if devMode {
-		var extraModels []string
-		if rawExtra := strings.TrimSpace(os.Getenv("DEV_EXTRA_MODELS")); rawExtra != "" {
-			extraModels = strings.Split(rawExtra, ",")
-		}
-		catalog = tokenizer.DevCatalog(extraModels...)
-	}
+	catalog := buildCatalog(devMode, os.Getenv("DEV_EXTRA_MODELS"))
 	modelIDs := make([]string, len(catalog))
 	for i, m := range catalog {
 		modelIDs[i] = m.ID

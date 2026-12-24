@@ -4,7 +4,7 @@
 
 {#if sessionStore.incident}
 	<div class="card err-box" role="alert">
-		<div class="row" style="justify-content: space-between; align-items: center;">
+		<div class="row row-between">
 			<div>
 				<strong>Service Notice:</strong> {sessionStore.incident.message}
 				{#if sessionStore.incident.requestId}

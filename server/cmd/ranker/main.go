@@ -27,7 +27,7 @@ func main() {
 	}
 	var st store.Store
 	if redisAddr != "" {
-		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, false, nil)
+		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}

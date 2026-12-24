@@ -55,7 +55,7 @@
 	<button type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
 </form>
 
-<p class="mut" style="margin-top: 14px;">
+<p class="mut mt-3">
 	Forgot your password or lost TOTP access? <a href="/recover">Recover with a one-time recovery code</a>
 </p>
 <p class="mut">

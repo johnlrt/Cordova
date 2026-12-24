@@ -35,6 +35,40 @@ type HmacSha256 = Hmac<Sha256>;
 const MAX_WS_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RETRY_AFTER_SECS: u64 = 60;
+const MAX_SEEN_TERMINAL_ATTEMPTS: usize = 16_384;
+
+struct BoundedSeenSet {
+    max_len: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedSeenSet {
+    fn new(max_len: usize) -> Self {
+        Self {
+            max_len: max_len.max(1),
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        self.set.contains(value)
+    }
+
+    fn insert(&mut self, value: String) -> bool {
+        if !self.set.insert(value.clone()) {
+            return false;
+        }
+        self.order.push_back(value);
+        while self.order.len() > self.max_len {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        true
+    }
+}
 
 #[derive(Debug)]
 struct RetryAfterError {
@@ -740,7 +774,8 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
     let active_tasks: Arc<Mutex<HashMap<String, ActiveTask>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let draining = Arc::new(AtomicBool::new(false));
-    let seen_terminal_attempts = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let seen_terminal_attempts =
+        Arc::new(Mutex::new(BoundedSeenSet::new(MAX_SEEN_TERMINAL_ATTEMPTS)));
 
     let sid_clone = session_id.clone();
     let out_rx_q = out_tx.clone();
@@ -1497,5 +1532,32 @@ mod tests {
             .await,
             "second half-MiB frame + overhead must be rejected by OUTGOING_QUEUE_MAX_BYTES"
         );
+    }
+
+    #[test]
+    fn bounded_seen_set_evicts_oldest_and_ignores_duplicates() {
+        let mut seen = BoundedSeenSet::new(3);
+        assert!(seen.insert("att-1".into()));
+        assert!(seen.insert("att-2".into()));
+        assert!(seen.insert("att-3".into()));
+        // Duplicate insert must not evict an existing entry.
+        assert!(!seen.insert("att-1".into()));
+        assert!(seen.contains("att-1"));
+        assert!(seen.contains("att-2"));
+        assert!(seen.contains("att-3"));
+
+        // Overflow evicts oldest (att-1).
+        assert!(seen.insert("att-4".into()));
+        assert!(!seen.contains("att-1"));
+        assert!(seen.contains("att-2"));
+        assert!(seen.contains("att-3"));
+        assert!(seen.contains("att-4"));
+
+        // Re-inserting evicted entry succeeds and evicts att-2.
+        assert!(seen.insert("att-1".into()));
+        assert!(seen.contains("att-1"));
+        assert!(!seen.contains("att-2"));
+        assert!(seen.contains("att-3"));
+        assert!(seen.contains("att-4"));
     }
 }

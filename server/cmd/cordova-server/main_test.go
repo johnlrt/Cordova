@@ -149,6 +149,48 @@ func TestDevCatalogContainsDeepSeek(t *testing.T) {
 	}
 }
 
+func TestBuildCatalogFiltersNonSlugDevModels(t *testing.T) {
+	// Prod and DEV_MODE with empty DEV_EXTRA_MODELS must return only DefaultCatalog slugs.
+	for _, tc := range []struct {
+		name  string
+		dev   bool
+		extra string
+	}{
+		{"prod", false, "custom-dev-model,deepseek-r1:1.5b"},
+		{"dev_empty", true, ""},
+		{"dev_whitespace", true, "   "},
+	} {
+		cat := buildCatalog(tc.dev, tc.extra)
+		if len(cat) == 0 {
+			t.Fatalf("%s: expected non-empty catalog", tc.name)
+		}
+		for _, m := range cat {
+			if !contracts.IsValidModelSlug(m.ID) {
+				t.Fatalf("%s: returned invalid model slug %q", tc.name, m.ID)
+			}
+			if m.ID == "deepseek-r1:1.5b" || m.ID == "custom-dev-model" {
+				t.Fatalf("%s: unexpected dev model %q", tc.name, m.ID)
+			}
+		}
+	}
+
+	// DEV_MODE with DEV_EXTRA_MODELS keeps valid slugs and skips invalid ones.
+	cat := buildCatalog(true, "custom-dev-model,deepseek-r1:1.5b")
+	seen := make(map[string]bool, len(cat))
+	for _, m := range cat {
+		if !contracts.IsValidModelSlug(m.ID) {
+			t.Fatalf("buildCatalog returned invalid model slug %q", m.ID)
+		}
+		seen[m.ID] = true
+	}
+	if !seen["cordova-chat-small-v1"] || !seen["custom-dev-model"] {
+		t.Fatalf("expected cordova-chat-small-v1 and custom-dev-model in catalog, got %v", seen)
+	}
+	if seen["deepseek-r1:1.5b"] {
+		t.Fatalf("expected non-slug deepseek-r1:1.5b to be filtered out")
+	}
+}
+
 func TestNoAutoInteractiveWizardAndEOFFailsClosed(t *testing.T) {
 	if shouldRunInteractiveWizard(false, true) {
 		t.Fatal("interactive wizard must never auto-trigger without explicit --interactive")

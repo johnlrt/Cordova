@@ -35,7 +35,7 @@
 	</aside>
 
 	<main id="main-content" tabindex="-1" class="page-main">
-		<div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 12px;">
+		<div class="row row-between mb-3">
 			<span class="mut">Account workspace (UTC metrics &amp; stagenet/mainnet ledger)</span>
 			<LiveStatus />
 		</div>

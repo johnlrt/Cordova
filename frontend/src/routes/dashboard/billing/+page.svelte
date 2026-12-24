@@ -15,6 +15,7 @@
 	let ledger = $state<LedgerView[]>([]);
 	let devAmount = $state('100000000000');
 	let copiedAddr = $state(false);
+	let copyErr = $state('');
 	let loading = $state(true);
 	let depositing = $state(false);
 	let err = $state('');
@@ -73,8 +74,14 @@
 
 	async function copyAddress() {
 		if (!addr) return;
-		await navigator.clipboard.writeText(addr.address).catch(() => {});
-		copiedAddr = true;
+		copyErr = '';
+		copiedAddr = false;
+		try {
+			await navigator.clipboard.writeText(addr.address);
+			copiedAddr = true;
+		} catch {
+			copyErr = 'Clipboard access failed; select and copy the address manually.';
+		}
 	}
 
 	async function simulateDeposit(e: Event) {
@@ -137,8 +144,8 @@
 </div>
 
 <div class="card">
-	<div class="row" style="justify-content: space-between; align-items: center;">
-		<h2 style="margin: 0;">Deposit Monero</h2>
+	<div class="row row-between">
+		<h2 class="m-0">Deposit Monero</h2>
 		{#if addr}
 			<span class="badge warn">{addr.network}</span>
 		{/if}
@@ -147,9 +154,9 @@
 		<p>
 			Credits require <strong>{addr.confirmations_required} confirmations</strong>. This deposit subaddress stays stable across requests.
 		</p>
-		<div class="row" style="align-items: center; gap: 20px;">
+		<div class="row deposit-layout">
 			{#if qrData}
-				<div style="background: #ffffff; padding: 10px; border-radius: 8px; flex: 0 0 auto;">
+				<div class="qr-box">
 					<svg
 						viewBox="-2 -2 {qrData.size + 4} {qrData.size + 4}"
 						width="160"
@@ -162,15 +169,18 @@
 					</svg>
 				</div>
 			{/if}
-			<div style="min-width: 0; flex: 1;">
+			<div class="deposit-meta">
 				<div class="mut">Deposit Subaddress</div>
 				<pre class="mono">{addr.address}</pre>
+				{#if copyErr}
+					<p class="bad">{copyErr}</p>
+				{/if}
 				<div class="row">
 					<button type="button" class="sec" onclick={copyAddress}>
 						{copiedAddr ? 'Address copied' : 'Copy address'}
 					</button>
 				</div>
-				<p class="mut mono" style="margin: 8px 0 0 0;">URI: <code>{addr.uri}</code></p>
+				<p class="mut mono mt-2">URI: <code>{addr.uri}</code></p>
 			</div>
 		</div>
 	{:else if addrUnavailable}

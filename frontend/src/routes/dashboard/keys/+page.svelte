@@ -17,9 +17,7 @@
 		'models:read': true,
 		'usage:read': true
 	});
-	let selectedModels = $state<Record<string, boolean>>({
-		'cordova-chat-small-v1': true
-	});
+	let selectedModels = $state<Record<string, boolean>>({});
 	let ackPlaintext = $state(false);
 	let revealedSecret = $state('');
 	let revokeTarget = $state<ApiKey | null>(null);
@@ -134,9 +132,7 @@
 		}
 	}
 
-	let availableModelIds = $derived(
-		models.length > 0 ? models.map((m) => m.id) : ['cordova-chat-small-v1']
-	);
+	let availableModelIds = $derived(models.map((m) => m.id));
 </script>
 
 <h1>API Keys</h1>
@@ -181,12 +177,18 @@
 
 		<fieldset>
 			<legend>Allowed models</legend>
-			{#each availableModelIds as mid (mid)}
-				<label class="chk">
-					<input type="checkbox" bind:checked={selectedModels[mid]} />
-					<code>{mid}</code>
-				</label>
-			{/each}
+			{#if loading && availableModelIds.length === 0}
+				<p class="mut m-0">Loading models…</p>
+			{:else if availableModelIds.length === 0}
+				<p class="mut m-0">No models available from the gateway.</p>
+			{:else}
+				{#each availableModelIds as mid (mid)}
+					<label class="chk">
+						<input type="checkbox" bind:checked={selectedModels[mid]} />
+						<code>{mid}</code>
+					</label>
+				{/each}
+			{/if}
 		</fieldset>
 
 		<label class="chk">
@@ -194,7 +196,7 @@
 			<span>I understand prompts sent with this key reach community nodes in plaintext.</span>
 		</label>
 
-		<button type="submit" disabled={creating || !ackPlaintext}>
+		<button type="submit" disabled={creating || !ackPlaintext || availableModelIds.length === 0}>
 			{creating ? 'Creating…' : 'Create key'}
 		</button>
 	</form>
@@ -255,7 +257,7 @@
 			Revoking <strong>{revokeTarget.name}</strong> (<code>{revokeTarget.prefix}…</code>) cancels any active
 			inference requests using this key and permanently rejects future requests.
 		</p>
-		<div class="row" style="justify-content: flex-end;">
+		<div class="row row-end">
 			<button type="button" class="sec" onclick={() => (revokeTarget = null)}>Cancel</button>
 			<button type="button" class="del" disabled={revoking} onclick={confirmRevoke}>
 				{revoking ? 'Revoking…' : 'Confirm revoke'}

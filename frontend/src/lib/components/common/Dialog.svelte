@@ -41,8 +41,8 @@
 		onClose();
 	}}
 >
-	<div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 12px;">
-		<h2 id={titleId} style="margin: 0;">{title}</h2>
+	<div class="row row-between mb-3">
+		<h2 id={titleId} class="m-0">{title}</h2>
 		<button type="button" class="sec" onclick={onClose} aria-label="Close dialog">Close</button>
 	</div>
 	{@render children()}

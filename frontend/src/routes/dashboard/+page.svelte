@@ -65,23 +65,23 @@
 		<div class="mut">Available spend balance</div>
 		<div class="big" data-testid="overview-available">{formatXMR(balance?.available_piconero)}</div>
 		<div class="mut">Reserved: <span class="num">{formatXMR(balance?.reserved_piconero)}</span></div>
-		<p style="margin: 8px 0 0 0;"><a href="/dashboard/billing">Manage billing &amp; deposits</a></p>
+		<p class="mt-2"><a href="/dashboard/billing">Manage billing &amp; deposits</a></p>
 	</div>
 	<div class="card">
 		<div class="mut">Owner earnings (available)</div>
 		<div class="big">{formatXMR(balance?.earnings_available_piconero)}</div>
 		<div class="mut">Pending maturity: <span class="num">{formatXMR(balance?.earnings_pending_piconero)}</span></div>
-		<p style="margin: 8px 0 0 0;"><a href="/dashboard/billing/payouts">Payout settings</a></p>
+		<p class="mt-2"><a href="/dashboard/billing/payouts">Payout settings</a></p>
 	</div>
 	<div class="card">
 		<div class="mut">My community nodes</div>
 		<div class="big">{loading ? 'Loading…' : `${onlineCount} / ${nodes.length} online`}</div>
-		<p style="margin: 8px 0 0 0;"><a href="/dashboard/nodes">Manage nodes</a></p>
+		<p class="mt-2"><a href="/dashboard/nodes">Manage nodes</a></p>
 	</div>
 	<div class="card">
 		<div class="mut">Recorded requests</div>
 		<div class="big" data-testid="overview-requests">{loading ? 'Loading…' : usage.length}</div>
-		<p style="margin: 8px 0 0 0;"><a href="/dashboard/analytics">View analytics</a></p>
+		<p class="mt-2"><a href="/dashboard/analytics">View analytics</a></p>
 	</div>
 </div>
 

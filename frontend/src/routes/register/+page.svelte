@@ -62,8 +62,8 @@
 
 {#if recoveryCodes.length > 0}
 	<div class="card warn" role="region" aria-label="One-time recovery codes" data-testid="recovery-codes-panel">
-		<div class="row" style="justify-content: space-between; align-items: center;">
-			<h2 style="margin: 0;">Save your recovery codes</h2>
+		<div class="row row-between">
+			<h2 class="m-0">Save your recovery codes</h2>
 			<span class="badge warn">Shown once</span>
 		</div>
 		<p>
@@ -74,14 +74,14 @@
 		{#if copyErr}
 			<p class="bad">{copyErr}</p>
 		{/if}
-		<div class="row" style="margin-bottom: 10px;">
+		<div class="row mb-2">
 			<button type="button" class="sec" onclick={copyCodes}>{copied ? 'Copied' : 'Copy recovery codes'}</button>
 		</div>
 		<label class="chk">
 			<input type="checkbox" bind:checked={savedAck} />
 			<span>I have saved these recovery codes in a secure location</span>
 		</label>
-		<div class="row" style="margin-top: 12px;">
+		<div class="row mt-3">
 			<button type="button" disabled={!savedAck} onclick={continueToDashboard}>
 				Continue to dashboard
 			</button>

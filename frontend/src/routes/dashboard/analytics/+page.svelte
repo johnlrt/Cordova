@@ -6,10 +6,13 @@
 	import { connectLive } from '$lib/live';
 	import { createDebouncedReloader } from '$lib/live/debounce';
 	import { sessionStore } from '$lib/state/session.svelte';
-	import type { Analytics, UsageRow } from '$lib/types';
+	import type { Analytics, Model, UsageRow } from '$lib/types';
 
 	let analytics = $state<Analytics | null>(null);
 	let usage = $state<UsageRow[]>([]);
+	let usageNextCursor = $state<string | null>(null);
+	let loadingMoreUsage = $state(false);
+	let models = $state<Model[]>([]);
 	let inspectedRequest = $state<UsageRow | null>(null);
 	let modelFilter = $state('');
 	let bucket = $state<'day' | 'hour'>('day');
@@ -22,13 +25,16 @@
 		const { from, to } = utcRangeDays(daysBack);
 		const model_id = modelFilter.trim() || undefined;
 		try {
-			const [a, u] = await Promise.all([
+			const [a, u, m] = await Promise.all([
 				api.getAnalytics({ bucket, model_id, from, to }, signal),
-				api.listUsage({ model_id }, signal)
+				api.listUsage({ model_id }, signal),
+				api.listModels(signal).catch(() => ({ object: 'list' as const, data: [] as Model[] }))
 			]);
 			if (signal?.aborted || gen !== sessionStore.generation) return;
 			analytics = a;
 			usage = u.data;
+			usageNextCursor = u.next_cursor;
+			if (m.data.length > 0) models = m.data;
 			err = '';
 		} catch (x: unknown) {
 			if (!signal?.aborted && gen === sessionStore.generation) {
@@ -38,6 +44,28 @@
 			if (!signal?.aborted) {
 				loading = false;
 			}
+		}
+	}
+
+	async function loadMoreUsage() {
+		if (!usageNextCursor || loadingMoreUsage) return;
+		const gen = sessionStore.generation;
+		const cursor = usageNextCursor;
+		const model_id = modelFilter.trim() || undefined;
+		loadingMoreUsage = true;
+		err = '';
+		try {
+			const u = await api.listUsage({ model_id, cursor });
+			if (gen !== sessionStore.generation) return;
+			const seen = new Set(usage.map((row) => row.request_id));
+			usage = [...usage, ...u.data.filter((row) => !seen.has(row.request_id))];
+			usageNextCursor = u.next_cursor;
+		} catch (x: unknown) {
+			if (gen === sessionStore.generation) {
+				err = x instanceof Error ? x.message : 'Failed to load more requests.';
+			}
+		} finally {
+			loadingMoreUsage = false;
 		}
 	}
 
@@ -99,7 +127,16 @@
 		</label>
 		<label>
 			Model slug filter
-			<input bind:value={modelFilter} placeholder="cordova-chat-small-v1" />
+			<input
+				bind:value={modelFilter}
+				list="analytics-model-options"
+				placeholder={models[0]?.id ?? 'All models'}
+			/>
+			<datalist id="analytics-model-options">
+				{#each models as m (m.id)}
+					<option value={m.id}></option>
+				{/each}
+			</datalist>
 		</label>
 		<button type="submit">Apply filters</button>
 	</form>
@@ -123,11 +160,29 @@
 		<h2>Request Volume &amp; Latency Table (UTC)</h2>
 		<p class="mut">Visual distribution bar chart followed by complete tabular UTC data.</p>
 		{#if analytics.buckets.length > 0}
-			<div class="bars" aria-hidden="true">
-				{#each analytics.buckets as b (b.start)}
-					<div style="height: {(b.requests / maxReqs) * 100}%" title="{b.start}: {b.requests} req"></div>
+			{@const count = analytics.buckets.length}
+			{@const step = 100 / count}
+			{@const barW = Math.max(0.4, step * 0.8)}
+			<svg
+				class="bars-svg"
+				viewBox="0 0 100 100"
+				preserveAspectRatio="none"
+				aria-hidden="true"
+			>
+				{#each analytics.buckets as b, i (b.start)}
+					{@const h = Math.max(2, (b.requests / maxReqs) * 100)}
+					<rect
+						class="bar-rect"
+						x={i * step}
+						y={100 - h}
+						width={barW}
+						height={h}
+						rx="0.5"
+					>
+						<title>{b.start}: {b.requests} req</title>
+					</rect>
 				{/each}
-			</div>
+			</svg>
 		{/if}
 		<div class="table-wrap">
 			<table aria-label="Hourly request volume and latency in UTC">
@@ -209,6 +264,13 @@
 			</tbody>
 		</table>
 	</div>
+	{#if usageNextCursor}
+		<div class="row pagination-row">
+			<button type="button" class="sec" disabled={loadingMoreUsage} onclick={loadMoreUsage}>
+				{loadingMoreUsage ? 'Loading more…' : 'Load more requests'}
+			</button>
+		</div>
+	{/if}
 </div>
 
 <Dialog open={inspectedRequest !== null} title="Request Metadata" onClose={() => (inspectedRequest = null)}>

@@ -12,8 +12,8 @@
     "test:unit": "vitest run",
     "test:browser": "playwright test",
     "test": "vitest run",
-    "contracts:gen": "node ../scripts/contracts.mjs generate",
-    "contracts:check": "node ../scripts/contracts.mjs check"
+    "contracts:gen": "python3 ../scripts/contracts_gen.py --generate",
+    "contracts:check": "bash ../scripts/contracts-check.sh"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",

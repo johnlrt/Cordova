@@ -13,6 +13,7 @@
 	let address = $state('');
 	let password = $state('');
 	let totpCode = $state('');
+	let loading = $state(true);
 	let saving = $state(false);
 	let err = $state('');
 	let msg = $state('');
@@ -34,6 +35,10 @@
 		} catch (x: unknown) {
 			if (!signal?.aborted && gen === sessionStore.generation) {
 				err = x instanceof Error ? x.message : 'Failed to load payouts.';
+			}
+		} finally {
+			if (!signal?.aborted) {
+				loading = false;
 			}
 		}
 	}
@@ -83,6 +88,9 @@
 {#if msg}
 	<div class="card ok-box" role="status">{msg}</div>
 {/if}
+{#if loading}
+	<div class="card mut" role="status">Loading payout balances, settings, and history…</div>
+{/if}
 
 <div class="grid">
 	<div class="card">
@@ -100,8 +108,8 @@
 </div>
 
 <div class="card">
-	<div class="row" style="justify-content: space-between; align-items: center;">
-		<h2 style="margin: 0;">Payout Destination</h2>
+	<div class="row row-between">
+		<h2 class="m-0">Payout Destination</h2>
 		<span class="badge warn">{settings?.network ?? 'stagenet'}</span>
 	</div>
 	<p class="mut">
@@ -144,22 +152,26 @@
 				</tr>
 			</thead>
 			<tbody>
-				{#each payouts as p (p.id)}
-					<tr>
-						<td><code class="mono">{p.id.slice(0, 12)}…</code></td>
-						<td class="num">{formatXMR(p.amount_piconero)}</td>
-						<td>
-							<span class="badge {p.status === 'unknown' ? 'warn' : p.status === 'confirmed' ? 'ok' : ''}">
-								{payoutStatusLabel(p.status)}
-							</span>
-						</td>
-						<td class="mono">{p.txids.length > 0 ? p.txids.map((t) => `${t.slice(0, 12)}…`).join(', ') : 'None'}</td>
-						<td>{p.hold_reason ?? 'None'}</td>
-						<td>{formatUTC(p.updated_at)}</td>
-					</tr>
+				{#if loading}
+					<tr><td colspan="6" class="mut">Loading payouts…</td></tr>
 				{:else}
-					<tr><td colspan="6" class="mut">No payouts recorded yet.</td></tr>
-				{/each}
+					{#each payouts as p (p.id)}
+						<tr>
+							<td><code class="mono">{p.id.slice(0, 12)}…</code></td>
+							<td class="num">{formatXMR(p.amount_piconero)}</td>
+							<td>
+								<span class="badge {p.status === 'unknown' ? 'warn' : p.status === 'confirmed' ? 'ok' : ''}">
+									{payoutStatusLabel(p.status)}
+								</span>
+							</td>
+							<td class="mono">{p.txids.length > 0 ? p.txids.map((t) => `${t.slice(0, 12)}…`).join(', ') : 'None'}</td>
+							<td>{p.hold_reason ?? 'None'}</td>
+							<td>{formatUTC(p.updated_at)}</td>
+						</tr>
+					{:else}
+						<tr><td colspan="6" class="mut">No payouts recorded yet.</td></tr>
+					{/each}
+				{/if}
 			</tbody>
 		</table>
 	</div>
