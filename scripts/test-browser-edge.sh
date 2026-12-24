@@ -14,6 +14,14 @@ TMP="$(mktemp -d)"
 NGINX_NAME="cordova-pw-nginx-$$"
 cleanup() {
   local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ -f "$TMP/server.log" ]; then
+      echo "=== cordova-server log (tail) ===" >&2
+      tail -n 40 "$TMP/server.log" >&2 || true
+    fi
+    echo "=== nginx container log (tail) ===" >&2
+    docker logs --tail 40 "$NGINX_NAME" >&2 || true
+  fi
   docker rm -f "$NGINX_NAME" >/dev/null 2>&1 || true
   kill "${SRV_PID:-}" 2>/dev/null || true
   rm -rf "$TMP"
@@ -60,6 +68,20 @@ for _ in $(seq 1 40); do
   if curl -sfk "https://127.0.0.1:8443/healthz" >/dev/null; then break; fi
   sleep 0.2
 done
+curl -sfk "https://127.0.0.1:8443/healthz" >/dev/null
+
+# Wait for Linux IPv6 DAD on the newly created Docker veth/bridge interface(s) to settle.
+# Otherwise, DAD completion emits RTM_NEWADDR/RTM_NEWROUTE ~1-2s after `docker run`, and
+# Chromium's NetworkChangeNotifierLinux aborts in-flight JS fetches with net::ERR_NETWORK_CHANGED.
+if command -v ip >/dev/null 2>&1; then
+  for _ in $(seq 1 50); do
+    if [ -z "$(ip -6 addr show tentative 2>/dev/null || true)" ]; then
+      break
+    fi
+    sleep 0.1
+  done
+  sleep 0.2
+fi
 
 CACHE_DIR="${PLAYWRIGHT_BROWSERS_PATH:-}"
 if [ -z "$CACHE_DIR" ]; then
