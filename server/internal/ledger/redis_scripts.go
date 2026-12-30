@@ -129,22 +129,133 @@ local function bump_rev(key)
   if err then return "1" end
   return nxt
 end
+
+local function dec_div_int(s, d)
+  if s == "0" then return "0" end
+  local rem = 0
+  local out = {}
+  local k = 0
+  for i = 1, #s do
+    local cur = rem * 10 + (string.byte(s, i) - 48)
+    local q = math.floor(cur / d)
+    rem = cur - q * d
+    if k > 0 or q > 0 then
+      k = k + 1
+      out[k] = string.char(48 + q)
+    end
+  end
+  if k == 0 then return "0" end
+  return table.concat(out)
+end
+
+local function escape_pat(s)
+  return (string.gsub(s, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"))
+end
+
+local function json_extract_raw_field(raw, field)
+  local pat = '"' .. escape_pat(field) .. '"%s*:%s*(%b{})'
+  return string.match(raw, pat)
+end
+
+local function json_map_get_int_str(obj, key)
+  if not obj then return nil end
+  local pat = '"' .. escape_pat(key) .. '"%s*:%s*([0-9]+)'
+  return string.match(obj, pat)
+end
+
+local function json_map_set_int_str(obj, key, valStr)
+  if not obj or obj == "" then
+    return '{"' .. key .. '":' .. valStr .. '}'
+  end
+  local pat = '("' .. escape_pat(key) .. '"%s*:%s*)[0-9]+'
+  local replaced, count = string.gsub(obj, pat, function(prefix) return prefix .. valStr end, 1)
+  if count > 0 then
+    return replaced
+  end
+  if string.match(obj, '^%{%s*%}$') then
+    return '{"' .. key .. '":' .. valStr .. '}'
+  end
+  return string.sub(obj, 1, -2) .. ',"' .. key .. '":' .. valStr .. '}'
+end
+
+local function json_replace_or_add_obj(raw, field, newObj)
+  if not raw or raw == "" or string.match(raw, '^%{%s*%}$') then
+    return '{"' .. field .. '":' .. newObj .. '}'
+  end
+  local pat = '"' .. escape_pat(field) .. '"%s*:%s*%b{}'
+  local replaced, count = string.gsub(raw, pat, function() return '"' .. field .. '":' .. newObj end, 1)
+  if count > 0 then
+    return replaced
+  end
+  local patNull = '"' .. escape_pat(field) .. '"%s*:%s*null'
+  local replacedNull, countNull = string.gsub(raw, patNull, function() return '"' .. field .. '":' .. newObj end, 1)
+  if countNull > 0 then
+    return replacedNull
+  end
+  return string.sub(raw, 1, -2) .. ',"' .. field .. '":' .. newObj .. '}'
+end
+
+local function update_wallet_cursor(cursorKey, ck, deltaStr, isSub, genStr, heightStr)
+  local raw = redis.call("GET", cursorKey)
+  if not raw or raw == "" then
+    raw = "{}"
+  end
+  local ccObj = json_extract_raw_field(raw, "cumulative_credits")
+  local curCred = json_map_get_int_str(ccObj, ck)
+  if not curCred or not is_valid_money(curCred) then curCred = "0" end
+  local newCred
+  if isSub then
+    if dec_cmp(curCred, deltaStr) >= 0 then
+      newCred = dec_sub(curCred, deltaStr)
+    else
+      newCred = "0"
+    end
+  else
+    local addErr
+    newCred, addErr = dec_add(curCred, deltaStr)
+    if addErr then return false, "overflow" end
+  end
+  ccObj = json_map_set_int_str(ccObj, ck, newCred)
+  raw = json_replace_or_add_obj(raw, "cumulative_credits", ccObj)
+
+  local cgObj = json_extract_raw_field(raw, "credit_generation")
+  cgObj = json_map_set_int_str(cgObj, ck, genStr)
+  raw = json_replace_or_add_obj(raw, "credit_generation", cgObj)
+
+  if heightStr and heightStr ~= "" and heightStr ~= "0" then
+    local thObj = json_extract_raw_field(raw, "tx_heights")
+    thObj = json_map_set_int_str(thObj, ck, heightStr)
+    raw = json_replace_or_add_obj(raw, "tx_heights", thObj)
+  end
+  redis.call("SET", cursorKey, raw)
+  return true, newCred
+end
 `
 
-// LuaDepositScript atomically credits user.available + platform cash_hot, appends ledger & outbox, and records tombstone.
-// KEYS: [1]=opKey, [2]=balKey, [3]=platKey, [4]=ledgerKey, [5]=headKey, [6]=accLedgerKey, [7]=outboxKey
-// ARGV: [1]=amount, [2]=opID, [3]=refID, [4]=now, [5]=expectedPrevHash, [6]=entryHash, [7]=ledgerID, [8]=postingsJSON, [9]=accLedgerRowJSON
+// LuaDepositScript atomically credits user.available + platform cash_hot, appends ledger & outbox, records tombstone,
+// and optionally updates the wallet-cursor checkpoint (txid, addr, gen, height) in the same atomic transaction (PAY-H4).
+// KEYS: [1]=opKey, [2]=balKey, [3]=platKey, [4]=ledgerKey, [5]=headKey, [6]=accLedgerKey, [7]=outboxKey, [8]=cursorKey (optional)
+// ARGV: [1]=amount, [2]=opID, [3]=refID, [4]=now, [5]=expectedPrevHash, [6]=entryHash, [7]=ledgerID, [8]=postingsJSON, [9]=accLedgerRowJSON, [10]=cursorTxID (opt), [11]=cursorAddr (opt), [12]=cursorGen (opt), [13]=cursorHeight (opt)
 var LuaDepositScript = redis.NewScript(luaDecimalHelpers + `
 local opKey, balKey, platKey, ledgerKey, headKey, accLedgerKey, outboxKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7]
+local cursorKey = KEYS[8]
 local amount, opID, refID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON, accRowJSON = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9]
+local cursorTxID, cursorAddr, cursorGen, cursorHeight = ARGV[10], ARGV[11], ARGV[12], ARGV[13]
+local hasCursor = (cursorKey and cursorKey ~= "" and cursorTxID and cursorTxID ~= "" and cursorAddr and cursorAddr ~= "" and cursorGen and cursorGen ~= "")
 
 if not check_key_type(opKey, "hash") or not check_key_type(balKey, "hash") or not check_key_type(platKey, "hash") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(accLedgerKey, "list") or not check_key_type(outboxKey, "stream") then
+  return {-3, "wrong_key_type"}
+end
+if hasCursor and not check_key_type(cursorKey, "string") then
   return {-3, "wrong_key_type"}
 end
 if redis.call("EXISTS", opKey) == 1 then
   return {0, "idempotent"}
 end
 if not is_valid_money(amount) or amount == "0" then
+  return {-1, "invalid_amount"}
+end
+if hasCursor and (not string.match(cursorGen, "^[0-9]+$") or (cursorHeight and cursorHeight ~= "" and not string.match(cursorHeight, "^[0-9]+$"))) then
   return {-1, "invalid_amount"}
 end
 local curHead = redis.call("GET", headKey)
@@ -160,6 +271,11 @@ if not ok1 or not ok2 then return {-3, "corrupt_balance"} end
 local newAvail, err1 = dec_add(curAvail, amount)
 local newCash, err2 = dec_add(curCash, amount)
 if err1 or err2 then return {-1, "overflow"} end
+
+if hasCursor then
+  local okCur, curErr = update_wallet_cursor(cursorKey, cursorTxID .. ":" .. cursorAddr, amount, false, cursorGen, cursorHeight)
+  if not okCur then return {-1, curErr} end
+end
 
 local balRev = bump_rev(balKey)
 local platRev = bump_rev(platKey)
@@ -594,19 +710,38 @@ return {1, "ok"}
 `)
 
 // LuaPayShadowScript pays verified A19 shadow work from verification_expense -> owner.pending (C5).
-// KEYS: [1]=opKey, [2]=ownerBalKey, [3]=platKey, [4]=ledgerKey, [5]=headKey, [6]=outboxKey
-// ARGV: [1]=amount, [2]=opID, [3]=refID, [4]=now, [5]=expectedPrevHash, [6]=entryHash, [7]=ledgerID, [8]=postingsJSON
+// Optional budget enforcement (MESH-H5):
+// KEYS: [1]=opKey, [2]=ownerBalKey, [3]=platKey, [4]=ledgerKey, [5]=headKey, [6]=outboxKey, [7]=dailyBudgetKey (optional)
+// ARGV: [1]=amount, [2]=opID, [3]=refID, [4]=now, [5]=expectedPrevHash, [6]=entryHash, [7]=ledgerID, [8]=postingsJSON, [9]=seedBudget (opt), [10]=dailyCap (opt)
 var LuaPayShadowScript = redis.NewScript(luaDecimalHelpers + `
 local opKey, ownerBalKey, platKey, ledgerKey, headKey, outboxKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]
+local dailyBudgetKey = KEYS[7]
 local amount, opID, refID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8]
+local seedBudget, dailyCap = ARGV[9], ARGV[10]
+local hasSeedBudget = (seedBudget and seedBudget ~= "")
+local hasDailyCap = (dailyCap and dailyCap ~= "" and dailyCap ~= "0")
 
 if not check_key_type(opKey, "hash") or not check_key_type(ownerBalKey, "hash") or not check_key_type(platKey, "hash") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(outboxKey, "stream") then
   return {-3, "wrong_key_type"}
+end
+if hasDailyCap then
+  if not dailyBudgetKey or dailyBudgetKey == "" then
+    return {-1, "invalid_amount"}
+  end
+  if not check_key_type(dailyBudgetKey, "string") then
+    return {-3, "wrong_key_type"}
+  end
 end
 if redis.call("EXISTS", opKey) == 1 then
   return {0, "idempotent"}
 end
 if not is_valid_money(amount) or amount == "0" then
+  return {-1, "invalid_amount"}
+end
+if hasSeedBudget and not is_valid_money(seedBudget) then
+  return {-1, "invalid_amount"}
+end
+if hasDailyCap and not is_valid_money(dailyCap) then
   return {-1, "invalid_amount"}
 end
 local curHead = redis.call("GET", headKey)
@@ -623,10 +758,36 @@ local newPending, err1 = dec_add(curPending, amount)
 local newVerExp, err2 = dec_add(curVerExp, amount)
 if err1 or err2 then return {-1, "overflow"} end
 
+if hasSeedBudget then
+  local curEquity, okEq = hget_money(platKey, "equity")
+  if not okEq then return {-3, "corrupt_balance"} end
+  local eqShare = dec_div_int(curEquity, 20)
+  local totalBudget, bErr = dec_add(seedBudget, eqShare)
+  if bErr then totalBudget = MAX_MONEY end
+  if dec_cmp(newVerExp, totalBudget) > 0 then
+    return {-1, "budget_exhausted"}
+  end
+end
+
+local newDaily = nil
+if hasDailyCap then
+  local curDaily = redis.call("GET", dailyBudgetKey)
+  if not curDaily or curDaily == "" then curDaily = "0" end
+  if not is_valid_money(curDaily) then return {-3, "corrupt_balance"} end
+  local dErr
+  newDaily, dErr = dec_add(curDaily, amount)
+  if dErr or dec_cmp(newDaily, dailyCap) > 0 then
+    return {-1, "budget_exhausted"}
+  end
+end
+
 local balRev = bump_rev(ownerBalKey)
 local platRev = bump_rev(platKey)
 redis.call("HSET", ownerBalKey, "earnings_pending", newPending, "revision", balRev, "updated_at", now)
 redis.call("HSET", platKey, "verification_expense", newVerExp, "revision", platRev, "updated_at", now)
+if newDaily ~= nil then
+  redis.call("SET", dailyBudgetKey, newDaily, "EX", 2764800)
+end
 redis.call("SET", headKey, entryHash)
 redis.call("XADD", ledgerKey, "*", "ledger_id", ledgerID, "op_id", opID, "kind", "shadow_pay", "ref_id", refID, "postings", postingsJSON, "prev_hash", expectedPrevHash, "entry_hash", entryHash, "ts", now)
 redis.call("HSET", opKey, "op_id", opID, "kind", "shadow_pay", "success", "1", "amount", amount, "created_at", now)
@@ -635,16 +796,24 @@ return {1, "ok"}
 `)
 
 // LuaHoldEarningsScript atomically moves matured owner earnings_available -> earnings_pending during a fraud hold (C5).
+// Optional ARGV[9]="1" (allowPartial, MESH-H3) returns {0, "idempotent", existingAmt}, {0, "no_available", "0"},
+// {-2, "clamp_amount", curAvail} so caller can re-hash with exact clamped amount, or {1, "ok", heldAmt}.
 // KEYS: [1]=opKey, [2]=ownerBalKey, [3]=ledgerKey, [4]=headKey, [5]=outboxKey
-// ARGV: [1]=amount, [2]=opID, [3]=refID, [4]=now, [5]=expectedPrevHash, [6]=entryHash, [7]=ledgerID, [8]=postingsJSON
+// ARGV: [1]=amount, [2]=opID, [3]=refID, [4]=now, [5]=expectedPrevHash, [6]=entryHash, [7]=ledgerID, [8]=postingsJSON, [9]=allowPartial (opt)
 var LuaHoldEarningsScript = redis.NewScript(luaDecimalHelpers + `
 local opKey, ownerBalKey, ledgerKey, headKey, outboxKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local amount, opID, refID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8]
+local allowPartial = (ARGV[9] == "1")
 
 if not check_key_type(opKey, "hash") or not check_key_type(ownerBalKey, "hash") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(outboxKey, "stream") then
   return {-3, "wrong_key_type"}
 end
 if redis.call("EXISTS", opKey) == 1 then
+  if allowPartial then
+    local existingAmt = redis.call("HGET", opKey, "amount")
+    if not existingAmt or existingAmt == "" then existingAmt = "0" end
+    return {0, "idempotent", existingAmt}
+  end
   return {0, "idempotent"}
 end
 if not is_valid_money(amount) or amount == "0" then
@@ -660,7 +829,14 @@ local curAvail, ok1 = hget_money(ownerBalKey, "earnings_available")
 local curPending, ok2 = hget_money(ownerBalKey, "earnings_pending")
 if not ok1 or not ok2 then return {-3, "corrupt_balance"} end
 
-if dec_cmp(curAvail, amount) < 0 then
+if allowPartial then
+  if curAvail == "0" then
+    return {0, "no_available", "0"}
+  end
+  if dec_cmp(curAvail, amount) < 0 then
+    return {-2, "clamp_amount", curAvail}
+  end
+elseif dec_cmp(curAvail, amount) < 0 then
   return {-1, "insufficient_funds"}
 end
 local newAvail, err1 = dec_sub(curAvail, amount)
@@ -673,6 +849,9 @@ redis.call("SET", headKey, entryHash)
 redis.call("XADD", ledgerKey, "*", "ledger_id", ledgerID, "op_id", opID, "kind", "earnings_hold", "ref_id", refID, "postings", postingsJSON, "prev_hash", expectedPrevHash, "entry_hash", entryHash, "ts", now)
 redis.call("HSET", opKey, "op_id", opID, "kind", "earnings_hold", "success", "1", "amount", amount, "created_at", now)
 redis.call("XADD", outboxKey, "*", "op_id", opID, "kind", "earnings_hold", "ref_id", refID, "amount", amount, "ts", now)
+if allowPartial then
+  return {1, "ok", amount}
+end
 return {1, "ok"}
 `)
 
@@ -718,20 +897,30 @@ redis.call("XADD", outboxKey, "*", "op_id", opID, "kind", "payout_cancel", "ref_
 return {1, "ok"}
 `)
 
-// LuaReorgReversalScript atomically reverses deposit D on reorg/decrease without ever forcing user.available negative (C5/C8).
-// KEYS: [1]=opKey, [2]=balKey, [3]=platKey, [4]=ledgerKey, [5]=headKey, [6]=outboxKey
-// ARGV: [1]=depositAmountD, [2]=availDebitA, [3]=deficitLoss, [4]=opID, [5]=refID, [6]=now, [7]=expectedPrevHash, [8]=entryHash, [9]=ledgerID, [10]=postingsJSON
+// LuaReorgReversalScript atomically reverses deposit D on reorg/decrease without ever forcing user.available negative (C5/C8),
+// and optionally updates the wallet-cursor checkpoint (txid, addr, gen) in the same atomic transaction (PAY-H4).
+// KEYS: [1]=opKey, [2]=balKey, [3]=platKey, [4]=ledgerKey, [5]=headKey, [6]=outboxKey, [7]=cursorKey (optional)
+// ARGV: [1]=depositAmountD, [2]=availDebitA, [3]=deficitLoss, [4]=opID, [5]=refID, [6]=now, [7]=expectedPrevHash, [8]=entryHash, [9]=ledgerID, [10]=postingsJSON, [11]=cursorTxID (opt), [12]=cursorAddr (opt), [13]=cursorGen (opt)
 var LuaReorgReversalScript = redis.NewScript(luaDecimalHelpers + `
 local opKey, balKey, platKey, ledgerKey, headKey, outboxKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]
+local cursorKey = KEYS[7]
 local depositD, debitA, deficitLoss, opID, refID, now, expectedPrevHash, entryHash, ledgerID, postingsJSON = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9], ARGV[10]
+local cursorTxID, cursorAddr, cursorGen = ARGV[11], ARGV[12], ARGV[13]
+local hasCursor = (cursorKey and cursorKey ~= "" and cursorTxID and cursorTxID ~= "" and cursorAddr and cursorAddr ~= "" and cursorGen and cursorGen ~= "")
 
 if not check_key_type(opKey, "hash") or not check_key_type(balKey, "hash") or not check_key_type(platKey, "hash") or not check_key_type(ledgerKey, "stream") or not check_key_type(headKey, "string") or not check_key_type(outboxKey, "stream") then
+  return {-3, "wrong_key_type"}
+end
+if hasCursor and not check_key_type(cursorKey, "string") then
   return {-3, "wrong_key_type"}
 end
 if redis.call("EXISTS", opKey) == 1 then
   return {0, "idempotent"}
 end
 if not is_valid_money(depositD) or depositD == "0" or not is_valid_money(debitA) or not is_valid_money(deficitLoss) then
+  return {-1, "invalid_amount"}
+end
+if hasCursor and not string.match(cursorGen, "^[0-9]+$") then
   return {-1, "invalid_amount"}
 end
 local sumCheck, sumErr = dec_add(debitA, deficitLoss)
@@ -761,6 +950,11 @@ local newAvail, err1 = dec_sub(curAvail, debitA)
 local newCash, err2 = dec_sub(curCash, depositD)
 local newLoss, err3 = dec_add(curLoss, deficitLoss)
 if err1 or err2 or err3 then return {-1, "overflow"} end
+
+if hasCursor then
+  local okCur, curErr = update_wallet_cursor(cursorKey, cursorTxID .. ":" .. cursorAddr, depositD, true, cursorGen, "")
+  if not okCur then return {-1, curErr} end
+end
 
 local balRev = bump_rev(balKey)
 local platRev = bump_rev(platKey)

@@ -3,20 +3,17 @@ on:
   workflow_dispatch:
     inputs:
       image_digest:
-        description: 'Default immutable server image digest (sha256:...)'
+        description: 'Immutable server image digest (sha256:...)'
         required: true
       tokenizer_image_digest:
-        description: 'Optional tokenizer image digest (sha256:...); defaults to image_digest'
-        required: false
-        default: ''
+        description: 'Immutable tokenizer image digest (sha256:...)'
+        required: true
       nginx_image_digest:
-        description: 'Optional nginx image digest (sha256:...); defaults to image_digest'
-        required: false
-        default: ''
+        description: 'Immutable nginx image digest (sha256:...)'
+        required: true
       backup_image_digest:
-        description: 'Optional backup image digest (sha256:...); defaults to image_digest'
-        required: false
-        default: ''
+        description: 'Immutable backup image digest (sha256:...)'
+        required: true
       environment:
         type: choice
         options: [staging, production-pilot]
@@ -50,8 +47,8 @@ jobs:
           BACKUP_DIGEST: ${{ inputs.backup_image_digest }}
         run: |
           for d in "$IMAGE_DIGEST" "$TOKENIZER_DIGEST" "$NGINX_DIGEST" "$BACKUP_DIGEST"; do
-            if [ -n "$d" ] && ! printf '%s' "$d" | grep -qE '^sha256:[0-9a-f]{64}$'; then
-              echo "FAIL: invalid digest format: $d" >&2
+            if ! printf '%s' "$d" | grep -qE '^sha256:[0-9a-f]{64}$'; then
+              echo "FAIL: all service digests are required and must match sha256:<64 hex> (got: $d)" >&2
               exit 1
             fi
           done
@@ -72,9 +69,9 @@ jobs:
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/cordova' }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
-          TOKENIZER_DIGEST: ${{ inputs.tokenizer_image_digest || inputs.image_digest }}
-          NGINX_DIGEST: ${{ inputs.nginx_image_digest || inputs.image_digest }}
-          BACKUP_DIGEST: ${{ inputs.backup_image_digest || inputs.image_digest }}
+          TOKENIZER_DIGEST: ${{ inputs.tokenizer_image_digest }}
+          NGINX_DIGEST: ${{ inputs.nginx_image_digest }}
+          BACKUP_DIGEST: ${{ inputs.backup_image_digest }}
           TARGET_ENV: ${{ inputs.environment }}
         run: |
           if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
@@ -131,28 +128,28 @@ jobs:
             PREV_BACKUP="${CORDOVA_BACKUP_SHA256:-$PREV_BACKUP}"
             HAS_PREV=1
           fi
-          PAYMENTS_STOPPED=0
+          WRITERS_STOPPED=0
           rollback() {
             local rc=$?
             set +e
             if [ "$HAS_PREV" -eq 1 ]; then
-              echo "Deploy failed (rc=$rc); executing code-only rollback (including payments)..." >&2
+              echo "Deploy failed (rc=$rc); executing code-only rollback (including payments and workers)..." >&2
               CORDOVA_IMAGE_SHA256="$PREV_SERVER" \
               CORDOVA_SERVER_SHA256="$PREV_SERVER" \
               CORDOVA_TOKENIZER_SHA256="$PREV_TOKENIZER" \
               CORDOVA_NGINX_SHA256="$PREV_NGINX" \
               CORDOVA_BACKUP_SHA256="$PREV_BACKUP" \
-                docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build
-            elif [ "$PAYMENTS_STOPPED" -eq 1 ]; then
-              echo "Deploy failed (rc=$rc); restarting previously stopped payments service..." >&2
-              docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments start payments
+                docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --wait --no-build
+            elif [ "$WRITERS_STOPPED" -eq 1 ]; then
+              echo "Deploy failed (rc=$rc); restarting previously stopped writer services..." >&2
+              docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments start payments event-publisher ranker projections server
             fi
             exit "$rc"
           }
           trap rollback ERR
           BACKUP_INTERVAL_SECONDS=0 bash infra/backup/snapshot.sh /var/backups/cordova
-          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments stop -t 60 payments
-          PAYMENTS_STOPPED=1
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments stop -t 60 payments event-publisher ranker projections server
+          WRITERS_STOPPED=1
           export CORDOVA_IMAGE_SHA256="$NEW_SERVER_SHA256"
           export CORDOVA_SERVER_SHA256="$NEW_SERVER_SHA256"
           export CORDOVA_TOKENIZER_SHA256="$NEW_TOKENIZER_SHA256"
@@ -160,9 +157,21 @@ jobs:
           export CORDOVA_BACKUP_SHA256="$NEW_BACKUP_SHA256"
           docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops pull server tokenizer payments event-publisher ranker projections nginx backup
           docker compose -f infra/compose.yaml -f infra/compose.prod.yaml run --rm server /app/cordova-migrate
-          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build
-          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml exec -T server wget -qO- http://127.0.0.1:8080/healthz >/dev/null
-          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml exec -T server wget -qO- http://127.0.0.1:8080/readyz >/dev/null
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --wait --no-build
+          for endpoint in http://127.0.0.1:8080/healthz http://127.0.0.1:8080/readyz; do
+            ok=0
+            for _attempt in $(seq 1 12); do
+              if docker compose -f infra/compose.yaml -f infra/compose.prod.yaml exec -T server wget -qO- "$endpoint" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "FAIL: health check did not pass within 60s: $endpoint" >&2
+              exit 1
+            fi
+          done
           trap - ERR
           cat > "$PREV_ENV_FILE" <<EOF
           CORDOVA_SERVER_SHA256=${NEW_SERVER_SHA256}

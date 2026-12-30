@@ -1047,3 +1047,102 @@ func TestLiveWSConnCapNonBlockingNotifyAndBogusLastEventID(t *testing.T) {
 		t.Fatalf("expected live.resync for bogus last_event_id, got %s", string(rawResync))
 	}
 }
+
+type captureBenchEvaluator struct {
+	got []BenchmarkEvalInput
+}
+
+func (c *captureBenchEvaluator) EvaluateBenchmark(_ context.Context, in BenchmarkEvalInput) (*BenchmarkEvalOutcome, error) {
+	c.got = append(c.got, in)
+	return &BenchmarkEvalOutcome{Passed: true, CalibratedMaxSlots: in.CompletedSlots}, nil
+}
+
+func TestBenchmarkResultPopulatesEstimatedPerSlotBytesAndSlotOutputs(t *testing.T) {
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := st.Now().UTC()
+	cat := tokenizer.DefaultCatalog()
+	const catalogVer = "11111111-1111-4111-8111-111111111111"
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", CreatedAt: now}
+		tx.Nodes["n-1"] = &store.NodeRecord{
+			ID: "n-1", OwnerAccountID: "o1", Status: "online", CreatedAt: now,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 1}},
+		}
+		return nil
+	})
+	hub := NewHub(st, authCfg, cat)
+	hub.SetCatalogVersion(catalogVer)
+	hub.SetTokenizer(tokenizer.SimpleEstimator{})
+
+	def := ModelDefinitionFromModel(cat[0])
+	def.PriceVersion = catalogVer
+	seed := bytes.Repeat([]byte{9}, ed25519.SeedSize)
+	priv := ed25519.NewKeyFromSeed(seed)
+	manifest := contracts.CatalogManifest{
+		Model:              def,
+		ArtifactURL:        "https://models.cordova.invalid/m.gguf",
+		ArtifactSHA256:     contracts.Hash(strings.Repeat("a", 64)),
+		ArtifactSizeBytes:  1024000000,
+		TokenizerSHA256:    contracts.Hash(strings.Repeat("b", 64)),
+		TemplateSHA256:     contracts.Hash(strings.Repeat("c", 64)),
+		LlamaCommit:        "5dbb191752a217f1269217fbaa3cb71b811da5d8",
+		AddBOS:             true,
+		MinMemoryBytes:     2_000_000_000,
+		MemoryPerSlotBytes: 500_000_000,
+		LicenseSPDX:        "Apache-2.0",
+		Version:            catalogVer,
+	}
+	if err := SignCatalogManifest(&manifest, priv); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.SetCatalogManifests([]contracts.CatalogManifest{manifest}); err != nil {
+		t.Fatal(err)
+	}
+	ev := &captureBenchEvaluator{}
+	hub.SetBenchmarkEvaluator(ev)
+
+	nc := &nodeConn{nodeID: "n-1", ownerID: "o1", sessionID: uuid.NewString(), closed: make(chan struct{})}
+	benchID := uuid.NewString()
+	nc.benchmarks.Store(benchID, &activeBenchmark{
+		benchmarkID:         benchID,
+		modelID:             cat[0].ID,
+		catalogVersion:      catalogVer,
+		requiredConcurrency: 1,
+		leaseIDs:            map[int]string{0: "l0"},
+		startedAt:           now.Add(-time.Second),
+		slotChunks:          map[int]int{},
+		slotInvalid:         map[int]bool{},
+		slotText:            map[int]*strings.Builder{},
+	})
+	hub.handleControlMessage(nc, &Envelope{
+		V: 1, Type: "benchmark.delta",
+		Payload: json.RawMessage(`{"benchmark_id":"` + benchID + `","slot_index":0,"lease_id":"l0","chunk_index":0,"text":"1 2 3 4 5 6 7 8 9 10"}`),
+	})
+	resPayload, _ := json.Marshal(map[string]any{
+		"benchmark_id": benchID,
+		"slots": []map[string]any{
+			{"slot_index": 0, "lease_id": "l0", "claimed_output_tokens": 20, "finish_reason": "stop"},
+		},
+		"reported_peak_vram_bytes": 10_000_000_000,
+		"completed_slots":          1,
+	})
+	hub.handleControlMessage(nc, &Envelope{V: 1, Type: "benchmark.result", Payload: resPayload})
+
+	if len(ev.got) != 1 {
+		t.Fatalf("expected 1 EvaluateBenchmark call, got %d", len(ev.got))
+	}
+	wantBytes := uint64(2_500_000_000)
+	if ev.got[0].EstimatedPerSlotBytes != wantBytes {
+		t.Fatalf("expected EstimatedPerSlotBytes=%d, got %d", wantBytes, ev.got[0].EstimatedPerSlotBytes)
+	}
+	if len(ev.got[0].SlotOutputs) != 1 || ev.got[0].SlotOutputs[0] != "1 2 3 4 5 6 7 8 9 10" {
+		t.Fatalf("unexpected SlotOutputs: %+v", ev.got[0].SlotOutputs)
+	}
+}

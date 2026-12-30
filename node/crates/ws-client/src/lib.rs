@@ -36,6 +36,7 @@ type HmacSha256 = Hmac<Sha256>;
 const MAX_WS_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 const MAX_SEEN_TERMINAL_ATTEMPTS: usize = 16_384;
 
@@ -550,6 +551,21 @@ impl OutboundQueue {
         }
     }
 
+    async fn send_with_timeout(
+        &self,
+        msg_type: String,
+        request_id: Option<String>,
+        payload: Value,
+        error: Option<EnvelopeError>,
+        timeout: Duration,
+    ) -> Result<()> {
+        tokio::time::timeout(timeout, self.send(msg_type, request_id, payload, error))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("outbound queue overflow (timed out after {:?})", timeout)
+            })?
+    }
+
     async fn try_send(
         &self,
         msg_type: String,
@@ -685,6 +701,63 @@ impl Drop for LeaseReleaseGuard {
     }
 }
 
+enum DeltaSendOutcome {
+    Sent,
+    QueueClosed,
+    Cancelled,
+    Deadline,
+}
+
+async fn send_delta_cancellable(
+    out: &OutboundQueue,
+    msg_type: &str,
+    request_id: Option<String>,
+    payload: Value,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    deadline_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> DeltaSendOutcome {
+    if *cancel_rx.borrow() {
+        return DeltaSendOutcome::Cancelled;
+    }
+    let send_fut = out.send(msg_type.to_string(), request_id, payload, None);
+    tokio::select! {
+        res = send_fut => {
+            if res.is_ok() {
+                DeltaSendOutcome::Sent
+            } else {
+                DeltaSendOutcome::QueueClosed
+            }
+        }
+        _ = deadline_sleep => DeltaSendOutcome::Deadline,
+        _ = async {
+            while !*cancel_rx.borrow() {
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => DeltaSendOutcome::Cancelled,
+    }
+}
+
+async fn enqueue_reader_frame(
+    out_tx: &OutboundQueue,
+    msg_type: &str,
+    request_id: Option<String>,
+    payload: Value,
+    error: Option<EnvelopeError>,
+    timeout: Duration,
+    session_err: &mut Option<anyhow::Error>,
+) -> bool {
+    if let Err(e) = out_tx
+        .send_with_timeout(msg_type.to_string(), request_id, payload, error, timeout)
+        .await
+    {
+        *session_err = Some(e);
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_c3_error(
     out_tx: &OutboundQueue,
@@ -696,9 +769,9 @@ async fn send_c3_error(
     code: &str,
     message: &str,
     retryable: bool,
-) {
-    let _ = out_tx
-        .send(
+) -> Result<()> {
+    out_tx
+        .send_with_timeout(
             "error".to_string(),
             request_id,
             serde_json::json!({
@@ -712,8 +785,9 @@ async fn send_c3_error(
                 message: sanitize_error_message(message),
                 retryable,
             }),
+            OUTBOUND_SEND_TIMEOUT,
         )
-        .await;
+        .await
 }
 
 async fn cancel_all_tasks(
@@ -1007,10 +1081,18 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                     "session lifetime expiry",
                 )
                 .await;
-                let _ = out_tx.send("goodbye".to_string(), None, serde_json::json!({
-                    "reason": "upgrade",
-                    "active_leases": Vec::<String>::new(),
-                }), None).await;
+                let _ = out_tx
+                    .send_with_timeout(
+                        "goodbye".to_string(),
+                        None,
+                        serde_json::json!({
+                            "reason": "upgrade",
+                            "active_leases": Vec::<String>::new(),
+                        }),
+                        None,
+                        OUTBOUND_SEND_TIMEOUT,
+                    )
+                    .await;
                 break;
             }
             _ = shutdown.changed() => {
@@ -1021,10 +1103,18 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let map = active_tasks.lock().await;
                         map.values().flat_map(|t| t.leases.clone()).collect()
                     };
-                    let _ = out_tx.send("goodbye".to_string(), None, serde_json::json!({
-                        "reason": "shutdown",
-                        "active_leases": leases,
-                    }), None).await;
+                    let _ = out_tx
+                        .send_with_timeout(
+                            "goodbye".to_string(),
+                            None,
+                            serde_json::json!({
+                                "reason": "shutdown",
+                                "active_leases": leases,
+                            }),
+                            None,
+                            OUTBOUND_SEND_TIMEOUT,
+                        )
+                        .await;
                     break;
                 }
             }
@@ -1080,7 +1170,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                 let msg = match frame {
                     Some(Ok(Message::Text(t))) => t,
                     Some(Ok(Message::Binary(_))) => {
-                        send_c3_error(&out_tx, None, "transport", None, None, None, "invalid_message", "binary frames forbidden", false).await;
+                        let _ = send_c3_error(&out_tx, None, "transport", None, None, None, "invalid_message", "binary frames forbidden", false).await;
                         session_err = Some(anyhow::anyhow!("binary frames forbidden by C3"));
                         break;
                     }
@@ -1109,7 +1199,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                 let env = match parse_and_validate_frame(&msg, Some(&session_id), in_seq) {
                     Ok(e) => e,
                     Err(e) => {
-                        send_c3_error(&out_tx, None, "transport", None, None, None, "invalid_message", &e.to_string(), false).await;
+                        let _ = send_c3_error(&out_tx, None, "transport", None, None, None, "invalid_message", &e.to_string(), false).await;
                         session_err = Some(e.into());
                         break;
                     }
@@ -1122,13 +1212,19 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let snap: CatalogSnapshotPayload = match decode_payload(&env.payload) {
                             Ok(s) => s,
                             Err(e) => {
-                                send_c3_error(&out_tx, env.request_id.clone(), "catalog.snapshot", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "catalog.snapshot", None, None, None, "invalid_message", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         };
                         if let Some(mgr) = &model_mgr {
                             if let Err(e) = mgr.apply_catalog_snapshot(&snap.version, snap.models).await {
-                                send_c3_error(&out_tx, env.request_id.clone(), "catalog.snapshot", None, None, None, "catalog_mismatch", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "catalog.snapshot", None, None, None, "catalog_mismatch", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         }
@@ -1138,7 +1234,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let q: ModelRefPayload = match decode_payload(&env.payload) {
                             Ok(q) => q,
                             Err(e) => {
-                                send_c3_error(&out_tx, env.request_id.clone(), "model.query", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "model.query", None, None, None, "invalid_message", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         };
@@ -1187,7 +1286,9 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 "reason_code": Value::Null,
                             })
                         };
-                        let _ = out_tx.send("model.state".to_string(), env.request_id.clone(), state, None).await;
+                        if !enqueue_reader_frame(&out_tx, "model.state", env.request_id.clone(), state, None, OUTBOUND_SEND_TIMEOUT, &mut session_err).await {
+                            break;
+                        }
                     }
                     "model.download" | "model.load" => {
                         let op_type = env.msg_type.clone();
@@ -1195,7 +1296,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let cmd: ModelCommandPayload = match decode_payload(&env.payload) {
                             Ok(c) => c,
                             Err(e) => {
-                                send_c3_error(&out_tx, env.request_id.clone(), &op_type, None, None, None, "invalid_message", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), &op_type, None, None, None, "invalid_message", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         };
@@ -1206,11 +1310,15 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             {
                                 Ok(v) => v,
                                 Err(rej) => {
-                                    let _ = out_tx.send("model.reject".to_string(), env.request_id.clone(), serde_json::to_value(rej)?, None).await;
+                                    if !enqueue_reader_frame(&out_tx, "model.reject", env.request_id.clone(), serde_json::to_value(rej)?, None, OUTBOUND_SEND_TIMEOUT, &mut session_err).await {
+                                        break;
+                                    }
                                     continue;
                                 }
                             };
-                            let _ = out_tx.send("model.accepted".to_string(), env.request_id.clone(), serde_json::to_value(accepted)?, None).await;
+                            if !enqueue_reader_frame(&out_tx, "model.accepted", env.request_id.clone(), serde_json::to_value(accepted)?, None, OUTBOUND_SEND_TIMEOUT, &mut session_err).await {
+                                break;
+                            }
                             let out = out_tx.clone();
                             let mgr = mgr.clone();
                             let bk = backend.clone();
@@ -1340,34 +1448,44 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             let handled = if let Some(m) =
                                 backend.models().into_iter().find(|x| x.model_id == cmd.model_id)
                             {
-                                let _ = out_tx
-                                    .send(
-                                        "model.accepted".to_string(),
-                                        env.request_id.clone(),
-                                        serde_json::json!({
-                                            "model_id": cmd.model_id,
-                                            "command_id": cmd.command_id,
-                                            "operation": op_name,
-                                        }),
-                                        None,
-                                    )
-                                    .await;
-                                let _ = out_tx
-                                    .send(
-                                        "model.ready".to_string(),
-                                        env.request_id.clone(),
-                                        serde_json::json!({
-                                            "model_id": cmd.model_id,
-                                            "command_id": cmd.command_id,
-                                            "artifact_sha256": "0".repeat(64),
-                                            "tokenizer_sha256": "0".repeat(64),
-                                            "template_sha256": "0".repeat(64),
-                                            "max_slots": m.max_slots.max(1),
-                                            "verified_capacity_bytes": m.verified_capacity_bytes,
-                                        }),
-                                        None,
-                                    )
-                                    .await;
+                                if !enqueue_reader_frame(
+                                    &out_tx,
+                                    "model.accepted",
+                                    env.request_id.clone(),
+                                    serde_json::json!({
+                                        "model_id": cmd.model_id,
+                                        "command_id": cmd.command_id,
+                                        "operation": op_name,
+                                    }),
+                                    None,
+                                    OUTBOUND_SEND_TIMEOUT,
+                                    &mut session_err,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                if !enqueue_reader_frame(
+                                    &out_tx,
+                                    "model.ready",
+                                    env.request_id.clone(),
+                                    serde_json::json!({
+                                        "model_id": cmd.model_id,
+                                        "command_id": cmd.command_id,
+                                        "artifact_sha256": "0".repeat(64),
+                                        "tokenizer_sha256": "0".repeat(64),
+                                        "template_sha256": "0".repeat(64),
+                                        "max_slots": m.max_slots.max(1),
+                                        "verified_capacity_bytes": m.verified_capacity_bytes,
+                                    }),
+                                    None,
+                                    OUTBOUND_SEND_TIMEOUT,
+                                    &mut session_err,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                                 true
                             } else {
                                 false
@@ -1380,20 +1498,24 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 );
                                 false
                             };
-                            if !handled {
-                                let _ = out_tx
-                                    .send(
-                                        "model.reject".to_string(),
-                                        env.request_id.clone(),
-                                        serde_json::json!({
-                                            "model_id": cmd.model_id,
-                                            "command_id": cmd.command_id,
-                                            "code": "catalog_mismatch",
-                                            "retryable": false,
-                                        }),
-                                        None,
-                                    )
-                                    .await;
+                            if !handled
+                                && !enqueue_reader_frame(
+                                    &out_tx,
+                                    "model.reject",
+                                    env.request_id.clone(),
+                                    serde_json::json!({
+                                        "model_id": cmd.model_id,
+                                        "command_id": cmd.command_id,
+                                        "code": "catalog_mismatch",
+                                        "retryable": false,
+                                    }),
+                                    None,
+                                    OUTBOUND_SEND_TIMEOUT,
+                                    &mut session_err,
+                                )
+                                .await
+                            {
+                                break;
                             }
                         }
                     }
@@ -1405,7 +1527,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     match serde_json::from_value::<Vec<ChatMessage>>(dm) {
                                         Ok(v) => v,
                                         Err(_) => {
-                                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", None, None, None, "invalid_message", "invalid dev_messages payload", false).await;
+                                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", None, None, None, "invalid_message", "invalid dev_messages payload", false).await {
+                                                session_err = Some(send_err);
+                                                break;
+                                            }
                                             continue;
                                         }
                                     }
@@ -1424,21 +1549,33 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             Err(e) => {
                                 let aid = env.payload.get("attempt_id").and_then(|v| v.as_str()).map(|s| s.to_string());
                                 let lid = env.payload.get("lease_id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                                send_c3_error(&out_tx, env.request_id.clone(), "inference.start", aid, lid, None, "invalid_message", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", aid, lid, None, "invalid_message", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         };
 
                         if draining.load(Ordering::SeqCst) {
-                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "no_capacity", "node is draining", true).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "no_capacity", "node is draining", true).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
                         if !is_valid_uuid_v4(&start.attempt_id) || !is_valid_uuid_v4(&start.lease_id) {
-                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "invalid_message", "invalid UUIDv4 attempt_id or lease_id", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "invalid_message", "invalid UUIDv4 attempt_id or lease_id", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
                         if !active_catalog_version.is_empty() && start.catalog_version != active_catalog_version {
-                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "catalog_mismatch", "catalog_version mismatch", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "catalog_mismatch", "catalog_version mismatch", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
                         if start.max_tokens == 0
@@ -1451,12 +1588,18 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             || (!start.tokenization_verified && (!opts.allow_dev_unverified_prompt || dev_messages.is_empty()))
                             || (start.tokenization_verified && (start.input_token_ids.is_empty() || start.input_tokens as usize != start.input_token_ids.len()))
                         {
-                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "invalid_message", "invalid inference bounds or tokenization", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "invalid_message", "invalid inference bounds or tokenization", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
 
                         let Some(dur) = parse_lease_duration(Some(start.deadline_at.as_str()), Some(env.sent_at.as_str())) else {
-                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "timeout", "request deadline already expired", true).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "timeout", "request deadline already expired", true).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         };
                         let deadline_instant = tokio::time::Instant::now() + dur;
@@ -1467,7 +1610,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 .into_iter()
                                 .any(|m| m.model_id == start.model_id && matches!(m.state, NodeModelState::Loaded));
                         if !backend_ok {
-                            send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "model_not_found", "requested model not loaded", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "model_not_found", "requested model not loaded", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
 
@@ -1476,7 +1622,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             map.retain(|_, t| !t.handle.is_finished());
                             let seen = seen_terminal_attempts.lock().await;
                             if map.contains_key(&start.attempt_id) || seen.contains(&start.attempt_id) {
-                                send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "replayed_message", "duplicate attempt_id", false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, "replayed_message", "duplicate attempt_id", false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         }
@@ -1487,7 +1636,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             }
                             if let Err(e) = mgr.acquire_lease(&start.model_id, &start.lease_id).await {
                                 let code = if e.to_string().contains("no spare slot") { "no_capacity" } else { "model_not_found" };
-                                send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, code, &e.to_string(), code == "no_capacity").await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.start", Some(start.attempt_id), Some(start.lease_id), None, code, &e.to_string(), code == "no_capacity").await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         }
@@ -1502,10 +1654,22 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let input_token_ids: Vec<i64> = start.input_token_ids.into_iter().map(i64::from).collect();
                         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
 
-                        let _ = out_tx.send("inference.accepted".to_string(), env.request_id.clone(), serde_json::json!({
-                            "attempt_id": attempt_id,
-                            "lease_id": lease_id,
-                        }), None).await;
+                        if !enqueue_reader_frame(
+                            &out_tx,
+                            "inference.accepted",
+                            env.request_id.clone(),
+                            serde_json::json!({
+                                "attempt_id": attempt_id,
+                                "lease_id": lease_id,
+                            }),
+                            None,
+                            OUTBOUND_SEND_TIMEOUT,
+                            &mut session_err,
+                        )
+                        .await
+                        {
+                            break;
+                        }
 
                         let out = out_tx.clone();
                         let bk = backend.clone();
@@ -1551,7 +1715,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         let _ = gen_cancel_tx.send(true);
                                         let _ = gen_fut.await;
                                         lease_guard.release_now().await;
-                                        send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "timeout", "inference lease deadline exceeded", true).await;
+                                        let _ = send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "timeout", "inference lease deadline exceeded", true).await;
                                         break;
                                     }
                                     _ = cancel_rx.changed() => {
@@ -1559,10 +1723,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                             let _ = gen_cancel_tx.send(true);
                                             let _ = gen_fut.await;
                                             lease_guard.release_now().await;
-                                            let _ = out.send("inference.cancelled".to_string(), req_id.clone(), serde_json::json!({
+                                            let _ = out.send_with_timeout("inference.cancelled".to_string(), req_id.clone(), serde_json::json!({
                                                 "attempt_id": attempt_id,
                                                 "lease_id": lease_id,
-                                            }), None).await;
+                                            }), None, OUTBOUND_SEND_TIMEOUT).await;
                                             break;
                                         }
                                     }
@@ -1573,18 +1737,53 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                     let _ = gen_cancel_tx.send(true);
                                                     let _ = gen_fut.await;
                                                     lease_guard.release_now().await;
-                                                    send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "output_limit", "delta exceeded 16 KiB limit", false).await;
+                                                    let _ = send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "output_limit", "delta exceeded 16 KiB limit", false).await;
                                                     break;
                                                 }
                                                 out_bytes = out_bytes.saturating_add(text.len());
-                                                let _ = out.send("inference.delta".to_string(), req_id.clone(), serde_json::json!({
-                                                    "attempt_id": attempt_id,
-                                                    "lease_id": lease_id,
-                                                    "chunk_index": chunk_idx,
-                                                    "text": text,
-                                                }), None).await;
-                                                last_idx = Some(chunk_idx);
-                                                chunk_idx = chunk_idx.saturating_add(1);
+                                                match send_delta_cancellable(
+                                                    &out,
+                                                    "inference.delta",
+                                                    req_id.clone(),
+                                                    serde_json::json!({
+                                                        "attempt_id": attempt_id,
+                                                        "lease_id": lease_id,
+                                                        "chunk_index": chunk_idx,
+                                                        "text": text,
+                                                    }),
+                                                    &mut cancel_rx,
+                                                    deadline_sleep.as_mut(),
+                                                )
+                                                .await
+                                                {
+                                                    DeltaSendOutcome::Sent => {
+                                                        last_idx = Some(chunk_idx);
+                                                        chunk_idx = chunk_idx.saturating_add(1);
+                                                    }
+                                                    DeltaSendOutcome::Deadline => {
+                                                        let _ = gen_cancel_tx.send(true);
+                                                        let _ = gen_fut.await;
+                                                        lease_guard.release_now().await;
+                                                        let _ = send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "timeout", "inference lease deadline exceeded", true).await;
+                                                        break;
+                                                    }
+                                                    DeltaSendOutcome::Cancelled => {
+                                                        let _ = gen_cancel_tx.send(true);
+                                                        let _ = gen_fut.await;
+                                                        lease_guard.release_now().await;
+                                                        let _ = out.send_with_timeout("inference.cancelled".to_string(), req_id.clone(), serde_json::json!({
+                                                            "attempt_id": attempt_id,
+                                                            "lease_id": lease_id,
+                                                        }), None, OUTBOUND_SEND_TIMEOUT).await;
+                                                        break;
+                                                    }
+                                                    DeltaSendOutcome::QueueClosed => {
+                                                        let _ = gen_cancel_tx.send(true);
+                                                        let _ = gen_fut.await;
+                                                        lease_guard.release_now().await;
+                                                        break;
+                                                    }
+                                                }
                                             }
                                             Some(BackendChunk::TokenCount(toks)) => {
                                                 predicted_tokens = Some(toks);
@@ -1595,14 +1794,14 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                     u32::try_from(out_bytes.saturating_add(3) / 4).unwrap_or(u32::MAX)
                                                 });
                                                 lease_guard.release_now().await;
-                                                let _ = out.send("inference.complete".to_string(), req_id.clone(), serde_json::json!({
+                                                let _ = out.send_with_timeout("inference.complete".to_string(), req_id.clone(), serde_json::json!({
                                                     "attempt_id": attempt_id,
                                                     "lease_id": lease_id,
                                                     "last_chunk_index": last_idx,
                                                     "finish_reason": finish_reason,
                                                     "claimed_input_tokens": start.input_tokens,
                                                     "claimed_output_tokens": claimed,
-                                                }), None).await;
+                                                }), None, OUTBOUND_SEND_TIMEOUT).await;
                                                 break;
                                             }
                                             Some(BackendChunk::Error(e)) => {
@@ -1611,13 +1810,13 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 eprintln!("inference.error: attempt_id={} err={}", attempt_id, safe_err);
                                                 lease_guard.release_now().await;
                                                 // C3 contract: emit error frame with code="inference_failed", NEVER inference.complete
-                                                send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", &safe_err, true).await;
+                                                let _ = send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", &safe_err, true).await;
                                                 break;
                                             }
                                             None => {
                                                 let _ = gen_fut.await;
                                                 lease_guard.release_now().await;
-                                                send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", "inference stream ended unexpectedly", true).await;
+                                                let _ = send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", "inference stream ended unexpectedly", true).await;
                                                 break;
                                             }
                                         }
@@ -1638,7 +1837,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let c: InferenceCancelPayload = match decode_payload(&env.payload) {
                             Ok(c) => c,
                             Err(e) => {
-                                send_c3_error(&out_tx, env.request_id.clone(), "inference.cancel", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.cancel", None, None, None, "invalid_message", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         };
@@ -1653,14 +1855,20 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             false
                         };
                         if lease_mismatch {
-                            send_c3_error(&out_tx, env.request_id.clone(), "inference.cancel", Some(c.attempt_id), Some(c.lease_id), None, "invalid_message", "lease_id does not match active attempt", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "inference.cancel", Some(c.attempt_id), Some(c.lease_id), None, "invalid_message", "lease_id does not match active attempt", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                         }
                     }
                     "benchmark.start" => {
                         let bp: BenchmarkStartPayload = match decode_payload(&env.payload) {
                             Ok(b) => b,
                             Err(e) => {
-                                send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "invalid_message", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         };
@@ -1672,26 +1880,41 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             || bp.leases.iter().enumerate().any(|(i, l)| l.slot_index as usize != i || !is_valid_uuid_v4(&l.lease_id))
                             || bp.input_token_ids.is_empty()
                         {
-                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "invalid_message", "invalid benchmark parameters", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "invalid_message", "invalid benchmark parameters", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
                         if !active_catalog_version.is_empty() && bp.catalog_version != active_catalog_version {
-                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "catalog_mismatch", "catalog_version mismatch", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "catalog_mismatch", "catalog_version mismatch", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
                         if draining.load(Ordering::SeqCst) {
-                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "no_capacity", "node is draining", true).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "no_capacity", "node is draining", true).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
                         if backend.is_quarantined() {
                             if let Some(mgr) = &model_mgr {
                                 mgr.quarantine_model(&bp.model_id).await;
                             }
-                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "model_not_found", "backend quarantined", false).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "model_not_found", "backend quarantined", false).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         }
                         let Some(bench_dur) = parse_lease_duration(Some(bp.deadline_at.as_str()), Some(env.sent_at.as_str())) else {
-                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "timeout", "benchmark deadline already expired", true).await;
+                            if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "timeout", "benchmark deadline already expired", true).await {
+                                session_err = Some(send_err);
+                                break;
+                            }
                             continue;
                         };
                         let bench_deadline = tokio::time::Instant::now() + bench_dur;
@@ -1701,7 +1924,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             map.retain(|_, t| !t.handle.is_finished());
                             let seen_b = seen_terminal_benchmarks.lock().await;
                             if map.contains_key(&task_key) || seen_b.contains(&bp.benchmark_id) {
-                                send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "replayed_message", "duplicate benchmark_id", false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "replayed_message", "duplicate benchmark_id", false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         }
@@ -1725,7 +1951,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     mgr.release_lease(&bp.model_id, &l).await;
                                 }
                                 let code = if e.to_string().contains("no spare slot") { "no_capacity" } else { "model_not_found" };
-                                send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, code, &e.to_string(), code == "no_capacity").await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, code, &e.to_string(), code == "no_capacity").await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         } else {
@@ -1811,14 +2040,36 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                             break;
                                                         }
                                                         out_bytes = out_bytes.saturating_add(text.len());
-                                                        let _ = out_s.send("benchmark.delta".to_string(), rid.clone(), serde_json::json!({
-                                                            "benchmark_id": bid,
-                                                            "slot_index": l.slot_index,
-                                                            "lease_id": l.lease_id,
-                                                            "chunk_index": idx,
-                                                            "text": text,
-                                                        }), None).await;
-                                                        idx = idx.saturating_add(1);
+                                                        match send_delta_cancellable(
+                                                            &out_s,
+                                                            "benchmark.delta",
+                                                            rid.clone(),
+                                                            serde_json::json!({
+                                                                "benchmark_id": bid,
+                                                                "slot_index": l.slot_index,
+                                                                "lease_id": l.lease_id,
+                                                                "chunk_index": idx,
+                                                                "text": text,
+                                                            }),
+                                                            &mut outer_cancel,
+                                                            dl_sleep.as_mut(),
+                                                        )
+                                                        .await
+                                                        {
+                                                            DeltaSendOutcome::Sent => {
+                                                                idx = idx.saturating_add(1);
+                                                            }
+                                                            DeltaSendOutcome::Deadline => {
+                                                                let _ = gen_cancel_tx.send(true);
+                                                                let _ = slot_cancel_tx.send(true);
+                                                                break;
+                                                            }
+                                                            DeltaSendOutcome::Cancelled
+                                                            | DeltaSendOutcome::QueueClosed => {
+                                                                let _ = gen_cancel_tx.send(true);
+                                                                break;
+                                                            }
+                                                        }
                                                     }
                                                     Some(BackendChunk::TokenCount(toks)) => {
                                                         predicted_tokens = Some(toks);
@@ -1866,12 +2117,12 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             if !*cancel_rx.borrow() {
                                 let hw = local_hardware_async().await;
                                 let reported_peak = hw.reported_total_vram_bytes.saturating_sub(hw.reported_free_vram_bytes);
-                                let _ = out.send("benchmark.result".to_string(), req_id, serde_json::json!({
+                                let _ = out.send_with_timeout("benchmark.result".to_string(), req_id, serde_json::json!({
                                     "benchmark_id": bp.benchmark_id,
                                     "slots": slot_results,
                                     "reported_peak_vram_bytes": reported_peak,
                                     "completed_slots": completed_slots,
-                                }), None).await;
+                                }), None, OUTBOUND_SEND_TIMEOUT).await;
                             }
                             seen_b_set.lock().await.insert(bench_id_done);
                             tasks_map.lock().await.remove(&tk_clone);
@@ -1882,7 +2133,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let d: DrainPayload = match decode_payload(&env.payload) {
                             Ok(d) => d,
                             Err(e) => {
-                                send_c3_error(&out_tx, env.request_id.clone(), "drain", None, None, None, "invalid_message", &e.to_string(), false).await;
+                                if let Err(send_err) = send_c3_error(&out_tx, env.request_id.clone(), "drain", None, None, None, "invalid_message", &e.to_string(), false).await {
+                                    session_err = Some(send_err);
+                                    break;
+                                }
                                 continue;
                             }
                         };
@@ -1892,9 +2146,21 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             let map = active_tasks.lock().await;
                             map.values().flat_map(|t| t.leases.clone()).collect()
                         };
-                        let _ = out_tx.send("drain.ack".to_string(), env.request_id.clone(), serde_json::json!({
-                            "active_leases": leases,
-                        }), None).await;
+                        if !enqueue_reader_frame(
+                            &out_tx,
+                            "drain.ack",
+                            env.request_id.clone(),
+                            serde_json::json!({
+                                "active_leases": leases,
+                            }),
+                            None,
+                            OUTBOUND_SEND_TIMEOUT,
+                            &mut session_err,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -2161,5 +2427,114 @@ mod tests {
             expired.saturating_duration_since(tokio::time::Instant::now())
                 <= Duration::from_secs(1)
         );
+    }
+
+    #[tokio::test]
+    async fn rust_h1_reader_enqueue_times_out_on_sustained_overflow() {
+        let q = OutboundQueue::new();
+        for i in 0..OUTGOING_QUEUE_MAX_FRAMES {
+            assert!(
+                q.try_send(
+                    "inference.delta".into(),
+                    None,
+                    serde_json::json!({ "i": i }),
+                    None,
+                )
+                .await
+            );
+        }
+        let mut session_err = None;
+        let ok = enqueue_reader_frame(
+            &q,
+            "inference.accepted",
+            None,
+            serde_json::json!({ "attempt_id": "a", "lease_id": "l" }),
+            None,
+            Duration::from_millis(50),
+            &mut session_err,
+        )
+        .await;
+        assert!(
+            !ok,
+            "saturated queue must fail reader enqueue after timeout"
+        );
+        let err = session_err.expect("session_err must be populated on overflow");
+        assert!(
+            err.to_string().contains("outbound queue overflow"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rust_h1_send_delta_cancellable_responds_to_cancel_and_deadline() {
+        let q = OutboundQueue::new();
+        for i in 0..OUTGOING_QUEUE_MAX_FRAMES {
+            assert!(
+                q.try_send(
+                    "inference.delta".into(),
+                    None,
+                    serde_json::json!({ "i": i }),
+                    None,
+                )
+                .await
+            );
+        }
+
+        // 1. Cancelled while blocked on saturated outbound queue.
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let cancel_trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let dl_long = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(dl_long);
+        let outcome = send_delta_cancellable(
+            &q,
+            "inference.delta",
+            None,
+            serde_json::json!({ "text": "blocked" }),
+            &mut cancel_rx,
+            dl_long,
+        )
+        .await;
+        cancel_trigger.await.unwrap();
+        assert!(matches!(outcome, DeltaSendOutcome::Cancelled));
+
+        // 2. Deadline fires while blocked on saturated outbound queue.
+        let (_cancel_tx2, mut cancel_rx2) = tokio::sync::watch::channel(false);
+        let dl_short = tokio::time::sleep(Duration::from_millis(40));
+        tokio::pin!(dl_short);
+        let outcome2 = send_delta_cancellable(
+            &q,
+            "benchmark.delta",
+            None,
+            serde_json::json!({ "text": "blocked" }),
+            &mut cancel_rx2,
+            dl_short,
+        )
+        .await;
+        assert!(matches!(outcome2, DeltaSendOutcome::Deadline));
+
+        // 3. Spurious `false` watch update does not falsely cancel the delta send.
+        let (cancel_tx3, mut cancel_rx3) = tokio::sync::watch::channel(false);
+        let spurious = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = cancel_tx3.send(false);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = cancel_tx3.send(true);
+        });
+        let dl_long2 = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(dl_long2);
+        let outcome3 = send_delta_cancellable(
+            &q,
+            "inference.delta",
+            None,
+            serde_json::json!({ "text": "blocked" }),
+            &mut cancel_rx3,
+            dl_long2,
+        )
+        .await;
+        spurious.await.unwrap();
+        assert!(matches!(outcome3, DeltaSendOutcome::Cancelled));
     }
 }

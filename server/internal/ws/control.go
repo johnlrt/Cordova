@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -408,6 +409,31 @@ func (h *Hub) StartBenchmark(ctx context.Context, nodeID, modelID string, inputT
 	return benchmarkID, nil
 }
 
+func (h *Hub) estimatedPerSlotBytes(modelID string) uint64 {
+	h.nodesMu.RLock()
+	defer h.nodesMu.RUnlock()
+	for i := range h.catalogManifests {
+		if h.catalogManifests[i].Model.ID == modelID {
+			m := h.catalogManifests[i]
+			var perSlot, minMem uint64
+			if m.MemoryPerSlotBytes > 0 {
+				perSlot = uint64(m.MemoryPerSlotBytes)
+			}
+			if m.MinMemoryBytes > 0 {
+				minMem = uint64(m.MinMemoryBytes)
+			}
+			if perSlot > 0 {
+				if minMem > math.MaxUint64-perSlot {
+					return math.MaxUint64
+				}
+				return perSlot + minMem
+			}
+			return minMem
+		}
+	}
+	return 0
+}
+
 func (h *Hub) validateModelReady(p *ModelReadyResp) bool {
 	if p == nil || p.ModelID == "" || !h.isCatalogModel(p.ModelID) {
 		return false
@@ -758,6 +784,8 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 				TotalElapsed:          totalElapsed,
 				FirstTokenElapsed:     firstTokElapsed,
 				ReportedPeakVRAMBytes: p.ReportedPeakVRAMBytes,
+				EstimatedPerSlotBytes: h.estimatedPerSlotBytes(bench.modelID),
+				SlotOutputs:           slotOutputs,
 			})
 			_ = h.store.WithLock(func(tx *store.Tx) error {
 				if rec, ok := tx.Nodes[nc.nodeID]; ok {

@@ -16,6 +16,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -23,6 +24,89 @@ use url::{Host, Url};
 
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const MAX_SEEN_COMMANDS: usize = 4096;
+static TEMP_PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        return 0o0400000;
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        return 0o0100000;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        return 0x0100;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// Creates a brand-new unique temporary `.gguf.part` file in `dir` using `create_new(true)`
+/// (`0600` on Unix) so it can never follow a pre-existing symlink or collide with another writer.
+fn create_unique_temp_part(
+    dir: &Path,
+    model_id: &str,
+    sha256: &str,
+) -> Result<(PathBuf, fs::File)> {
+    fs::create_dir_all(dir)?;
+    let seq = TEMP_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let name = format!(
+        ".{model_id}-{sha256}.tmp-{}-{seq}-{nanos}.gguf.part",
+        std::process::id()
+    );
+    let path = dir.join(name);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    Ok((path, file))
+}
+
+/// Opens an existing `.gguf.part` file for HTTP 206 resume without creating a new file
+/// and refusing symlinks (`O_NOFOLLOW` on Unix) to eliminate symlink TOCTOU races.
+fn open_existing_part_nofollow(path: &Path, expected_len: u64) -> Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = unix_o_nofollow_flag();
+        if flag != 0 {
+            opts.custom_flags(flag);
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "partial artifact path {} must be a regular non-symlink file",
+            path.display()
+        );
+    }
+    if meta.len() != expected_len {
+        bail!(
+            "partial artifact {} size changed before resume (got {} expected {})",
+            path.display(),
+            meta.len(),
+            expected_len
+        );
+    }
+    Ok(file)
+}
 
 struct BoundedSeenSet {
     max_len: usize,
@@ -1095,18 +1179,29 @@ impl ModelManager {
                     quarantined: false,
                     updated_at: Utc::now().to_rfc3339(),
                 });
+            let is_loaded = matches!(prev_state, NodeModelState::Loaded)
+                || matches!(rec.state, NodeModelState::Loaded);
+            let is_quarantined = rec.quarantined || matches!(rec.state, NodeModelState::Failed);
             rec.rollback_sha256 = rec.artifact_sha256.clone();
-            rec.artifact_sha256 = Some(manifest.artifact_sha256.as_str().to_string());
-            rec.tokenizer_sha256 = Some(manifest.tokenizer_sha256.as_str().to_string());
-            rec.template_sha256 = Some(manifest.template_sha256.as_str().to_string());
+            // Do not overwrite the active artifact digest for an already-Loaded model until
+            // an explicit backend restart/reload replaces the in-memory weights.
+            if !is_loaded {
+                rec.artifact_sha256 = Some(manifest.artifact_sha256.as_str().to_string());
+                rec.tokenizer_sha256 = Some(manifest.tokenizer_sha256.as_str().to_string());
+                rec.template_sha256 = Some(manifest.template_sha256.as_str().to_string());
+            }
             rec.artifact_path = Some(dest);
             rec.size_bytes = manifest.artifact_size_bytes;
-            rec.state = if matches!(prev_state, NodeModelState::Loaded) {
-                NodeModelState::Loaded
+            // Never clear quarantine on download completion.
+            if is_quarantined {
+                rec.state = NodeModelState::Failed;
             } else {
-                NodeModelState::OnDisk
-            };
-            rec.quarantined = false;
+                rec.state = if is_loaded {
+                    NodeModelState::Loaded
+                } else {
+                    NodeModelState::OnDisk
+                };
+            }
             rec.verified_capacity_bytes = manifest.min_memory_bytes;
             rec.updated_at = Utc::now().to_rfc3339();
 
@@ -1207,6 +1302,28 @@ impl ModelManager {
         }
 
         let mut st = self.inner.lock().await;
+        if let Some(existing) = st.models.get(model_id) {
+            if existing.quarantined || matches!(existing.state, NodeModelState::Failed) {
+                return Err(ModelRejectPayload {
+                    model_id: model_id.to_string(),
+                    command_id: Some(command_id.to_string()),
+                    code: "busy".to_string(),
+                    retryable: false,
+                });
+            }
+            if matches!(existing.state, NodeModelState::Loaded) {
+                if let Some(active_sha) = existing.artifact_sha256.as_deref() {
+                    if active_sha != manifest.artifact_sha256.as_str() {
+                        return Err(ModelRejectPayload {
+                            model_id: model_id.to_string(),
+                            command_id: Some(command_id.to_string()),
+                            code: "busy".to_string(),
+                            retryable: false,
+                        });
+                    }
+                }
+            }
+        }
         let rec = st
             .models
             .entry(model_id.to_string())
@@ -1231,7 +1348,6 @@ impl ModelManager {
         rec.max_slots = backend_max_slots.max(1);
         rec.verified_capacity_bytes = manifest.min_memory_bytes;
         rec.state = NodeModelState::Loaded;
-        rec.quarantined = false;
         rec.updated_at = Utc::now().to_rfc3339();
 
         Ok(ModelReadyPayload {
@@ -1319,17 +1435,15 @@ impl ModelManager {
         } else {
             false
         };
-        let mut file = if appending {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&part_path)?
+        let (write_path, mut file) = if appending {
+            let f = open_existing_part_nofollow(&part_path, existing_len)?;
+            (part_path.clone(), f)
         } else {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&part_path)?
+            create_unique_temp_part(
+                &self.model_dir,
+                &manifest.model.id,
+                manifest.artifact_sha256.as_str(),
+            )?
         };
         let mut downloaded = if appending { existing_len } else { 0 };
         let mut last_emit = tokio::time::Instant::now() - Duration::from_secs(2);
@@ -1337,16 +1451,25 @@ impl ModelManager {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
             .await
-            .map_err(|_| anyhow::anyhow!("artifact download chunk read timeout"))?
+            .map_err(|_| {
+                let _ = fs::remove_file(&write_path);
+                anyhow::anyhow!("artifact download chunk read timeout")
+            })?
         {
-            let data = chunk?;
+            let data = chunk.inspect_err(|_| {
+                let _ = fs::remove_file(&write_path);
+            })?;
             downloaded = downloaded.saturating_add(data.len() as u64);
             if downloaded > manifest.artifact_size_bytes {
                 drop(file);
-                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&write_path);
                 bail!("downloaded bytes exceeded signed artifact_size_bytes");
             }
-            file.write_all(&data)?;
+            if let Err(e) = file.write_all(&data) {
+                drop(file);
+                let _ = fs::remove_file(&write_path);
+                return Err(e.into());
+            }
             if last_emit.elapsed() >= Duration::from_secs(1) {
                 last_emit = tokio::time::Instant::now();
                 emit_progress(ModelProgressPayload {
@@ -1370,10 +1493,10 @@ impl ModelManager {
             total_bytes: manifest.artifact_size_bytes,
         });
 
-        let mut f = tokio::fs::File::open(&part_path).await?;
+        let mut f = tokio::fs::File::open(&write_path).await?;
         let meta = f.metadata().await?;
         if meta.len() != manifest.artifact_size_bytes {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&write_path).await;
             bail!(
                 "artifact size mismatch: got {} want {}",
                 meta.len(),
@@ -1392,14 +1515,14 @@ impl ModelManager {
         drop(f);
         let digest = hex::encode(hasher.finalize());
         if digest != manifest.artifact_sha256.as_str() {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&write_path).await;
             bail!(
                 "artifact SHA-256 tamper mismatch: got {} want {}",
                 digest,
                 manifest.artifact_sha256.as_str()
             );
         }
-        fs::rename(&part_path, dest)?;
+        fs::rename(&write_path, dest)?;
         Ok(())
     }
 }
@@ -1990,5 +2113,177 @@ mod tests {
         assert!(validate_content_range_header("bytes 10-99/101", 10, 100).is_err());
         assert!(validate_content_range_header("bytes 10-100/100", 10, 100).is_err());
         assert!(validate_content_range_header("items 10-99/100", 10, 100).is_err());
+    }
+
+    #[tokio::test]
+    async fn rust_h2_download_and_load_preserve_quarantine_and_active_sha() {
+        let dir = unique_test_dir("cordova-mm-rust-h2");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload_v1 = b"active-v1-weights-0001".to_vec();
+        let payload_v2 = b"updated-v2-weights-0002".to_vec();
+        let old_sha = hex::encode(Sha256::digest(&payload_v1));
+        let new_sha = hex::encode(Sha256::digest(&payload_v2));
+        let old_path = dir.join(format!("cordova-chat-small-v1-{old_sha}.gguf"));
+        fs::write(&old_path, &payload_v1).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p2 = payload_v2.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let data = p2.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&data).await;
+                });
+            }
+        });
+
+        let sk = SigningKey::from_bytes(&[13u8; 32]);
+        let vk = sk.verifying_key();
+        let url_v2 = format!("http://{addr}/model-v2.gguf");
+        let m_v2 = sample_manifest(&url_v2, &payload_v2, &sk);
+        let cat_ver = "00000000-0000-4000-8000-000000000201";
+
+        let mm = ModelManager::new(
+            dir.clone(),
+            1024,
+            Some(vk),
+            DownloadPolicy {
+                allowed_hosts: vec!["127.0.0.1".into()],
+                allow_loopback_http_for_tests: true,
+            },
+            None,
+            None,
+        );
+        mm.apply_catalog_snapshot(cat_ver, vec![m_v2])
+            .await
+            .unwrap();
+
+        // 1. Already-Loaded model must NOT have its active artifact_sha256 overwritten on download,
+        // and handle_model_load with a mismatched manifest SHA must reject with "busy".
+        mm.register_backend_model("cordova-chat-small-v1", 2).await;
+        {
+            let mut st = mm.inner.lock().await;
+            let rec = st.models.get_mut("cordova-chat-small-v1").unwrap();
+            rec.state = NodeModelState::Loaded;
+            rec.artifact_sha256 = Some(old_sha.clone());
+            rec.artifact_path = Some(old_path.clone());
+            rec.size_bytes = payload_v1.len() as u64;
+        }
+
+        let _ready = mm
+            .handle_model_download_after_accept(
+                "cordova-chat-small-v1",
+                cat_ver,
+                "cmd-h2-dl-1",
+                |_| {},
+            )
+            .await
+            .expect("download should succeed");
+        let state_after_dl = mm.query_model_state("cordova-chat-small-v1").await;
+        assert_eq!(state_after_dl.state, "loaded");
+        assert_eq!(
+            state_after_dl.artifact_sha256.as_ref().map(|h| h.as_str()),
+            Some(old_sha.as_str()),
+            "active artifact_sha256 must not be overwritten before reload"
+        );
+        assert_ne!(old_sha, new_sha);
+
+        let load_mismatch = mm
+            .handle_model_load(
+                "cordova-chat-small-v1",
+                cat_ver,
+                "cmd-h2-ld-1",
+                true,
+                2,
+                |_| {},
+            )
+            .await
+            .expect_err("model.load with mismatched SHA on Loaded model must reject");
+        assert_eq!(load_mismatch.code, "busy");
+        assert!(!load_mismatch.retryable);
+
+        // 2. Quarantined model must stay quarantined on BOTH download and load.
+        mm.quarantine_model("cordova-chat-small-v1").await;
+        let _ready2 = mm
+            .handle_model_download_after_accept(
+                "cordova-chat-small-v1",
+                cat_ver,
+                "cmd-h2-dl-2",
+                |_| {},
+            )
+            .await
+            .expect("download after quarantine still verifies bytes on disk");
+        let q_after_dl = mm.query_model_state("cordova-chat-small-v1").await;
+        assert_eq!(q_after_dl.reason_code.as_deref(), Some("quarantined"));
+        assert_eq!(q_after_dl.max_slots, 0);
+
+        let load_quar = mm
+            .handle_model_load(
+                "cordova-chat-small-v1",
+                cat_ver,
+                "cmd-h2-ld-2",
+                true,
+                2,
+                |_| {},
+            )
+            .await
+            .expect_err("model.load must reject while quarantined");
+        assert_eq!(load_quar.code, "busy");
+        assert!(!load_quar.retryable);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rust_h3_unique_temp_part_and_open_existing_nofollow() {
+        let dir = unique_test_dir("cordova-mm-rust-h3");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sha = "b".repeat(64);
+        let (p1, mut f1) = create_unique_temp_part(&dir, "cordova-chat-small-v1", &sha).unwrap();
+        let (p2, f2) = create_unique_temp_part(&dir, "cordova-chat-small-v1", &sha).unwrap();
+        assert_ne!(p1, p2, "unique temp part files must never collide");
+        drop(f2);
+        f1.write_all(b"0123456789").unwrap();
+        f1.flush().unwrap();
+        drop(f1);
+
+        // open_existing_part_nofollow refuses missing file (no create) and size mismatch.
+        let missing = dir.join("missing.gguf.part");
+        assert!(open_existing_part_nofollow(&missing, 0).is_err());
+        assert!(!missing.exists());
+        assert!(open_existing_part_nofollow(&p1, 99).is_err());
+        let mut f_ok = open_existing_part_nofollow(&p1, 10).unwrap();
+        f_ok.write_all(b"abcdef").unwrap();
+        drop(f_ok);
+        assert_eq!(fs::read(&p1).unwrap(), b"0123456789abcdef");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "temp part file must be created with 0600 mode");
+
+            let link = dir.join("evil.gguf.part");
+            std::os::unix::fs::symlink(&p1, &link).unwrap();
+            assert!(
+                open_existing_part_nofollow(&link, 16).is_err(),
+                "O_NOFOLLOW must reject symlink target on resume"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

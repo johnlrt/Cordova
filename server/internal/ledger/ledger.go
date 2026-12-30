@@ -31,6 +31,7 @@ var (
 	ErrBillingCircuitClosed = errors.New("billing_circuit_closed")
 	ErrCorruptLedger        = errors.New("corrupt_ledger")
 	ErrInvalidAmount        = errors.New("invalid amount")
+	ErrBudgetExhausted      = errors.New("a19 verification budget exhausted")
 )
 
 func addMoney(a, b types.Money) (types.Money, error) {
@@ -716,6 +717,58 @@ func PayShadow(tx *store.Tx, opID, ownerAccountID, refID string, amount types.Mo
 	tx.Tombstones[opID] = &store.OperationTombstone{OperationID: opID, Kind: "shadow_pay", Success: true, Amount: amount, CreatedAt: now}
 	store.EmitEventLocked(tx, ownerAccountID, "billing", refID)
 	return true, nil
+}
+
+// PayShadowWithBudget atomically enforces the A19 verification budget cap
+// (verification_expense + amount <= seedBudget + floor(equity / 20)) before calling PayShadow.
+func PayShadowWithBudget(tx *store.Tx, opID, ownerAccountID, refID string, amount, seedBudget types.Money, now time.Time) (bool, error) {
+	if t, ok := tx.Tombstones[opID]; ok {
+		return false, mapTombstoneErr(t)
+	}
+	if amount <= 0 || amount > MaxMoney || seedBudget < 0 || seedBudget > MaxMoney {
+		return false, ErrInvalidAmount
+	}
+	eqShare := tx.PlatformEquity / 20
+	totalBudget, err := addMoney(seedBudget, eqShare)
+	if err != nil {
+		if errors.Is(err, ErrOverflow) {
+			totalBudget = MaxMoney
+		} else {
+			return false, err
+		}
+	}
+	newVerExp, err := addMoney(tx.VerificationExpense, amount)
+	if err != nil || newVerExp > totalBudget {
+		return false, ErrBudgetExhausted
+	}
+	return PayShadow(tx, opID, ownerAccountID, refID, amount, now)
+}
+
+// HoldEarningsUpTo atomically moves min(requestedAmount, owner.earnings_available) from
+// owner.available back into owner.pending under an anti-fraud hold (C5).
+func HoldEarningsUpTo(tx *store.Tx, opID, ownerAccountID, refID string, requestedAmount types.Money, now time.Time) (bool, types.Money, error) {
+	if t, ok := tx.Tombstones[opID]; ok {
+		return false, t.Amount, mapTombstoneErr(t)
+	}
+	acc, ok := tx.Accounts[ownerAccountID]
+	if !ok {
+		return false, 0, store.ErrNotFound
+	}
+	if requestedAmount <= 0 || requestedAmount > MaxMoney {
+		return false, 0, ErrInvalidAmount
+	}
+	amt := requestedAmount
+	if acc.EarningsAvailablePiconero == 0 {
+		return false, 0, nil
+	}
+	if acc.EarningsAvailablePiconero < amt {
+		amt = acc.EarningsAvailablePiconero
+	}
+	applied, err := HoldEarnings(tx, opID, ownerAccountID, refID, amt, now)
+	if err != nil {
+		return false, 0, err
+	}
+	return applied, amt, nil
 }
 
 // HoldEarnings moves matured owner.available back into owner.pending under an anti-fraud hold (C5).

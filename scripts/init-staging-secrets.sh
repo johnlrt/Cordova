@@ -540,7 +540,9 @@ with open(tmpl_path, "r", encoding="utf-8") as f:
 mapping = {
     "REDIS_PASSWORD_SERVER": "redis_password_server",
     "REDIS_PASSWORD_PAYMENTS": "redis_password_payments",
-    "REDIS_PASSWORD_WORKERS": "redis_password_workers",
+    "REDIS_PASSWORD_PUBLISHER": "redis_password_publisher",
+    "REDIS_PASSWORD_RANKER": "redis_password_ranker",
+    "REDIS_PASSWORD_PROJECTIONS": "redis_password_projections",
     "REDIS_PASSWORD_REPLICA": "redis_password_replica",
     "REDIS_PASSWORD_BACKUP": "redis_password_backup",
 }
@@ -695,8 +697,12 @@ REDIS_USERNAME_SERVER=cordova-server
 REDIS_PASSWORD_SERVER_FILE=/run/secrets/redis_password_server
 REDIS_USERNAME_PAYMENTS=cordova-payments
 REDIS_PASSWORD_PAYMENTS_FILE=/run/secrets/redis_password_payments
-REDIS_USERNAME_WORKERS=cordova-workers
-REDIS_PASSWORD_WORKERS_FILE=/run/secrets/redis_password_workers
+REDIS_USERNAME_PUBLISHER=cordova-publisher
+REDIS_PASSWORD_PUBLISHER_FILE=/run/secrets/redis_password_publisher
+REDIS_USERNAME_RANKER=cordova-ranker
+REDIS_PASSWORD_RANKER_FILE=/run/secrets/redis_password_ranker
+REDIS_USERNAME_PROJECTIONS=cordova-projections
+REDIS_PASSWORD_PROJECTIONS_FILE=/run/secrets/redis_password_projections
 REDIS_USERNAME_BACKUP=cordova-backup
 REDIS_PASSWORD_BACKUP_FILE=/run/secrets/redis_password_backup
 
@@ -738,7 +744,7 @@ COLD_ATTESTATION_PUBKEY_HEX=replace-with-64-hex-chars-ed25519-pubkey
 # Off-host backup (restic)
 RESTIC_REPOSITORY=${RESTIC_REPO}
 RESTIC_PASSWORD_FILE=/run/secrets/restic_password
-BACKUP_INTERVAL_SECONDS=3600
+BACKUP_INTERVAL_SECONDS=600
 EOF
   chmod 0600 "$ENV_FILE"
   log "CREATE .env (0600, MONERO_NETWORK=$MONERO_NET): $ENV_FILE"
@@ -814,7 +820,9 @@ log "=== Cordova Staging Bootstrap (role=$HOST_ROLE, network=$MONERO_NET, out=$O
 if [ "$HOST_ROLE" = "primary" ] || [ "$HOST_ROLE" = "both" ]; then
   write_secret_hex "$SECRETS_DIR/redis_password_server" 24
   write_secret_hex "$SECRETS_DIR/redis_password_payments" 24
-  write_secret_hex "$SECRETS_DIR/redis_password_workers" 24
+  write_secret_hex "$SECRETS_DIR/redis_password_publisher" 24
+  write_secret_hex "$SECRETS_DIR/redis_password_ranker" 24
+  write_secret_hex "$SECRETS_DIR/redis_password_projections" 24
   write_secret_hex "$SECRETS_DIR/redis_password_replica" 24
   write_secret_hex "$SECRETS_DIR/redis_password_backup" 24
   write_secret_hex "$SECRETS_DIR/kafka_broker_password" 24
@@ -835,7 +843,9 @@ else
   # Replica role still needs its replication/ACL secret (copy real value from primary in 2-host setup)
   write_secret_hex "$SECRETS_DIR/redis_password_server" 24
   write_secret_hex "$SECRETS_DIR/redis_password_payments" 24
-  write_secret_hex "$SECRETS_DIR/redis_password_workers" 24
+  write_secret_hex "$SECRETS_DIR/redis_password_publisher" 24
+  write_secret_hex "$SECRETS_DIR/redis_password_ranker" 24
+  write_secret_hex "$SECRETS_DIR/redis_password_projections" 24
   write_secret_hex "$SECRETS_DIR/redis_password_replica" 24
   write_secret_hex "$SECRETS_DIR/redis_password_backup" 24
 fi
@@ -875,7 +885,7 @@ fi
 
 if [ "$HOST_ROLE" = "primary" ] || [ "$HOST_ROLE" = "both" ]; then
   gen_leaf_cert "$REDIS_TLS_DIR" "redis" "redis" "serverAuth,clientAuth" "${REDIS_PRIMARY_SANS[@]}"
-  for rsvc in server payments workers backup redis-healthcheck; do
+  for rsvc in server payments publisher ranker projections backup redis-healthcheck; do
     gen_leaf_cert "$REDIS_TLS_DIR" "clients/${rsvc}" "cordova-redis-${rsvc}" "clientAuth" "DNS:cordova-redis-${rsvc}"
   done
   if [ "$DRY_RUN" -eq 0 ] && should_write "$SECRETS_DIR/redis_password_server_redis"; then
@@ -932,10 +942,10 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" -eq 0 ]; 
     for ksvc in server event-publisher ranker projections; do
       chown 10001:10001 "$KAFKA_TLS_DIR/clients/${ksvc}.key" 2>/dev/null || true
     done
-    for rsvc in server payments workers backup; do
+    for rsvc in server payments publisher ranker projections backup; do
       chown 10001:10001 "$REDIS_TLS_DIR/clients/${rsvc}.key" 2>/dev/null || true
     done
-    for sfile in redis_password_server redis_password_payments redis_password_workers redis_password_backup kafka_sasl_password kafka_sasl_password_ranker kafka_sasl_password_projections tokenizer_secret api_key_pepper node_secret_master_key node_jwt_private_key monero_wallet_rpc_pass payments_metadata_key restic_password; do
+    for sfile in redis_password_server redis_password_payments redis_password_publisher redis_password_ranker redis_password_projections redis_password_backup kafka_sasl_password kafka_sasl_password_ranker kafka_sasl_password_projections tokenizer_secret api_key_pepper node_secret_master_key node_jwt_private_key monero_wallet_rpc_pass payments_metadata_key restic_password; do
       chown 10001:10001 "$SECRETS_DIR/$sfile" 2>/dev/null || true
     done
   fi
@@ -949,7 +959,7 @@ log ""
 log "=== Operator Notes ==="
 log "- Container UID ownership reminder for Linux bind mounts:"
 log "    redis (999:999), kafka (1000:1000), monero-wallet-rpc (1000:1000),"
-log "    nginx (101:101), server/payments/workers/backup (10001:10001)."
+log "    nginx (101:101), server/payments/publisher/ranker/projections/backup (10001:10001)."
 log "- Keep secrets/env/keys strictly outside git. Never set MONERO_NETWORK=mainnet on staging."
 log "- Replace COLD_ATTESTATION_PUBKEY_HEX, GHCR_REGISTRY, CORDOVA_IMAGE_SHA256, LLAMA_SERVER_BIN, and RESTIC_REPOSITORY in $ENV_FILE before starting services."
 log "- For Kafka SCRAM-SHA-256 users (cordova-broker, cordova-publisher, cordova-ranker, cordova-projections) and ACLs, see docs/staging-checklist.md."

@@ -2,7 +2,10 @@ package antifraud
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -163,17 +166,27 @@ func QuarantineAndHoldNode(
 		return nil, err
 	}
 
-	// Query current owner.earnings_available so lot transitions remain consistent with the actual held amount.
+	// Query current owner.earnings_available to select whole lots <= curAvail, then
+	// snapshot every modified lot and call ledger.ExecHoldEarningsUpTo atomically
+	// with deterministic rollback on error or race-window clamping (MESH-H3).
 	bal, err := ledger.GetBalance(ctx, st, ownerID)
 	if err != nil {
 		return nil, err
 	}
 	curAvail, _ := types.ParseMoney(string(bal.EarningsAvailablePiconero))
 
-	// Transition available lots to "held" only up to curAvail, keeping lot states consistent with ledger.
+	type lotSnapshot struct {
+		id         string
+		amount     types.Money
+		prevStatus string
+		prevMature time.Time
+		prevUntil  *time.Time
+		prevReason *string
+	}
+	var snapshots []lotSnapshot
 	if err := st.WithLock(func(tx *store.Tx) error {
-		remaining := curAvail
-		for _, lot := range tx.EarningLots {
+		var availIDs []string
+		for id, lot := range tx.EarningLots {
 			if lot.NodeID != nodeID {
 				continue
 			}
@@ -182,29 +195,104 @@ func QuarantineAndHoldNode(
 			}
 			lot.HoldUntil = &holdUntil
 			lot.HoldReason = &reason
-			switch lot.Status {
-			case "pending":
-				// stays pending with extended >=7d maturity
-			case "available":
-				if lot.AmountPiconero <= remaining {
-					lot.Status = "held"
-					availHoldAmt += lot.AmountPiconero
-					remaining -= lot.AmountPiconero
-					heldLotIDs = append(heldLotIDs, lot.ID)
-				}
+			if lot.Status == "available" {
+				availIDs = append(availIDs, id)
 			}
+		}
+		sort.Strings(availIDs)
+		remaining := curAvail
+		for _, id := range availIDs {
+			lot := tx.EarningLots[id]
+			if lot.AmountPiconero > remaining {
+				continue
+			}
+			var prevUntilCopy *time.Time
+			if lot.HoldUntil != nil {
+				u := *lot.HoldUntil
+				prevUntilCopy = &u
+			}
+			var prevReasonCopy *string
+			if lot.HoldReason != nil {
+				r := *lot.HoldReason
+				prevReasonCopy = &r
+			}
+			snapshots = append(snapshots, lotSnapshot{
+				id:         lot.ID,
+				amount:     lot.AmountPiconero,
+				prevStatus: lot.Status,
+				prevMature: lot.MaturesAt,
+				prevUntil:  prevUntilCopy,
+				prevReason: prevReasonCopy,
+			})
+			lot.Status = "held"
+			availHoldAmt += lot.AmountPiconero
+			remaining -= lot.AmountPiconero
+			heldLotIDs = append(heldLotIDs, lot.ID)
 		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 
-	if availHoldAmt > 0 {
-		opID := fmt.Sprintf("hold:%s:apply", holdID)
-		if _, err := ledger.ExecHoldEarnings(ctx, st, opID, ownerID, nodeID, availHoldAmt, now); err != nil {
-			return nil, err
+	rollbackLots := func(toRestore map[string]lotSnapshot) {
+		if len(toRestore) == 0 {
+			return
 		}
-		sum.MovedBackToPending = availHoldAmt
+		_ = st.WithLock(func(tx *store.Tx) error {
+			for id, snap := range toRestore {
+				lot, ok := tx.EarningLots[id]
+				if !ok || lot.Status != "held" {
+					continue
+				}
+				lot.Status = snap.prevStatus
+				lot.MaturesAt = snap.prevMature
+				lot.HoldUntil = snap.prevUntil
+				lot.HoldReason = snap.prevReason
+			}
+			return nil
+		})
+	}
+
+	if availHoldAmt > 0 {
+		sortedIDs := append([]string(nil), heldLotIDs...)
+		sort.Strings(sortedIDs)
+		lotDigest := sha256.Sum256([]byte(strings.Join(sortedIDs, ",")))
+		opID := fmt.Sprintf("hold:%s:apply:%x", holdID, lotDigest[:8])
+		applied, heldAmt, hErr := ledger.ExecHoldEarningsUpTo(ctx, st, opID, ownerID, nodeID, availHoldAmt, now)
+		if hErr != nil {
+			toRestore := make(map[string]lotSnapshot, len(snapshots))
+			for _, snap := range snapshots {
+				toRestore[snap.id] = snap
+			}
+			rollbackLots(toRestore)
+			return nil, hErr
+		}
+		if !applied {
+			toRestore := make(map[string]lotSnapshot, len(snapshots))
+			for _, snap := range snapshots {
+				toRestore[snap.id] = snap
+			}
+			rollbackLots(toRestore)
+			heldLotIDs = nil
+		} else if heldAmt < availHoldAmt {
+			// Deterministically restore excess lots (from end of sorted list) so lot statuses never exceed heldAmt.
+			toRestore := make(map[string]lotSnapshot)
+			keptAmt := availHoldAmt
+			keptIDs := make([]string, 0, len(snapshots))
+			for i := len(snapshots) - 1; i >= 0; i-- {
+				if keptAmt > heldAmt {
+					toRestore[snapshots[i].id] = snapshots[i]
+					keptAmt -= snapshots[i].amount
+				} else {
+					keptIDs = append(keptIDs, snapshots[i].id)
+				}
+			}
+			rollbackLots(toRestore)
+			heldLotIDs = keptIDs
+			sum.MovedBackToPending = heldAmt
+		} else {
+			sum.MovedBackToPending = heldAmt
+		}
 	}
 
 	_ = events.AppendOutbox(ctx, st, bus, events.StreamOutboxNode, events.TopicNodeEvents, nodeID, events.EventEnvelope{

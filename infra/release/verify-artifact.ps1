@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory=$true)][string]$ReleaseDir,
   [Parameter(Mandatory=$true)][string]$ArchiveFile,
-  [string]$PublicKeyPath = ""
+  [string]$PublicKeyPath = "",
+  [switch]$AllowNoTlog
 )
 $ErrorActionPreference = "Stop"
 $SumsPath = Join-Path $ReleaseDir "SHA256SUMS"
@@ -15,8 +16,10 @@ $BundlePath = Join-Path $ReleaseDir "SHA256SUMS.bundle"
 if ($CosignKey -and (Get-Command cosign -ErrorAction SilentlyContinue)) {
   if (Test-Path $BundlePath) {
     & cosign verify-blob --key $CosignKey --bundle $BundlePath $SumsPath
-  } else {
+  } elseif ($AllowNoTlog) {
     & cosign verify-blob --key $CosignKey --insecure-ignore-tlog --signature $SigPath $SumsPath
+  } else {
+    throw "Missing required transparency-log bundle $BundlePath (pass -AllowNoTlog to explicitly skip tlog verification)"
   }
   if ($LASTEXITCODE -ne 0) { throw "cosign signature verification failed for $SumsPath" }
 } elseif ($PemKey -and (Test-Path $PemKey) -and (Get-Command openssl -ErrorAction SilentlyContinue)) {

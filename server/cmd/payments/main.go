@@ -53,12 +53,24 @@ func main() {
 	}
 
 	var st store.Store
+	var lease *worker.PaymentsLease
 	if redisAddr != "" {
 		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, redisenv.RequireReplicaFromEnv(), nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}
 		defer rs.Close()
+		lCtx, lCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		lease, err = worker.AcquirePaymentsLease(lCtx, rs, worker.DefaultPaymentsLeaseTTL)
+		lCancel()
+		if err != nil {
+			log.Fatalf("distributed payments lease failed: %v", err)
+		}
+		defer func() {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer relCancel()
+			_ = lease.Release(relCtx)
+		}()
 		st = rs
 	} else {
 		snap := os.Getenv("SNAP_PATH")
@@ -166,6 +178,7 @@ func main() {
 		StrictC8:          !devMode || (rpcURL != "" && len(metaKey) == 32),
 		ReconcileInterval: worker.DefaultReconcileInterval,
 		Metrics:           metrics,
+		Lease:             lease,
 	}
 
 	metricsAddr := strings.TrimSpace(os.Getenv("METRICS_ADDR"))
@@ -191,6 +204,10 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	if lease != nil {
+		lease.StartRenewLoop(ctx, cancel)
+		log.Printf("cordova-payments distributed lease acquired (fence_token=%d)", lease.Token()) // #nosec G706 -- numeric monotonic fence token
+	}
 	log.Printf("cordova-payments single-writer worker started (network=%s lock=%s strict_c8=%v)", sanitizeLogVal(netName), sanitizeLogVal(lockPath), cfg.StrictC8) // #nosec G706 -- operator startup env config sanitized
 	worker.RunWithConfig(ctx, st, wal, worker.DefaultWorkerInterval, cfg)
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -101,16 +102,17 @@ type CanaryRunnerFunc func(ctx context.Context, targetNodeID, leaseID string, mo
 
 // CanaryScheduler periodically dispatches synthetic A19/T02 canaries to online nodes within the A19 verification budget.
 type CanaryScheduler struct {
-	Store      store.Store
-	Router     *router.Router
-	Hub        *ws.Hub
-	Bus        events.Bus
-	Metrics    *observability.Metrics
-	Tokenizer  tokenizer.Tokenizer
-	Catalog    []types.Model
-	SeedBudget types.Money
-	Interval   time.Duration
-	Runner     CanaryRunnerFunc
+	Store          store.Store
+	Router         *router.Router
+	Hub            *ws.Hub
+	Bus            events.Bus
+	Metrics        *observability.Metrics
+	Tokenizer      tokenizer.Tokenizer
+	Catalog        []types.Model
+	SeedBudget     types.Money
+	DailyBudgetCap types.Money // optional daily cap enforced atomically via cv:v1:verif-budget:<YYYY-MM-DD>
+	Interval       time.Duration
+	Runner         CanaryRunnerFunc
 
 	mu     sync.Mutex
 	cursor int
@@ -232,15 +234,10 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 		credit = 1
 	}
 
-	verificationBudgetMu.Lock()
-	rem, err = s.RemainingBudget(ctx)
-	if err != nil || rem < credit {
-		verificationBudgetMu.Unlock()
-		return false, true, err
+	applied, err := ledger.ExecPayShadowWithBudget(ctx, s.Store, "canary:"+c.ID, ownerID, "canary:"+c.ID, credit, s.SeedBudget, s.DailyBudgetCap, now)
+	if errors.Is(err, ledger.ErrBudgetExhausted) {
+		return false, true, nil
 	}
-
-	applied, err := ledger.ExecPayShadow(ctx, s.Store, "canary:"+c.ID, ownerID, "canary:"+c.ID, credit, now)
-	verificationBudgetMu.Unlock()
 	if err != nil {
 		return false, true, err
 	}

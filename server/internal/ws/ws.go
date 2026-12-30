@@ -87,6 +87,7 @@ type BenchmarkEvalInput struct {
 	FirstTokenElapsed     time.Duration
 	ReportedPeakVRAMBytes uint64
 	EstimatedPerSlotBytes uint64
+	SlotOutputs           []string
 }
 
 // BenchmarkEvalOutcome summarizes verified C6 benchmark evaluation results.

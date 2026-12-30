@@ -24,7 +24,8 @@
 	$effect(() => {
 		const path = page.url.pathname;
 		if (sessionStore.loaded && path.startsWith('/dashboard') && !sessionStore.session) {
-			void goto(`/login?next=${encodeURIComponent(path)}`);
+			const nextTarget = `${path}${page.url.search}`;
+			void goto(`/login?next=${encodeURIComponent(nextTarget)}`);
 		}
 	});
 

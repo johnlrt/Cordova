@@ -39,6 +39,14 @@ type Config struct {
 	AfterPartialRelayHook func(payoutID string, relayedIdx int) error
 	ReconcileInterval     time.Duration
 	Metrics               *observability.Metrics
+	Lease                 LeaseVerifier
+}
+
+func verifyPaymentsLease(ctx context.Context, lease LeaseVerifier) error {
+	if lease == nil {
+		return nil
+	}
+	return lease.Verify(ctx)
 }
 
 // AllocateDepositSubaddresses serializes C8 idempotent subaddress allocation for accounts without a DepositAddress.
@@ -359,11 +367,21 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 	for _, qp := range queuedPayouts {
 		reserveOpID := "payout:" + qp.ID + ":reserve"
 		held := frozenAccs[qp.AccountID]
+		holdReadErr := false
 		for _, nid := range accountNodeIDs[qp.AccountID] {
-			if h, err := store.GetHold(ctx, st, nid); err == nil && h != nil && h.Active {
+			h, hErr := store.GetHold(ctx, st, nid)
+			if hErr != nil {
+				log.Printf("worker: GetHold(%s) failed for queued payout %s: %v (skipping cycle)", nid, qp.ID, hErr)
+				holdReadErr = true
+				break
+			}
+			if h != nil && h.Active {
 				held = true
 				break
 			}
+		}
+		if holdReadErr {
+			continue
 		}
 		if held {
 			reserved, opErr := store.HasOperation(ctx, st, reserveOpID)
@@ -447,9 +465,16 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 
 	for _, e := range eligible {
 		// Verify zero active antifraud holds across any node owned by this operator (C8/B9).
+		// Fail closed on GetHold read errors (PAY-H1).
 		held := false
 		for _, nid := range accountNodeIDs[e.accountID] {
-			if h, err := store.GetHold(ctx, st, nid); err == nil && h != nil && h.Active {
+			h, hErr := store.GetHold(ctx, st, nid)
+			if hErr != nil {
+				log.Printf("worker: GetHold(%s) failed for account %s: %v (skipping payout)", nid, e.accountID, hErr)
+				held = true
+				break
+			}
+			if h != nil && h.Active {
 				held = true
 				break
 			}
@@ -579,6 +604,9 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 		})
 	}
 
+	if err := verifyPaymentsLease(ctx, cfg.Lease); err != nil {
+		return err
+	}
 	prep, err := rpc.PreparePayout(ctx, destinations)
 	if err != nil || prep == nil || len(prep.TxMetadataList) == 0 {
 		// PreparePayout runs with do_not_relay=true, so RPC failure/empty metadata has not broadcast on-chain.
@@ -674,7 +702,7 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 		}
 	}
 
-	return relayPreparedList(ctx, st, rpc, leadPID, prep.TxMetadataList, prep.TxHashList, cands, feePerCand, cfg.AfterPartialRelayHook, cfg.StrictC8)
+	return relayPreparedList(ctx, st, rpc, leadPID, prep.TxMetadataList, prep.TxHashList, cands, feePerCand, cfg.AfterPartialRelayHook, cfg.StrictC8, cfg.Lease)
 }
 
 type batchCand struct {
@@ -741,6 +769,7 @@ func relayPreparedList(
 	fees []types.Money,
 	partialHook func(payoutID string, relayedIdx int) error,
 	strict bool,
+	lease LeaseVerifier,
 ) error {
 	// Respect emergency circuit closure between prepare and relay (C8 / PLAN-back B9).
 	if ctrl, err := store.GetControl(ctx, st, "payouts"); err == nil && store.IsControlClosed(ctrl) {
@@ -786,6 +815,9 @@ func relayPreparedList(
 			}
 		}
 		if !alreadyRelayed {
+			if err := verifyPaymentsLease(ctx, lease); err != nil {
+				return err
+			}
 			txid, err := rpc.RelayTx(ctx, meta)
 			if err != nil {
 				// On ambiguous/lost relay reply, verify via GetTransferByTxID before deciding.
@@ -896,7 +928,7 @@ func resumePreparedPayouts(ctx context.Context, st store.Store, rpc wallet.RPCCl
 			}
 		}
 
-		if err := relayPreparedList(ctx, st, rpc, p.ID, plainList, p.TxIDs, cands, fees, nil, cfg.StrictC8); err != nil {
+		if err := relayPreparedList(ctx, st, rpc, p.ID, plainList, p.TxIDs, cands, fees, nil, cfg.StrictC8, cfg.Lease); err != nil {
 			return err
 		}
 	}
@@ -995,7 +1027,12 @@ func MaturePendingEarnings(st store.Store) {
 		if frozenAccounts[lot.OwnerAccountID] {
 			continue
 		}
-		if hold, err := store.GetHold(ctx, st, lot.NodeID); err == nil && hold != nil && hold.Active {
+		hold, err := store.GetHold(ctx, st, lot.NodeID)
+		if err != nil {
+			log.Printf("MaturePendingEarnings: GetHold(%s) failed for lot %s: %v (skipping)", lot.NodeID, lot.ID, err)
+			continue
+		}
+		if hold != nil && hold.Active {
 			continue
 		}
 		matOpID := "mature-lot:" + lot.ID
@@ -1162,7 +1199,10 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		gen := cursor.CreditGeneration[key] + 1
 		opID := fmt.Sprintf("deposit:%s:%d", key, gen)
 
-		applied, dErr := ledger.ExecDeposit(ctx, st, opID, accID, txid, delta, now)
+		if err := verifyPaymentsLease(ctx, cfg.Lease); err != nil {
+			return err
+		}
+		applied, dErr := ledger.ExecDepositWithCursor(ctx, st, opID, accID, txid, delta, now, addr, gen, observedHeight[key])
 		if dErr != nil {
 			return dErr
 		}
@@ -1170,9 +1210,6 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		cursor.CreditGeneration[key] = gen
 		if observedHeight[key] > 0 {
 			cursor.TxHeights[key] = observedHeight[key]
-		}
-		if err := store.SaveWalletCursor(ctx, st, cursor); err != nil {
-			return err
 		}
 		if applied {
 			_ = st.WithLock(func(tx *store.Tx) error {
@@ -1240,7 +1277,10 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		gen := cursor.CreditGeneration[key] + 1
 		opID := fmt.Sprintf("reorg:%s:%d", key, gen)
 
-		applied, deficit, rErr := ledger.ExecReorgReversal(ctx, st, opID, accID, txid, drop, now)
+		if err := verifyPaymentsLease(ctx, cfg.Lease); err != nil {
+			return err
+		}
+		applied, deficit, rErr := ledger.ExecReorgReversalWithCursor(ctx, st, opID, accID, txid, drop, now, addr, gen)
 		if rErr != nil {
 			if errors.Is(rErr, ledger.ErrInsufficientCashHot) {
 				_ = store.SetControl(ctx, st, "payouts", "closed:reorg_insufficient_cash_hot")
@@ -1253,9 +1293,6 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		}
 		cursor.CumulativeCredits[key] = obsAmt
 		cursor.CreditGeneration[key] = gen
-		if err := store.SaveWalletCursor(ctx, st, cursor); err != nil {
-			return err
-		}
 		if applied && deficit > 0 {
 			_ = store.SetControl(ctx, st, "payouts", "closed:reorg_deficit")
 		}
@@ -1286,6 +1323,9 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 	if fullRecheck && reorgDeferredErr == nil {
 		tCopy := now
 		cursor.LastFullRecheckAt = &tCopy
+	}
+	if err := verifyPaymentsLease(ctx, cfg.Lease); err != nil {
+		return err
 	}
 	if err := store.SaveWalletCursor(ctx, st, cursor); err != nil {
 		return err

@@ -538,3 +538,234 @@ func TestP16CanaryStrictTargetNoPayOnFailAndIntegerBudget(t *testing.T) {
 		t.Fatalf("expected exact integer budget %d, got %d", wantRem, rem)
 	}
 }
+
+func TestMeshH1BenchmarkOutputCoherence(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", CreatedAt: now}
+		tx.Nodes["n1"] = &store.NodeRecord{
+			ID: "n1", OwnerAccountID: "o1", Status: "online", CreatedAt: now,
+			Models: []types.NodeModel{{ModelID: "m1", State: "loaded", MaxSlots: 2}},
+		}
+		return nil
+	})
+	bt := antifraud.NewBenchmarkTracker(st, events.NewMemoryBus())
+	ch := antifraud.NewChallenge("n1", "m1", "v1", 1, []string{"l1"})
+	ctx := context.Background()
+
+	// Coherent sequence passes.
+	resOK, err := bt.RecordResultWithOutputs(ctx, ch, 1, 64, 2*time.Second, 200*time.Millisecond, 10_000_000_000, 2_500_000_000, []string{"1 2 3 4 5 6 7 8 9 10 11 12"})
+	if err != nil || !resOK.Passed {
+		t.Fatalf("expected coherent sequence to pass: %+v err=%v", resOK, err)
+	}
+	// Degenerate repetition fails.
+	resDeg, err := bt.RecordResultWithOutputs(ctx, ch, 1, 64, 2*time.Second, 200*time.Millisecond, 10_000_000_000, 2_500_000_000, []string{strings.Repeat("a", 40)})
+	if err != nil || resDeg.Passed || resDeg.FailureReason != "degenerate_output_repetition" {
+		t.Fatalf("expected degenerate_output_repetition, got %+v err=%v", resDeg, err)
+	}
+	// Constant numeric loop fails.
+	resNum, err := bt.RecordResultWithOutputs(ctx, ch, 1, 64, 2*time.Second, 200*time.Millisecond, 10_000_000_000, 2_500_000_000, []string{"1 1 1 1 1 1 1 1 1 1 1 1"})
+	if err != nil || resNum.Passed || resNum.FailureReason != "incoherent_numeric_sequence" {
+		t.Fatalf("expected incoherent_numeric_sequence, got %+v err=%v", resNum, err)
+	}
+}
+
+func TestMeshH2RepeatQuarantineHoldsNewLots(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+	bus := events.NoopBus{}
+
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", EarningsAvailablePiconero: 100_000, BalanceUpdatedAt: now}
+		tx.CashHot = 100_000
+		tx.Nodes["n1"] = &store.NodeRecord{ID: "n1", OwnerAccountID: "o1", Status: "online", CreatedAt: now}
+		tx.EarningLots["lot-1"] = &store.EarningLot{
+			ID: "lot-1", SettlementID: "s1", NodeID: "n1", OwnerAccountID: "o1",
+			AmountPiconero: 40_000, Status: "available", MaturesAt: now.Add(-time.Hour), CreatedAt: now.Add(-25 * time.Hour),
+		}
+		return nil
+	})
+
+	sum1, err := antifraud.QuarantineAndHoldNode(ctx, st, nil, nil, bus, "n1", "op-1", "reason-1", now)
+	if err != nil || sum1.MovedBackToPending != 40_000 {
+		t.Fatalf("first quarantine failed: sum=%+v err=%v", sum1, err)
+	}
+
+	// Second lot becomes available while the hold is still active; repeat quarantine MUST hold it too.
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.EarningLots["lot-2"] = &store.EarningLot{
+			ID: "lot-2", SettlementID: "s2", NodeID: "n1", OwnerAccountID: "o1",
+			AmountPiconero: 60_000, Status: "available", MaturesAt: now.Add(-time.Minute), CreatedAt: now.Add(-24 * time.Hour),
+		}
+		return nil
+	})
+
+	sum2, err := antifraud.QuarantineAndHoldNode(ctx, st, nil, nil, bus, "n1", "op-1", "reason-2", now.Add(time.Minute))
+	if err != nil || sum2.MovedBackToPending != 60_000 {
+		t.Fatalf("repeat quarantine must hold new lot-2 (60000), got sum=%+v err=%v", sum2, err)
+	}
+	bal, _ := ledger.GetBalance(ctx, st, "o1")
+	if bal.EarningsAvailablePiconero != "0" || bal.EarningsPendingPiconero != "100000" {
+		t.Fatalf("expected available=0 pending=100000 after repeat quarantine, got %+v", bal)
+	}
+}
+
+func TestMeshH4ShadowOutputValidationAndPlausibility(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+	authCfg, err := auth.NewConfigStrict("", "", "", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := tokenizer.DefaultCatalog()
+	bus := events.NewMemoryBus()
+	hub := ws.NewHub(st, authCfg, cat, bus)
+	rtr := router.New(st, hub)
+	wsSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+	defer wsSrv.Close()
+
+	rank := 50
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", BalanceUpdatedAt: now}
+		tx.Accounts["o2"] = &store.Account{ID: "o2", Username: "o2", BalanceUpdatedAt: now}
+		tx.Nodes["n1"] = &store.NodeRecord{
+			ID: "n1", OwnerAccountID: "o1", Status: "online", Rank: &rank, RankScore: 50, SecretVersion: 1,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, LastBenchmarkAt: &now, CreatedAt: now,
+		}
+		tx.Nodes["n2"] = &store.NodeRecord{
+			ID: "n2", OwnerAccountID: "o2", Status: "online", Rank: &rank, RankScore: 50, SecretVersion: 1,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, LastBenchmarkAt: &now, CreatedAt: now,
+		}
+		return nil
+	})
+	dialTestWSNode(t, wsSrv, authCfg, "n1", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+	dialTestWSNode(t, wsSrv, authCfg, "n2", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+
+	// Degenerate/empty/invalid UTF-8 shadow outputs MUST NOT trigger payment.
+	sampler := antifraud.NewShadowSampler(1.0)
+	for _, tc := range []struct {
+		name string
+		out  string
+	}{
+		{"empty", "   "},
+		{"invalid_utf8", string([]byte{0xff, 0xfe, 'a'})},
+		{"char_repeat", strings.Repeat("z", 40)},
+		{"word_repeat", strings.Repeat("ok ", 12)},
+	} {
+		so, err := sampler.Execute(ctx, st, rtr, cat[0], "req-bad-"+tc.name, "n1", "o1", "Valid primary response text.", 50,
+			func(_ context.Context, _, _ string) (string, int, time.Duration, bool, error) {
+				return tc.out, 20, time.Second, false, nil
+			})
+		if err != nil {
+			t.Fatalf("%s: unexpected err=%v", tc.name, err)
+		}
+		if so.PaidPiconero != 0 || !strings.HasPrefix(so.ShortfallReason, "invalid_shadow_output:") {
+			t.Fatalf("%s: expected unpaid invalid_shadow_output, got %+v", tc.name, so)
+		}
+	}
+
+	// Strengthened ComparePlausibility checks.
+	if plaus, susp := antifraud.ComparePlausibility("tiny", strings.Repeat("coherent substantive sentence ", 8), time.Second, false); plaus || !susp {
+		t.Fatalf("expected extreme truncation flagged, got plaus=%v susp=%v", plaus, susp)
+	}
+	longA := "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega"
+	longB := "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour"
+	if plaus, susp := antifraud.ComparePlausibility(longA, longB, time.Second, false); plaus || !susp {
+		t.Fatalf("expected zero token/bigram overlap on long outputs flagged, got plaus=%v susp=%v", plaus, susp)
+	}
+}
+
+func TestMeshH3PartialHoldClampsAndRollsBackExcessLots(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+	bus := events.NoopBus{}
+
+	// Owner has only 50_000 earnings_available, while two lots sum to 90_000 (lot-a=40_000, lot-b=50_000).
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", EarningsAvailablePiconero: 50_000, BalanceUpdatedAt: now}
+		tx.CashHot = 50_000
+		tx.Nodes["n1"] = &store.NodeRecord{ID: "n1", OwnerAccountID: "o1", Status: "online", CreatedAt: now}
+		tx.EarningLots["lot-a"] = &store.EarningLot{
+			ID: "lot-a", SettlementID: "s1", NodeID: "n1", OwnerAccountID: "o1",
+			AmountPiconero: 40_000, Status: "available", MaturesAt: now.Add(-time.Hour), CreatedAt: now.Add(-25 * time.Hour),
+		}
+		tx.EarningLots["lot-b"] = &store.EarningLot{
+			ID: "lot-b", SettlementID: "s2", NodeID: "n1", OwnerAccountID: "o1",
+			AmountPiconero: 50_000, Status: "available", MaturesAt: now.Add(-time.Hour), CreatedAt: now.Add(-25 * time.Hour),
+		}
+		return nil
+	})
+
+	sum, err := antifraud.QuarantineAndHoldNode(ctx, st, nil, nil, bus, "n1", "op-1", "partial-hold", now)
+	if err != nil {
+		t.Fatalf("QuarantineAndHoldNode: %v", err)
+	}
+	if sum.MovedBackToPending != 40_000 {
+		t.Fatalf("expected whole-lot clamp to 40000, got %d", sum.MovedBackToPending)
+	}
+	bal, _ := ledger.GetBalance(ctx, st, "o1")
+	if bal.EarningsAvailablePiconero != "10000" || bal.EarningsPendingPiconero != "40000" {
+		t.Fatalf("expected available=10000 pending=40000, got %+v", bal)
+	}
+	// lot-b (does not fit in remaining 10000) stays available; lot-a (40000 <= 50000) is held.
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if tx.EarningLots["lot-a"].Status != "held" {
+			t.Fatalf("expected lot-a held, got %q", tx.EarningLots["lot-a"].Status)
+		}
+		if tx.EarningLots["lot-b"].Status != "available" {
+			t.Fatalf("expected excess lot-b available, got %q", tx.EarningLots["lot-b"].Status)
+		}
+		return nil
+	})
+}
+
+func TestMeshH5ShadowAtomicBudgetEnforcement(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	st, _ := store.NewMemoryStore("", func() time.Time { return now })
+	ctx := context.Background()
+	authCfg, err := auth.NewConfigStrict("", "", "", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := tokenizer.DefaultCatalog()
+	bus := events.NewMemoryBus()
+	hub := ws.NewHub(st, authCfg, cat, bus)
+	rtr := router.New(st, hub)
+	wsSrv := httptest.NewServer(http.HandlerFunc(hub.ServeNodeWS))
+	defer wsSrv.Close()
+
+	rank := 50
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", BalanceUpdatedAt: now}
+		tx.Accounts["o2"] = &store.Account{ID: "o2", Username: "o2", BalanceUpdatedAt: now}
+		tx.Nodes["n1"] = &store.NodeRecord{
+			ID: "n1", OwnerAccountID: "o1", Status: "online", Rank: &rank, RankScore: 50, SecretVersion: 1,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, LastBenchmarkAt: &now, CreatedAt: now,
+		}
+		tx.Nodes["n2"] = &store.NodeRecord{
+			ID: "n2", OwnerAccountID: "o2", Status: "online", Rank: &rank, RankScore: 50, SecretVersion: 1,
+			Models: []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, LastBenchmarkAt: &now, CreatedAt: now,
+		}
+		// Seed budget almost exhausted so ExecPayShadowWithBudget rejects atomically.
+		tx.VerificationExpense = antifraud.DefaultSeedBudget
+		return nil
+	})
+	dialTestWSNode(t, wsSrv, authCfg, "n1", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+	dialTestWSNode(t, wsSrv, authCfg, "n2", []types.NodeModel{{ModelID: cat[0].ID, State: "loaded", MaxSlots: 2}}, now)
+
+	sampler := antifraud.NewShadowSampler(1.0)
+	so, err := sampler.Execute(ctx, st, rtr, cat[0], "req-budget-1", "n1", "o1", "Valid primary response text.", 50,
+		func(_ context.Context, _, _ string) (string, int, time.Duration, bool, error) {
+			return "Valid shadow response text.", 20, time.Second, false, nil
+		})
+	if err != nil {
+		t.Fatalf("unexpected err=%v", err)
+	}
+	if so.PaidPiconero != 0 || so.ShortfallReason != "budget_exhausted" || sampler.ShortfallBudget.Load() != 1 {
+		t.Fatalf("expected atomic budget_exhausted shortfall, got outcome=%+v shortfall=%d", so, sampler.ShortfallBudget.Load())
+	}
+}

@@ -418,6 +418,7 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 	legacySHA := auth.SHA256Hex(strings.TrimSpace(req.RecoveryCode))
 	now := s.Store.Now()
 	var accID, rawTok string
+	var revokedKeyIDs []string
 	var view types.SessionView
 	err = s.Store.WithLock(func(tx *store.Tx) error {
 		id, ok := tx.UsernameIndex[unameNorm]
@@ -440,7 +441,7 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 			return store.ErrNotFound
 		}
 		accID = id
-		// Consume recovery code, revoke all existing sessions, reset TOTP, lock payouts 24h
+		// Consume recovery code, revoke all existing sessions and API keys, reset TOTP, lock payouts 24h
 		acc.RecoveryCodeHashes = append(acc.RecoveryCodeHashes[:matchedIdx], acc.RecoveryCodeHashes[matchedIdx+1:]...)
 		acc.PasswordHash = pwHash
 		acc.TOTPEnabled = false
@@ -453,6 +454,14 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		for th, ses := range tx.Sessions {
 			if ses.AccountID == accID {
 				delete(tx.Sessions, th)
+			}
+		}
+		for kid, k := range tx.APIKeys {
+			if k != nil && k.AccountID == accID && k.RevokedAt == nil {
+				revokedAt := now
+				k.RevokedAt = &revokedAt
+				delete(tx.KeyHashIndex, k.VerifierHash)
+				revokedKeyIDs = append(revokedKeyIDs, kid)
 			}
 		}
 		var ses *store.Session
@@ -469,6 +478,9 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, r, contracts.ErrCodeUnauthenticated, "invalid username or recovery code", nil)
 		return
+	}
+	for _, kid := range revokedKeyIDs {
+		s.cancelKeyRequests(kid)
 	}
 	s.Hub.RevokeAccountSessions(accID)
 	s.setSessionCookie(w, r, rawTok)

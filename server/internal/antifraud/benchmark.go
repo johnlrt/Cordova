@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
@@ -100,7 +103,7 @@ func (b *BenchmarkTracker) EvaluateBenchmark(ctx context.Context, in ws.Benchmar
 		MaxTokens:           BenchmarkMaxTokens,
 		RequiredConcurrency: in.RequiredConcurrency,
 	}
-	res, err := b.RecordResult(ctx, ch, in.CompletedSlots, in.VerifiedOutputTokens, in.TotalElapsed, in.FirstTokenElapsed, in.ReportedPeakVRAMBytes, in.EstimatedPerSlotBytes)
+	res, err := b.RecordResultWithOutputs(ctx, ch, in.CompletedSlots, in.VerifiedOutputTokens, in.TotalElapsed, in.FirstTokenElapsed, in.ReportedPeakVRAMBytes, in.EstimatedPerSlotBytes, in.SlotOutputs)
 	if err != nil || res == nil {
 		return nil, err
 	}
@@ -114,6 +117,39 @@ func (b *BenchmarkTracker) EvaluateBenchmark(ctx context.Context, in ws.Benchmar
 	}, nil
 }
 
+func verifyBenchmarkOutputCoherence(slotOutputs []string) (bool, string) {
+	for _, raw := range slotOutputs {
+		if !utf8.ValidString(raw) {
+			return false, "invalid_utf8_output"
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return false, "empty_benchmark_output"
+		}
+		toks := strings.Fields(trimmed)
+		var nums []int
+		for _, tok := range toks {
+			clean := strings.Trim(tok, ",.;:()[]{}")
+			if n, err := strconv.Atoi(clean); err == nil {
+				nums = append(nums, n)
+			}
+		}
+		if len(nums) >= 8 {
+			uniq := make(map[int]struct{}, len(nums))
+			for _, n := range nums {
+				uniq[n] = struct{}{}
+			}
+			if len(uniq) <= 2 {
+				return false, "incoherent_numeric_sequence"
+			}
+		}
+		if isDegenerateRepetition(trimmed) {
+			return false, "degenerate_output_repetition"
+		}
+	}
+	return true, ""
+}
+
 func (b *BenchmarkTracker) RecordResult(
 	ctx context.Context,
 	ch BenchmarkChallenge,
@@ -123,6 +159,20 @@ func (b *BenchmarkTracker) RecordResult(
 	firstTokenElapsed time.Duration,
 	reportedPeakVRAM uint64,
 	estimatedPerSlotBytes uint64,
+) (*BenchmarkOutcome, error) {
+	return b.RecordResultWithOutputs(ctx, ch, completedSlots, verifiedOutputTokens, totalElapsed, firstTokenElapsed, reportedPeakVRAM, estimatedPerSlotBytes, nil)
+}
+
+func (b *BenchmarkTracker) RecordResultWithOutputs(
+	ctx context.Context,
+	ch BenchmarkChallenge,
+	completedSlots int,
+	verifiedOutputTokens int,
+	totalElapsed time.Duration,
+	firstTokenElapsed time.Duration,
+	reportedPeakVRAM uint64,
+	estimatedPerSlotBytes uint64,
+	slotOutputs []string,
 ) (*BenchmarkOutcome, error) {
 	now := time.Now().UTC()
 	if b.st != nil {
@@ -155,6 +205,10 @@ func (b *BenchmarkTracker) RecordResult(
 		failReason = "throughput_below_2_tps"
 	} else if firstTokenElapsed > MaxVerifiedFirstTok {
 		failReason = "first_token_latency_exceeded_30s"
+	} else if len(slotOutputs) > 0 {
+		if ok, reason := verifyBenchmarkOutputCoherence(slotOutputs); !ok {
+			failReason = reason
+		}
 	}
 
 	key := ch.NodeID + ":" + ch.ModelID

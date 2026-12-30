@@ -2,11 +2,37 @@
 set -euo pipefail
 
 # Verify downloaded Cordova node release bundle against signed checksums (fail-closed).
-# Usage: verify-artifact.sh <release-dir> <archive-file> [release-pubkey-pem]
+# Usage: verify-artifact.sh [--allow-no-tlog] <release-dir> <archive-file> [release-pubkey-pem]
 
-REL_DIR="${1:?usage: verify-artifact.sh <release-dir> <archive-file> [release-pubkey-pem]}"
-ARCHIVE="${2:?usage: verify-artifact.sh <release-dir> <archive-file> [release-pubkey-pem]}"
-PUBKEY_ARG="${3:-}"
+ALLOW_NO_TLOG=0
+POSITIONAL=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --allow-no-tlog)
+      ALLOW_NO_TLOG=1
+      shift
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        POSITIONAL+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "FAIL: unknown flag: $1" >&2
+      exit 2
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+REL_DIR="${POSITIONAL[0]:?usage: verify-artifact.sh [--allow-no-tlog] <release-dir> <archive-file> [release-pubkey-pem]}"
+ARCHIVE="${POSITIONAL[1]:?usage: verify-artifact.sh [--allow-no-tlog] <release-dir> <archive-file> [release-pubkey-pem]}"
+PUBKEY_ARG="${POSITIONAL[2]:-}"
 CHECKSUMS="$REL_DIR/SHA256SUMS"
 SIG_FILE="$REL_DIR/SHA256SUMS.sig"
 TARGET_NAME="$(basename "$ARCHIVE")"
@@ -33,8 +59,11 @@ BUNDLE_FILE="$REL_DIR/SHA256SUMS.bundle"
 if [ -n "${COSIGN_PUBKEY:-}" ] && command -v cosign >/dev/null 2>&1; then
   if [ -f "$BUNDLE_FILE" ]; then
     cosign verify-blob --key "$COSIGN_PUBKEY" --bundle "$BUNDLE_FILE" "$CHECKSUMS" >/dev/null
-  else
+  elif [ "$ALLOW_NO_TLOG" -eq 1 ]; then
     cosign verify-blob --key "$COSIGN_PUBKEY" --insecure-ignore-tlog --signature "$SIG_FILE" "$CHECKSUMS" >/dev/null
+  else
+    echo "FAIL: missing required transparency-log bundle $BUNDLE_FILE (pass --allow-no-tlog to explicitly skip tlog verification)" >&2
+    exit 1
   fi
 elif [ -n "$PUBKEY_PEM" ] && [ -f "$PUBKEY_PEM" ] && command -v openssl >/dev/null 2>&1; then
   if openssl pkey -pubin -in "$PUBKEY_PEM" -text -noout 2>/dev/null | grep -qi 'ed25519'; then

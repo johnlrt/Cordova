@@ -127,7 +127,19 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 		emptySnap := captureSnapshot(newEmptyTx())
 		targetSnap := captureSnapshot(&legacyTx)
 
-		if _, err := conn.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		// Compute expected counts per account-ledger list before migrating.
+		expectedAcctLedger := make(map[string]int64)
+		for _, row := range legacyTx.AccountLedger {
+			expectedAcctLedger[row.AccountID]++
+		}
+
+		const genesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
+		lastHash := ""
+		if len(legacyTx.Ledger) > 0 {
+			lastHash = legacyTx.Ledger[len(legacyTx.Ledger)-1].EntryHash
+		}
+
+		if _, err := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			r.diffPersistTx(ctx, pipe, emptySnap, &legacyTx, targetSnap)
 			// Migrate DailySpentPiconero counters to Redis spend:<account>:<date> and key-spend:<key>:<date>.
 			for accID, acc := range legacyTx.Accounts {
@@ -157,8 +169,6 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 				pipe.SetNX(ctx, r.k("control:"+dom), v, 0)
 			}
 			// Preserve full legacy ledger, account ledger rows, operation tombstones, terminal markers, and wallet cursor (LOG-H5).
-			const genesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
-			lastHash := ""
 			if existingLedgerLen == 0 {
 				for _, entry := range legacyTx.Ledger {
 					prev := entry.PreviousHash
@@ -192,7 +202,6 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 						Stream: r.k("ledger"),
 						Values: vals,
 					})
-					lastHash = entry.EntryHash
 				}
 			}
 			if lastHash != "" {
@@ -235,6 +244,20 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 				}
 				pipe.SetNX(ctx, r.k("wallet-cursor"), string(wb), 0)
 			}
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		if err := r.waitAOFOnConn(ctx, conn); err != nil {
+			return false, err
+		}
+
+		// Verify migrated record counts and ledger-head match completely BEFORE deleting legacyKey (PAY-H5).
+		if err := r.verifyLegacyMigration(ctx, conn, &legacyTx, lastHash, expectedAcctLedger); err != nil {
+			return false, fmt.Errorf("migration verification failed (legacy key %s preserved): %w", legacyKey, err)
+		}
+
+		if _, err := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.Set(ctx, r.k("schema_version"), strconv.Itoa(SchemaVersion), 0)
 			pipe.Del(ctx, legacyKey)
 			return nil
@@ -248,7 +271,7 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 	}
 
 	// Fresh initialization
-	if _, err := conn.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+	if _, err := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.SetNX(ctx, r.k("control:billing"), "open", 0)
 		pipe.SetNX(ctx, r.k("control:payouts"), "open", 0)
 		pipe.SetNX(ctx, r.k("control:inference"), "open", 0)
@@ -263,4 +286,76 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 		return false, err
 	}
 	return true, nil
+}
+
+func (r *RedisStore) verifyLegacyMigration(ctx context.Context, conn *redis.Conn, legacyTx *Tx, expectedHead string, expectedAcctLedger map[string]int64) error {
+	var (
+		ledgerLenCmd *redis.IntCmd
+		headCmd      *redis.StringCmd
+		accCntCmd    *redis.IntCmd
+		nodeCntCmd   *redis.IntCmd
+		keyCntCmd    *redis.IntCmd
+		lotCntCmd    *redis.IntCmd
+		holdCntCmd   *redis.IntCmd
+		depCntCmd    *redis.IntCmd
+		payCntCmd    *redis.IntCmd
+		reqCntCmd    *redis.IntCmd
+		acctLedCmds  = make(map[string]*redis.IntCmd, len(expectedAcctLedger))
+	)
+	if _, err := conn.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		ledgerLenCmd = pipe.XLen(ctx, r.k("ledger"))
+		headCmd = pipe.Get(ctx, r.k("ledger-head"))
+		accCntCmd = pipe.SCard(ctx, r.k("accounts:idx"))
+		nodeCntCmd = pipe.SCard(ctx, r.k("nodes:idx"))
+		keyCntCmd = pipe.SCard(ctx, r.k("keys:idx"))
+		lotCntCmd = pipe.SCard(ctx, r.k("earning-lots:idx"))
+		holdCntCmd = pipe.SCard(ctx, r.k("holds:idx"))
+		depCntCmd = pipe.LLen(ctx, r.k("deposits:idx"))
+		payCntCmd = pipe.LLen(ctx, r.k("payouts:idx"))
+		reqCntCmd = pipe.LLen(ctx, r.k("requests:idx"))
+		for accID := range expectedAcctLedger {
+			acctLedCmds[accID] = pipe.LLen(ctx, r.k("account-ledger:"+accID))
+		}
+		return nil
+	}); err != nil && !errors.Is(err, redis.Nil) {
+		return err
+	}
+
+	if expectedLen := int64(len(legacyTx.Ledger)); expectedLen > 0 && ledgerLenCmd.Val() != expectedLen {
+		return fmt.Errorf("ledger count mismatch: got %d want %d", ledgerLenCmd.Val(), expectedLen)
+	}
+	if expectedHead != "" {
+		gotHead, hErr := headCmd.Result()
+		if hErr != nil {
+			return fmt.Errorf("read ledger-head: %w", hErr)
+		}
+		if gotHead != expectedHead {
+			return fmt.Errorf("ledger-head mismatch: got %q want %q", gotHead, expectedHead)
+		}
+	}
+	checks := []struct {
+		name string
+		got  int64
+		want int64
+	}{
+		{"accounts", accCntCmd.Val(), int64(len(legacyTx.Accounts))},
+		{"nodes", nodeCntCmd.Val(), int64(len(legacyTx.Nodes))},
+		{"api_keys", keyCntCmd.Val(), int64(len(legacyTx.APIKeys))},
+		{"earning_lots", lotCntCmd.Val(), int64(len(legacyTx.EarningLots))},
+		{"holds", holdCntCmd.Val(), int64(len(legacyTx.Holds))},
+		{"deposits", depCntCmd.Val(), int64(len(legacyTx.Deposits))},
+		{"payouts", payCntCmd.Val(), int64(len(legacyTx.Payouts))},
+		{"requests", reqCntCmd.Val(), int64(len(legacyTx.Usage))},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			return fmt.Errorf("%s count mismatch: got %d want %d", c.name, c.got, c.want)
+		}
+	}
+	for accID, want := range expectedAcctLedger {
+		if got := acctLedCmds[accID].Val(); got != want {
+			return fmt.Errorf("account-ledger:%s count mismatch: got %d want %d", accID, got, want)
+		}
+	}
+	return nil
 }

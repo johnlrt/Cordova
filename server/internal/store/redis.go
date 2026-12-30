@@ -297,9 +297,10 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 	}
 	for k, v := range reqActiveCmd.Val() {
 		var ar ActiveRequest
-		if json.Unmarshal([]byte(v), &ar) == nil {
-			t.ActiveRequests[k] = &ar
+		if uErr := json.Unmarshal([]byte(v), &ar); uErr != nil {
+			return nil, fmt.Errorf("loadTx decode active request %s: %w", k, uErr)
 		}
+		t.ActiveRequests[k] = &ar
 	}
 	for k, v := range resRevCmd.Val() {
 		if rv, perr := strconv.ParseInt(v, 10, 64); perr == nil {
@@ -355,107 +356,137 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		target func(idx int, raw string)
 	}
 	var allKeys []string
-	var mgetHandlers []func(raw string)
+	var mgetHandlers []func(raw string) error
 
-	appendKeys := func(ids []string, prefix string, fn func(id, raw string)) {
+	appendKeys := func(ids []string, prefix string, fn func(id, raw string) error) {
 		for _, id := range ids {
 			idCopy := id
 			allKeys = append(allKeys, r.k(prefix+idCopy))
-			mgetHandlers = append(mgetHandlers, func(raw string) {
-				fn(idCopy, raw)
+			mgetHandlers = append(mgetHandlers, func(raw string) error {
+				return fn(idCopy, raw)
 			})
 		}
 	}
 
-	appendKeys(accIDs, "account:", func(id, raw string) {
+	appendKeys(accIDs, "account:", func(id, raw string) error {
 		var a Account
-		if json.Unmarshal([]byte(raw), &a) == nil {
-			t.Accounts[id] = &a
+		if err := json.Unmarshal([]byte(raw), &a); err != nil {
+			return fmt.Errorf("loadTx decode account %s: %w", id, err)
 		}
+		t.Accounts[id] = &a
+		return nil
 	})
-	appendKeys(sessIDs, "session:", func(id, raw string) {
+	appendKeys(sessIDs, "session:", func(id, raw string) error {
 		var s Session
-		if json.Unmarshal([]byte(raw), &s) == nil {
-			t.Sessions[id] = &s
+		if err := json.Unmarshal([]byte(raw), &s); err != nil {
+			return fmt.Errorf("loadTx decode session %s: %w", id, err)
 		}
+		t.Sessions[id] = &s
+		return nil
 	})
-	appendKeys(stepupIDs, "stepup:", func(id, raw string) {
+	appendKeys(stepupIDs, "stepup:", func(id, raw string) error {
 		var st StepUpToken
-		if json.Unmarshal([]byte(raw), &st) == nil {
-			t.StepUpTokens[id] = &st
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			return fmt.Errorf("loadTx decode stepup %s: %w", id, err)
 		}
+		t.StepUpTokens[id] = &st
+		return nil
 	})
-	appendKeys(ticketIDs, "live-ticket:", func(id, raw string) {
+	appendKeys(ticketIDs, "live-ticket:", func(id, raw string) error {
 		var lt LiveTicket
-		if json.Unmarshal([]byte(raw), &lt) == nil {
-			t.LiveTickets[id] = &lt
+		if err := json.Unmarshal([]byte(raw), &lt); err != nil {
+			return fmt.Errorf("loadTx decode live-ticket %s: %w", id, err)
 		}
+		t.LiveTickets[id] = &lt
+		return nil
 	})
-	appendKeys(keyIDs, "key:", func(id, raw string) {
+	appendKeys(keyIDs, "key:", func(id, raw string) error {
 		var ak APIKeyRecord
-		if json.Unmarshal([]byte(raw), &ak) == nil {
-			t.APIKeys[id] = &ak
+		if err := json.Unmarshal([]byte(raw), &ak); err != nil {
+			return fmt.Errorf("loadTx decode key %s: %w", id, err)
 		}
+		t.APIKeys[id] = &ak
+		return nil
 	})
-	appendKeys(enrIDs, "enrollment:", func(id, raw string) {
+	appendKeys(enrIDs, "enrollment:", func(id, raw string) error {
 		var en Enrollment
-		if json.Unmarshal([]byte(raw), &en) == nil {
-			t.Enrollments[id] = &en
+		if err := json.Unmarshal([]byte(raw), &en); err != nil {
+			return fmt.Errorf("loadTx decode enrollment %s: %w", id, err)
 		}
+		t.Enrollments[id] = &en
+		return nil
 	})
-	appendKeys(nodeIDs, "node:", func(id, raw string) {
+	appendKeys(nodeIDs, "node:", func(id, raw string) error {
 		var nr NodeRecord
-		if json.Unmarshal([]byte(raw), &nr) == nil {
-			t.Nodes[id] = &nr
+		if err := json.Unmarshal([]byte(raw), &nr); err != nil {
+			return fmt.Errorf("loadTx decode node %s: %w", id, err)
 		}
+		t.Nodes[id] = &nr
+		return nil
 	})
-	appendKeys(holdIDs, "hold:", func(id, raw string) {
+	appendKeys(holdIDs, "hold:", func(id, raw string) error {
 		var hr HoldRecord
-		if json.Unmarshal([]byte(raw), &hr) == nil {
-			t.Holds[id] = &hr
+		if err := json.Unmarshal([]byte(raw), &hr); err != nil {
+			return fmt.Errorf("loadTx decode hold %s: %w", id, err)
 		}
+		t.Holds[id] = &hr
+		return nil
 	})
-	appendKeys(nonceIDs, "nonce:", func(id, raw string) {
+	appendKeys(nonceIDs, "nonce:", func(id, raw string) error {
 		var nc NodeChallenge
-		if json.Unmarshal([]byte(raw), &nc) == nil {
-			t.NodeChallenges[id] = &nc
+		if err := json.Unmarshal([]byte(raw), &nc); err != nil {
+			return fmt.Errorf("loadTx decode nonce %s: %w", id, err)
 		}
+		t.NodeChallenges[id] = &nc
+		return nil
 	})
-	appendKeys(reqIDs, "request:", func(_, raw string) {
+	appendKeys(reqIDs, "request:", func(id, raw string) error {
 		var ur UsageRecord
-		if json.Unmarshal([]byte(raw), &ur) == nil {
-			t.Usage = append(t.Usage, ur)
+		if err := json.Unmarshal([]byte(raw), &ur); err != nil {
+			return fmt.Errorf("loadTx decode request %s: %w", id, err)
 		}
+		t.Usage = append(t.Usage, ur)
+		return nil
 	})
-	appendKeys(idemIDs, "idem:", func(id, raw string) {
+	appendKeys(idemIDs, "idem:", func(id, raw string) error {
 		var ir IdempotencyRecord
-		if json.Unmarshal([]byte(raw), &ir) == nil {
-			t.Idempotency[id] = &ir
+		if err := json.Unmarshal([]byte(raw), &ir); err != nil {
+			return fmt.Errorf("loadTx decode idem %s: %w", id, err)
 		}
+		t.Idempotency[id] = &ir
+		return nil
 	})
-	appendKeys(depIDs, "deposit:", func(_, raw string) {
+	appendKeys(depIDs, "deposit:", func(id, raw string) error {
 		var dr DepositRecord
-		if json.Unmarshal([]byte(raw), &dr) == nil {
-			t.Deposits = append(t.Deposits, dr)
+		if err := json.Unmarshal([]byte(raw), &dr); err != nil {
+			return fmt.Errorf("loadTx decode deposit %s: %w", id, err)
 		}
+		t.Deposits = append(t.Deposits, dr)
+		return nil
 	})
-	appendKeys(payIDs, "payout:", func(_, raw string) {
+	appendKeys(payIDs, "payout:", func(id, raw string) error {
 		var pr PayoutRecord
-		if json.Unmarshal([]byte(raw), &pr) == nil {
-			t.Payouts = append(t.Payouts, pr)
+		if err := json.Unmarshal([]byte(raw), &pr); err != nil {
+			return fmt.Errorf("loadTx decode payout %s: %w", id, err)
 		}
+		t.Payouts = append(t.Payouts, pr)
+		return nil
 	})
-	appendKeys(lotIDs, "earning-lot:", func(id, raw string) {
+	appendKeys(lotIDs, "earning-lot:", func(id, raw string) error {
 		var el EarningLot
-		if json.Unmarshal([]byte(raw), &el) == nil {
-			t.EarningLots[id] = &el
+		if err := json.Unmarshal([]byte(raw), &el); err != nil {
+			return fmt.Errorf("loadTx decode earning-lot %s: %w", id, err)
 		}
+		t.EarningLots[id] = &el
+		return nil
 	})
-	appendKeys(liveIDs, "live-cache:", func(id, raw string) {
+	appendKeys(liveIDs, "live-cache:", func(id, raw string) error {
 		var evs []LiveEvent
-		if json.Unmarshal([]byte(raw), &evs) == nil {
-			t.LiveEvents[id] = evs
+		if err := json.Unmarshal([]byte(raw), &evs); err != nil {
+			return fmt.Errorf("loadTx decode live-cache %s: %w", id, err)
 		}
+		t.LiveEvents[id] = evs
+		return nil
 	})
 	_ = entityLoad{}
 
@@ -481,7 +512,9 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 					continue
 				}
 				if s, ok := v.(string); ok && s != "" {
-					mgetHandlers[i](s)
+					if hErr := mgetHandlers[i](s); hErr != nil {
+						return nil, hErr
+					}
 				}
 			}
 		}

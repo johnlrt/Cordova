@@ -557,6 +557,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			shadowCloseOnce = sync.Once{}
 		}
 		finalText.Reset()
+		totalRunes := 0
 		finishReason = "stop"
 		var firstTokenMS *int64
 
@@ -594,30 +595,34 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			})
 			reserveApplied, rErr := ledger.ExecReserveWithPrice(reqCtx, s.Store, reserveOp, key.AccountID, key.ID, requestID, attemptID, model.PriceVersion, reservation, reserveNow)
 			if rErr != nil {
-				_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
 				if errors.Is(rErr, ledger.ErrAccountFrozen) {
+					_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
 					writeErr(w, r, contracts.ErrCodeForbidden, "account is frozen", nil)
 					log.Printf("inference failed: request_id=%s model=%s code=forbidden msg=account_frozen", requestID, model.ID)
 					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 					return
 				}
 				if errors.Is(rErr, ledger.ErrInsufficientFunds) {
+					_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
 					writeErr(w, r, contracts.ErrCodeInsufficientFunds, "insufficient available balance", nil)
 					log.Printf("inference failed: request_id=%s model=%s code=insufficient_funds msg=insufficient_balance", requestID, model.ID)
 					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 					return
 				}
 				if errors.Is(rErr, ledger.ErrSpendCapExceeded) {
+					_ = store.ClearActiveRequest(context.Background(), s.Store, requestID)
 					writeErr(w, r, contracts.ErrCodeSpendCapExceeded, "daily spend cap exceeded", nil)
 					log.Printf("inference failed: request_id=%s model=%s code=spend_cap_exceeded msg=spend_cap_exceeded", requestID, model.ID)
 					s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
 					return
 				}
+				// Ambiguous/indeterminate reserve failure: retain ActiveRequest for recovery.
 				releaseIdem = true
+				_ = ensureUsageRecorded()
+				s.markUsageTerminal(requestID, "recovering", 0, 0, startTime)
 				w.Header().Set("Retry-After", "5")
 				writeErr(w, r, contracts.ErrCodeStorageUnavailable, "reservation failed", nil)
-				log.Printf("inference failed: request_id=%s model=%s code=storage_unavailable msg=reservation_failed", requestID, model.ID)
-				s.markUsageTerminal(requestID, "refunded", 0, 0, startTime)
+				log.Printf("inference failed: request_id=%s model=%s code=storage_unavailable msg=reservation_failed_recovering err=%v", requestID, model.ID, rErr)
 				return
 			}
 			if !reserveApplied {
@@ -904,8 +909,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 						}
 						break loop
 					}
-					candidateText := finalText.String() + ev.Text
-					if len(candidateText) > contracts.MaxBodyBytes {
+					if finalText.Len()+len(ev.Text) > contracts.MaxBodyBytes {
 						cancelNode("limit_exceeded")
 						lastErrCode = contracts.ErrCodeNodeFailed
 						lastErrMsg = "node exceeded output byte limit"
@@ -914,9 +918,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 						}
 						break loop
 					}
+					nextRunes := totalRunes + utf8.RuneCountInString(ev.Text)
 					estTok := 0
-					if candidateText != "" {
-						estTok = (utf8.RuneCountInString(candidateText) + 3) / 4
+					if nextRunes > 0 {
+						estTok = (nextRunes + 3) / 4
 						if estTok < 1 {
 							estTok = 1
 						}
@@ -932,6 +937,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 
 					finalText.WriteString(ev.Text)
+					totalRunes = nextRunes
 					if stream {
 						if !headersSent {
 							w.Header().Set("Content-Type", "text/event-stream")
@@ -1280,6 +1286,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		countDeliveredOutputTokens := func() int {
+			outTok, tokErr := s.Tok.CountOutput(model.ID, finalText.String())
+			if tokErr != nil || outTok < 0 {
+				estTok, _ := (tokenizer.SimpleEstimator{}).CountOutput(model.ID, finalText.String())
+				if estTok < 1 {
+					estTok = 1
+				}
+				outTok = estTok
+				log.Printf("mid-SSE tokenizer error; using conservative estimate: request_id=%s model=%s est_tokens=%d err=%v", requestID, model.ID, outTok, tokErr)
+			}
+			if outTok > maxTok {
+				outTok = maxTok
+			}
+			return outTok
+		}
+
 		if clientCancelled || keyRevoked || requestTimedOut {
 			releaseLease()
 			usageStatus := "cancelled"
@@ -1291,19 +1313,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			outTok := 0
 			// A10 / C5: only completion output already delivered over an active SSE response is billable.
 			if stream && headersSent && finalText.Len() > 0 {
-				var tokErr error
-				outTok, tokErr = s.Tok.CountOutput(model.ID, finalText.String())
-				if tokErr != nil || outTok < 0 {
-					estTok, _ := (tokenizer.SimpleEstimator{}).CountOutput(model.ID, finalText.String())
-					if estTok < 1 {
-						estTok = 1
-					}
-					outTok = estTok
-					log.Printf("mid-SSE tokenizer error on cancel/timeout/revoke; using conservative estimate: request_id=%s model=%s est_tokens=%d err=%v", requestID, model.ID, outTok, tokErr)
-				}
-				if outTok > maxTok {
-					outTok = maxTok
-				}
+				outTok = countDeliveredOutputTokens()
 			}
 			var actualCost types.Money
 			termNow := s.Store.Now()
@@ -1426,6 +1436,84 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		releaseLease()
 		if s.Limits != nil && !tokenizerFailed && !clientCancelled {
 			s.Limits.RecordInferenceFailure(context.Background(), key.ID, key.AccountID)
+		}
+		// EDGE-H1: For partial SSE streams interrupted by node fault (error, evCh close, idleTimer,
+		// delta_too_large, limit_exceeded), charge the user for actually delivered tokens with
+		// ownerCredit=0 (forfeited because node is at fault) instead of issuing a full refund.
+		if stream && headersSent && finalText.Len() > 0 {
+			outTok := countDeliveredOutputTokens()
+			termNow := s.Store.Now()
+			elapsedMS := time.Since(startTime).Milliseconds()
+			var actualCost types.Money
+			usageStatus := "refunded"
+			if billable && outTok > 0 {
+				finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var calcErr error
+				actualCost, _, _, calcErr = ledger.ComputeSettlement(inputTokens, outTok, inRate, outRate, 0)
+				if calcErr != nil || actualCost > reservation {
+					actualCost = 0
+					_, rErr := ledger.ExecRefundWithPrice(finCtx, s.Store, fmt.Sprintf("refund:%s:%d", requestID, attemptNum), key.AccountID, key.ID, spendDay, requestID, attemptID, model.PriceVersion, reservation, termNow)
+					finCancel()
+					if rErr != nil && !errors.Is(rErr, ledger.ErrAlreadyTerminal) {
+						s.markUsageTerminal(requestID, "recovering", outTok, 0, startTime)
+						_ = writeSSEError(w, requestID, contracts.ErrCodeStorageUnavailable, "storage unavailable")
+						if flusher != nil {
+							flusher.Flush()
+						}
+						return
+					}
+					s.markUsageTerminal(requestID, "refunded", outTok, 0, startTime)
+				} else {
+					const forfeitOwnerCredit types.Money = 0
+					_, settleErr := ledger.ExecSettleWithPrice(finCtx, s.Store, "settle:"+requestID, key.AccountID, ownerAccountID, key.ID, spendDay, requestID, attemptID, model.PriceVersion, reservation, actualCost, forfeitOwnerCredit, termNow)
+					finCancel()
+					if settleErr != nil {
+						s.markUsageTerminal(requestID, "recovering", outTok, actualCost, startTime)
+						usageStatus = "recovering"
+					} else {
+						usageStatus = "settled"
+						s.markUsageTerminal(requestID, usageStatus, outTok, actualCost, startTime)
+					}
+				}
+			} else {
+				s.markUsageTerminal(requestID, usageStatus, outTok, 0, startTime)
+			}
+			var bus events.Bus
+			if s.Hub != nil {
+				bus = s.Hub.Bus()
+			}
+			reqCopy := requestID
+			_ = events.AppendOutbox(context.Background(), s.Store, bus, events.StreamOutboxUsage, events.TopicAccountUsage, key.AccountID, events.EventEnvelope{
+				V:          1,
+				EventID:    uuid.NewString(),
+				EventType:  "request.updated",
+				OccurredAt: termNow.UTC().Format(time.RFC3339Nano),
+				ObservedAt: termNow.UTC().Format(time.RFC3339Nano),
+				RequestID:  &reqCopy,
+				Payload: map[string]any{
+					"account_id":       key.AccountID,
+					"model_id":         model.ID,
+					"status":           usageStatus,
+					"input_tokens":     inputTokens,
+					"output_tokens":    outTok,
+					"charged_piconero": actualCost.String(),
+					"latency_ms":       elapsedMS,
+					"revision":         1,
+				},
+			})
+			if s.Hub != nil {
+				s.Hub.NotifyAccount(key.AccountID, "usage", requestID)
+				if billable && actualCost > 0 && usageStatus == "settled" {
+					_ = store.EmitLiveEvent(context.Background(), s.Store, key.AccountID, "billing", key.AccountID)
+					s.Hub.NotifyAccount(key.AccountID, "billing", key.AccountID)
+				}
+			}
+			log.Printf("inference failed after partial SSE delivery: request_id=%s model=%s code=%s out_tokens=%d charged=%s owner_credit=0", requestID, model.ID, lastErrCode, outTok, actualCost.String())
+			_ = writeSSEError(w, requestID, lastErrCode, lastErrMsg)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
 		}
 		// Refund failed attempt
 		if billable {

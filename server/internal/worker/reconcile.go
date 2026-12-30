@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -32,7 +33,10 @@ var (
 	ErrMissingMetadataEncryption = errors.New("payout metadata encryption key required")
 )
 
-const DefaultMaxColdAttestationAge = 24 * time.Hour
+const (
+	DefaultMaxColdAttestationAge = 24 * time.Hour
+	DefaultMaxInFlightBlocks     = uint64(120)
+)
 
 // ColdAttestation records an operator-signed offline treasury attestation (C8).
 type ColdAttestation struct {
@@ -177,6 +181,7 @@ type ReconcileConfig struct {
 	NextBatchPiconero          types.Money
 	EstimatedFeePiconero       types.Money
 	MaxAttestationAge          time.Duration
+	MaxInFlightBlocks          uint64
 	RequireColdAttestation     bool
 }
 
@@ -186,6 +191,7 @@ type ReconcileReport struct {
 	WalletUnlockedPiconero types.Money `json:"wallet_unlocked_piconero"`
 	LedgerCashHotPiconero  types.Money `json:"ledger_cash_hot_piconero"`
 	LedgerCashColdPiconero types.Money `json:"ledger_cash_cold_piconero"`
+	UnattributedPiconero   types.Money `json:"unattributed_piconero,omitempty"`
 	DiffPiconero           int64       `json:"diff_piconero"`
 	FailureReason          string      `json:"failure_reason,omitempty"`
 	CheckedAt              time.Time   `json:"checked_at"`
@@ -287,6 +293,23 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 			rep.FailureReason = "wallet_cursor_read_error"
 			return rep, fmt.Errorf("reconcile get_wallet_cursor: %w", cErr)
 		}
+		knownAddrs := make(map[string]bool)
+		if rErr := st.WithReadLock(func(tx *store.Tx) error {
+			for _, acc := range tx.Accounts {
+				if acc != nil && acc.DepositAddress != "" {
+					knownAddrs[acc.DepositAddress] = true
+				}
+			}
+			return nil
+		}); rErr != nil {
+			rep.FailureReason = "accounts_read_error"
+			return rep, fmt.Errorf("reconcile load accounts: %w", rErr)
+		}
+		maxInFlightBlocks := cfg.MaxInFlightBlocks
+		if maxInFlightBlocks == 0 {
+			maxInFlightBlocks = DefaultMaxInFlightBlocks
+		}
+		var unattributed types.Money
 		obsByKey := make(map[string]types.Money)
 		for _, in := range tr.In {
 			if in.DoubleSpend || in.Amount == 0 {
@@ -296,6 +319,21 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 				rep.FailureReason = "uncredited_inflight_overflow"
 				return rep, ledger.ErrOverflow
 			}
+			if !knownAddrs[in.Address] {
+				uSum, uErr := addMoneyChecked(unattributed, types.Money(in.Amount))
+				if uErr != nil {
+					rep.FailureReason = "unattributed_overflow"
+					return rep, uErr
+				}
+				unattributed = uSum
+				continue
+			}
+			// Bound the age of uncredited inFlight entries (PAY-H3).
+			if in.Confirmations > maxInFlightBlocks ||
+				(cur.LastHeight > 0 && in.Height > 0 && cur.LastHeight > in.Height && cur.LastHeight-in.Height > maxInFlightBlocks) {
+				log.Printf("reconcile: skipping stale uncredited transfer txid=%s height=%d confs=%d (max_age_blocks=%d)", in.TxID, in.Height, in.Confirmations, maxInFlightBlocks)
+				continue
+			}
 			key := in.TxID + ":" + in.Address
 			sum, sErr := addMoneyChecked(obsByKey[key], types.Money(in.Amount))
 			if sErr != nil {
@@ -303,6 +341,10 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 				return rep, sErr
 			}
 			obsByKey[key] = sum
+		}
+		if unattributed > 0 {
+			rep.UnattributedPiconero = unattributed
+			log.Printf("reconcile: unattributed_piconero=%d (incoming transfers to unknown addresses excluded from inFlight)", unattributed)
 		}
 		for key, obs := range obsByKey {
 			credited := cur.CumulativeCredits[key]

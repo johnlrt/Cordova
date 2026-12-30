@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -51,7 +52,11 @@ func TrackActiveRequest(ctx context.Context, st Store, req *ActiveRequest) error
 		}
 		conn := rs.Client().Conn()
 		defer conn.Close()
-		if err := conn.HSet(ctx, rs.KeyPrefix()+"requests:active", req.RequestID, string(b)).Err(); err != nil {
+		if _, err := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.HSet(ctx, rs.KeyPrefix()+"requests:active", req.RequestID, string(b))
+			pipe.HIncrBy(ctx, rs.KeyPrefix()+"meta", "seq", 1)
+			return nil
+		}); err != nil {
 			return err
 		}
 		return rs.waitAOFOnConn(ctx, conn)
@@ -68,7 +73,12 @@ func ClearActiveRequest(ctx context.Context, st Store, reqID string) error {
 		return nil
 	}
 	if rs, ok := st.(*RedisStore); ok && rs != nil {
-		return rs.Client().HDel(ctx, rs.KeyPrefix()+"requests:active", reqID).Err()
+		_, err := rs.Client().TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.HDel(ctx, rs.KeyPrefix()+"requests:active", reqID)
+			pipe.HIncrBy(ctx, rs.KeyPrefix()+"meta", "seq", 1)
+			return nil
+		})
+		return err
 	}
 	return st.WithLock(func(tx *Tx) error {
 		delete(tx.ActiveRequests, reqID)
@@ -83,11 +93,12 @@ func ListActiveRequests(ctx context.Context, st Store) ([]*ActiveRequest, error)
 			return nil, err
 		}
 		out := make([]*ActiveRequest, 0, len(m))
-		for _, raw := range m {
+		for id, raw := range m {
 			var ar ActiveRequest
-			if err := json.Unmarshal([]byte(raw), &ar); err == nil {
-				out = append(out, &ar)
+			if err := json.Unmarshal([]byte(raw), &ar); err != nil {
+				return nil, fmt.Errorf("decode active request %s: %w", id, err)
 			}
+			out = append(out, &ar)
 		}
 		return out, nil
 	}
@@ -315,7 +326,7 @@ func RecordEarningLot(ctx context.Context, st Store, lot *EarningLot) error {
 }
 
 // TouchAPIKeyLastUsedLua atomically updates last_used_at only if the API key exists and is not revoked.
-// KEYS[1]: <prefix>key:<id>
+// KEYS[1]: <prefix>key:<id>, KEYS[2]: <prefix>meta (optional, bumps seq for WithLock CAS)
 // ARGV[1]: RFC3339Nano timestamp string
 var TouchAPIKeyLastUsedLua = redis.NewScript(`
 local raw = redis.call('GET', KEYS[1])
@@ -328,6 +339,9 @@ if rec['revoked_at'] ~= nil and rec['revoked_at'] ~= cjson.null and rec['revoked
 end
 rec['last_used_at'] = ARGV[1]
 redis.call('SET', KEYS[1], cjson.encode(rec))
+if KEYS[2] and KEYS[2] ~= '' then
+  redis.call('HINCRBY', KEYS[2], 'seq', 1)
+end
 return 1
 `)
 
@@ -359,7 +373,7 @@ func ResolveAPIKeyByHash(ctx context.Context, st Store, verifier string, now tim
 		}
 		if rec.LastUsedAt == nil || now.Sub(*rec.LastUsedAt) >= time.Minute {
 			ts := now.UTC()
-			if res, lErr := TouchAPIKeyLastUsedLua.Run(ctx, rs.Client(), []string{p + "key:" + id}, ts.Format(time.RFC3339Nano)).Int64(); lErr == nil {
+			if res, lErr := TouchAPIKeyLastUsedLua.Run(ctx, rs.Client(), []string{p + "key:" + id, p + "meta"}, ts.Format(time.RFC3339Nano)).Int64(); lErr == nil {
 				if res < 0 || res == 0 {
 					return nil, ErrNotFound
 				}
@@ -395,9 +409,10 @@ func RecordUsageAccepted(ctx context.Context, st Store, rec UsageRecord) error {
 			return err
 		}
 		p := rs.KeyPrefix()
-		_, err = rs.Client().Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		_, err = rs.Client().TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.Set(ctx, p+"request:"+rec.RequestID, b, 0)
 			pipe.RPush(ctx, p+"requests:idx", rec.RequestID)
+			pipe.HIncrBy(ctx, p+"meta", "seq", 1)
 			return nil
 		})
 		return err
@@ -437,7 +452,11 @@ func UpdateUsageTerminal(ctx context.Context, st Store, requestID, status string
 		if err != nil {
 			return "", false, err
 		}
-		if err := rs.Client().Set(ctx, p+"request:"+requestID, b, 0).Err(); err != nil {
+		if _, err := rs.Client().TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.Set(ctx, p+"request:"+requestID, b, 0)
+			pipe.HIncrBy(ctx, p+"meta", "seq", 1)
+			return nil
+		}); err != nil {
 			return "", false, err
 		}
 		_ = EmitLiveEvent(ctx, st, rec.AccountID, "usage", requestID)
@@ -557,7 +576,7 @@ func GetNodesByIDs(ctx context.Context, st Store, ids []string) (map[string]*Nod
 // UpdateNodeHeartbeatLua atomically updates volatile heartbeat fields (last_seen_at, hardware,
 // models, active_slots, max_slots, node_version, and status when not quarantined/revoked) in a
 // single Redis Lua round-trip without clobbering concurrent quarantine, revocation, or benchmark fields.
-// KEYS: [1]=nodeKey
+// KEYS: [1]=nodeKey, [2]=metaKey (optional, bumps seq for WithLock CAS)
 // ARGV: [1]=patchJSON
 var UpdateNodeHeartbeatLua = redis.NewScript(`
 local raw = redis.call('GET', KEYS[1])
@@ -591,6 +610,9 @@ if not isQuar and not isRevoked and patch['status'] ~= nil and patch['status'] ~
   rec['status'] = patch['status']
 end
 redis.call('SET', KEYS[1], cjson.encode(rec))
+if KEYS[2] and KEYS[2] ~= '' then
+  redis.call('HINCRBY', KEYS[2], 'seq', 1)
+end
 return 1
 `)
 
@@ -645,7 +667,7 @@ func UpdateNodeHeartbeat(ctx context.Context, st Store, nodeID string, mutate fu
 		if err != nil {
 			return err
 		}
-		return UpdateNodeHeartbeatLua.Run(ctx, rs.Client(), []string{key}, string(pb)).Err()
+		return UpdateNodeHeartbeatLua.Run(ctx, rs.Client(), []string{key, p + "meta"}, string(pb)).Err()
 	}
 	return st.WithLock(func(tx *Tx) error {
 		if rec, ok := tx.Nodes[nodeID]; ok && rec != nil {

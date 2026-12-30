@@ -14,10 +14,10 @@ route:
 
 receivers:
   # Operator configuration required before enabling alerting in staging/prod:
-  # Replace `url` below with your reachable ops webhook endpoint (e.g. PagerDuty,
-  # Opsgenie, ntfy, or internal alert relay) via a bind-mounted override or
-  # deploy-time template rendering.
+  # Provide the reachable ops webhook URL (e.g. PagerDuty, Opsgenie, ntfy, or
+  # internal alert relay) via the secret file mounted at
+  # /run/secrets/alertmanager_webhook_url (keeps bearer tokens/URLs out of git).
   - name: cordova-ops-webhook
     webhook_configs:
-      - url: "http://127.0.0.1:9099/alerts"
+      - url_file: "/run/secrets/alertmanager_webhook_url"
         send_resolved: true
