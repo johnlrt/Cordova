@@ -148,11 +148,11 @@ REG="$(curl -sf --cacert .local/certs/ca.crt -c "$COOKIE" -X POST "https://local
   -H "Content-Type: application/json" -H "Origin: https://localhost:18443" \
   -d "{\"username\":\"$UNAME\",\"password\":\"CorrectHorseBatteryStaple1!\",\"privacy_notice_version\":\"privacy-v1\"}")"
 CSRF="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["csrf_token"])' "$REG")"
-KEY_JSON="$(curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "X-CSRF-Token: $CSRF" -H "Origin: https://localhost:18443" \
+KEY_JSON="$(curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Content-Type: application/json" -H "X-CSRF-Token: $CSRF" -H "Origin: https://localhost:18443" \
   -X POST "https://localhost:18443/api/keys" \
   -d '{"name":"edge-key","permissions":["chat:write","models:read"],"model_ids":["cordova-chat-small-v1"],"daily_spend_cap_piconero":"1000000000"}')"
 API_KEY="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["secret"])' "$KEY_JSON")"
-TICKET="$(curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "X-CSRF-Token: $CSRF" -H "Origin: https://localhost:18443" \
+TICKET="$(curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Content-Type: application/json" -H "X-CSRF-Token: $CSRF" -H "Origin: https://localhost:18443" \
   -X POST "https://localhost:18443/api/live-ticket" -d '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["ticket"])')"
 
 # Python raw TLS WS handshake over nginx /api/live

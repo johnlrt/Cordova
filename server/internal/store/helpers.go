@@ -338,6 +338,12 @@ if rec['revoked_at'] ~= nil and rec['revoked_at'] ~= cjson.null and rec['revoked
   return -1
 end
 rec['last_used_at'] = ARGV[1]
+if type(rec['permissions']) == 'table' and next(rec['permissions']) == nil then
+  rec['permissions'] = cjson.empty_array
+end
+if type(rec['model_ids']) == 'table' and next(rec['model_ids']) == nil then
+  rec['model_ids'] = cjson.empty_array
+end
 redis.call('SET', KEYS[1], cjson.encode(rec))
 if KEYS[2] and KEYS[2] ~= '' then
   redis.call('HINCRBY', KEYS[2], 'seq', 1)
@@ -608,6 +614,9 @@ if patch['node_version'] ~= nil and patch['node_version'] ~= cjson.null and patc
 end
 if not isQuar and not isRevoked and patch['status'] ~= nil and patch['status'] ~= cjson.null and patch['status'] ~= '' then
   rec['status'] = patch['status']
+end
+if type(rec['models']) == 'table' and next(rec['models']) == nil then
+  rec['models'] = cjson.empty_array
 end
 redis.call('SET', KEYS[1], cjson.encode(rec))
 if KEYS[2] and KEYS[2] ~= '' then

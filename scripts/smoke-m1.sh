@@ -84,15 +84,15 @@ echo "$HTML" | grep -q "Cordova"
 # 2. Register user (privacy-v1), deposit, create API key
 COOKIE="$TMP/cookies.txt"
 REG=$(curl -sf --cacert .local/certs/ca.crt -c "$COOKIE" -X POST "$BASE_URL/api/auth/register" \
-  -H "Origin: $ORIGIN" \
+  -H "Content-Type: application/json" -H "Origin: $ORIGIN" \
   -d '{"username":"smokeuser","password":"CorrectHorseBatteryStaple1!","privacy_notice_version":"privacy-v1"}')
 CSRF=$(node -e "console.log(JSON.parse(process.argv[1]).csrf_token)" "$REG")
 
-curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Content-Type: application/json" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
   -X POST "$BASE_URL/api/dev/deposit" \
   -d '{"amount_piconero":"10000000000"}' >/dev/null
 
-KEY_JSON=$(curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+KEY_JSON=$(curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Content-Type: application/json" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
   -X POST "$BASE_URL/api/keys" \
   -d '{"name":"smoke-key","permissions":["chat:write","models:read","usage:read"],"model_ids":["cordova-chat-small-v1"],"daily_spend_cap_piconero":"10000000000"}')
 API_KEY=$(node -e "console.log(JSON.parse(process.argv[1]).secret)" "$KEY_JSON")
@@ -113,7 +113,7 @@ for _ in $(seq 1 40); do
 done
 [ -n "$USER_CODE" ]
 
-curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
+curl -sf --cacert .local/certs/ca.crt -b "$COOKIE" -H "Content-Type: application/json" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
   -X POST "$BASE_URL/api/nodes/link" \
   -d "{\"user_code\":\"$USER_CODE\",\"name\":\"smoke-node\"}" >/dev/null
 
@@ -147,12 +147,12 @@ fi
 
 # 5. Call OpenAI /v1/chat/completions through nginx TLS (non-stream + stream)
 RESP=$(curl -sf --cacert .local/certs/ca.crt -X POST "$BASE_URL/v1/chat/completions" \
-  -H "Authorization: Bearer $API_KEY" \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"cordova-chat-small-v1","messages":[{"role":"user","content":"hello"}]}')
 echo "$RESP" | grep -q "Hello from Cordova Rust node"
 
 SSE=$(curl -sfN --cacert .local/certs/ca.crt -X POST "$BASE_URL/v1/chat/completions" \
-  -H "Authorization: Bearer $API_KEY" \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"cordova-chat-small-v1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"stream"}]}')
 echo "$SSE" | grep -q "data: \[DONE\]"
 

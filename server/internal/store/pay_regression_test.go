@@ -37,6 +37,9 @@ func TestPAYH6_DirectRedisScriptsBumpMetaSeq(t *testing.T) {
 		if !strings.Contains(s, "HINCRBY") || !strings.Contains(s, "'seq'") {
 			t.Fatalf("%s must atomically HINCRBY meta seq for WithLock CAS", name)
 		}
+		if !strings.Contains(s, "cjson.empty_array") {
+			t.Fatalf("%s must normalize empty Lua tables to cjson.empty_array before cjson.encode", name)
+		}
 	}
 	raw, err := os.ReadFile("redis.go")
 	if err != nil {
