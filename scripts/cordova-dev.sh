@@ -105,7 +105,7 @@ provision_demo_and_mock_node() {
   local base_url="https://127.0.0.1:8443"
   local curl_bin="curl"
   if ! command -v curl >/dev/null 2>&1; then
-    curl_bin="docker run --rm --network host curlimages/curl:8.12.1"
+    curl_bin="docker run --rm --network host curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6"
   fi
 
   local tmp_dir

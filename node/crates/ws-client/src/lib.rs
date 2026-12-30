@@ -289,6 +289,7 @@ pub async fn fetch_ws_access_token(
     let base = server.trim_end_matches('/');
     let chal_resp = client
         .post(format!("{}/api/node/auth/challenge", base))
+        .timeout(Duration::from_secs(15))
         .json(&serde_json::json!({ "node_id": node_id }))
         .send()
         .await?;
@@ -313,6 +314,7 @@ pub async fn fetch_ws_access_token(
     let proof = compute_proof(node_secret, node_id, &chal.nonce)?;
     let tok_resp = client
         .post(format!("{}/api/node/auth/token", base))
+        .timeout(Duration::from_secs(15))
         .json(&serde_json::json!({
             "node_id": node_id,
             "nonce": chal.nonce,
@@ -417,7 +419,11 @@ pub async fn run_node_loop_with_options<B: InferenceBackend + 'static>(
         }
         let mut retry_delay: Option<Duration> = None;
         match res {
-            Ok(()) => attempt = 0,
+            Ok(()) => {
+                if session_started.elapsed() < Duration::from_secs(60) {
+                    attempt = attempt.saturating_add(1);
+                }
+            }
             Err(e) => {
                 if let Some(ra) = e.downcast_ref::<RetryAfterError>() {
                     retry_delay = Some(ra.delay);
@@ -649,6 +655,19 @@ struct LeaseReleaseGuard {
     leases: Vec<String>,
 }
 
+impl LeaseReleaseGuard {
+    async fn release_now(&mut self) {
+        let Some(mgr) = self.model_mgr.take() else {
+            return;
+        };
+        let model_id = std::mem::take(&mut self.model_id);
+        let leases = std::mem::take(&mut self.leases);
+        for l in leases {
+            mgr.release_lease(&model_id, &l).await;
+        }
+    }
+}
+
 impl Drop for LeaseReleaseGuard {
     fn drop(&mut self) {
         let Some(mgr) = self.model_mgr.take() else {
@@ -754,12 +773,19 @@ async fn drain_or_cancel_tasks(
     let _ = await_handles_with_deadline(handles, CANCEL_WAIT_TIMEOUT, "graceful drain").await;
 }
 
-fn compute_session_deadline(connection_expires_at: &str) -> tokio::time::Instant {
+fn compute_session_deadline(
+    connection_expires_at: &str,
+    welcome_sent_at: Option<&str>,
+) -> tokio::time::Instant {
     let max_dl = tokio::time::Instant::now() + MAX_WS_LIFETIME;
     let Ok(dt) = chrono::DateTime::parse_from_rfc3339(connection_expires_at) else {
         return max_dl;
     };
-    let delta = dt.with_timezone(&Utc).signed_duration_since(Utc::now());
+    let origin = welcome_sent_at
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now);
+    let delta = dt.with_timezone(&Utc).signed_duration_since(origin);
     if delta <= chrono::Duration::zero() {
         return tokio::time::Instant::now();
     }
@@ -768,6 +794,33 @@ fn compute_session_deadline(connection_expires_at: &str) -> tokio::time::Instant
         .unwrap_or(MAX_WS_LIFETIME)
         .min(MAX_WS_LIFETIME);
     tokio::time::Instant::now() + dur
+}
+
+async fn local_hardware_async() -> Hardware {
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(local_hardware),
+    )
+    .await
+    {
+        Ok(Ok(hw)) => hw,
+        _ => Hardware {
+            platform: match std::env::consts::OS {
+                "windows" => cordova_node_protocol::Platform::Windows,
+                "macos" => cordova_node_protocol::Platform::Macos,
+                _ => cordova_node_protocol::Platform::Linux,
+            },
+            arch: match std::env::consts::ARCH {
+                "aarch64" => cordova_node_protocol::Arch::Aarch64,
+                _ => cordova_node_protocol::Arch::X86_64,
+            },
+            backend: cordova_node_protocol::ComputeBackend::Cpu,
+            gpu_name: None,
+            reported_total_vram_bytes: 0,
+            reported_free_vram_bytes: 0,
+            ram_bytes: 8 * 1024 * 1024 * 1024,
+        },
+    }
 }
 
 /// Runs a single node WebSocket session without a [`ModelManager`] (test convenience wrapper).
@@ -803,8 +856,15 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
     opts: &ClientOptions,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let jwt =
-        fetch_ws_access_token(http, &cfg.server_origin, &cfg.node_id, &cfg.node_secret).await?;
+    let jwt = tokio::select! {
+        res = fetch_ws_access_token(http, &cfg.server_origin, &cfg.node_id, &cfg.node_secret) => res?,
+        _ = shutdown.changed() => {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            bail!("shutdown signal toggled during auth token fetch");
+        }
+    };
     let ws_base = cfg
         .server_origin
         .trim_end_matches('/')
@@ -812,17 +872,24 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
         .replacen("http://", "ws://", 1);
     let ws_url = format!("{}/api/node/ws", ws_base);
 
-    let ws_stream = connect_ws_stream_with_options(
-        &ws_url,
-        &jwt,
-        opts.ca_cert.as_deref(),
-        opts.proxy_url.as_deref(),
-        opts.allow_insecure_transport,
-    )
-    .await?;
+    let ws_stream = tokio::select! {
+        res = connect_ws_stream_with_options(
+            &ws_url,
+            &jwt,
+            opts.ca_cert.as_deref(),
+            opts.proxy_url.as_deref(),
+            opts.allow_insecure_transport,
+        ) => res?,
+        _ = shutdown.changed() => {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            bail!("shutdown signal toggled during websocket connect");
+        }
+    };
     let (mut sink, mut stream) = ws_stream.split();
 
-    let hw = local_hardware();
+    let hw = local_hardware_async().await;
     let hwid = compute_hwid_hash(&cfg.install_salt, &hw);
 
     let hello = Envelope {
@@ -865,7 +932,8 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
     let mut in_seq = welcome.seq;
     let hb_dur = Duration::from_millis(wp.heartbeat_interval_ms.clamp(1000, 60_000))
         .min(opts.heartbeat_interval.max(Duration::from_secs(1)));
-    let session_deadline = compute_session_deadline(&wp.connection_expires_at);
+    let session_deadline =
+        compute_session_deadline(&wp.connection_expires_at, Some(welcome.sent_at.as_str()));
     let session_sleep = tokio::time::sleep_until(session_deadline);
     tokio::pin!(session_sleep);
 
@@ -994,9 +1062,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         }
                     }
                 }
+                let hw = local_hardware_async().await;
                 let _ = out_tx.try_send("heartbeat".to_string(), None, serde_json::json!({
                     "active_leases": leases,
-                    "hardware": local_hardware(),
+                    "hardware": hw,
                     "models": models,
                 }), None).await;
             }
@@ -1150,27 +1219,69 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             let (ct, _crx) = tokio::sync::watch::channel(false);
                             let is_load_only = op_name == "load";
                             let max_slots_cap = opts.max_concurrency.max(1);
+                            let cmd_deadline_dur = parse_lease_duration(
+                                Some(cmd.deadline_at.as_str()),
+                                Some(env.sent_at.as_str()),
+                            );
                             let handle = tokio::spawn(async move {
                                 let out_p = out.clone();
                                 let req_p = req_id.clone();
                                 let _ = manifest; // already stored inside mgr state
+                                let Some(cmd_dur) = cmd_deadline_dur else {
+                                    let _ = out
+                                        .send(
+                                            "model.reject".to_string(),
+                                            req_id,
+                                            serde_json::json!({
+                                                "model_id": cmd.model_id,
+                                                "command_id": cmd.command_id,
+                                                "code": "timeout",
+                                                "retryable": true,
+                                            }),
+                                            None,
+                                        )
+                                        .await;
+                                    return;
+                                };
                                 if !is_load_only {
-                                    match mgr
-                                        .handle_model_download_after_accept(&cmd.model_id, &cmd.catalog_version, &cmd.command_id, |prog| {
-                                            let out_c = out_p.clone();
-                                            let req_c = req_p.clone();
-                                            let val = serde_json::to_value(prog).unwrap_or_default();
-                                            tokio::spawn(async move {
-                                                let _ = out_c.try_send("model.progress".to_string(), req_c, val, None).await;
-                                            });
-                                        })
-                                        .await
-                                    {
-                                        Ok(ready) => {
+                                    let dl_res = tokio::time::timeout(
+                                        cmd_dur,
+                                        mgr.handle_model_download_after_accept(
+                                            &cmd.model_id,
+                                            &cmd.catalog_version,
+                                            &cmd.command_id,
+                                            |prog| {
+                                                let out_c = out_p.clone();
+                                                let req_c = req_p.clone();
+                                                let val = serde_json::to_value(prog).unwrap_or_default();
+                                                tokio::spawn(async move {
+                                                    let _ = out_c.try_send("model.progress".to_string(), req_c, val, None).await;
+                                                });
+                                            },
+                                        ),
+                                    )
+                                    .await;
+                                    match dl_res {
+                                        Ok(Ok(ready)) => {
                                             let _ = out.send("model.ready".to_string(), req_id, serde_json::to_value(ready).unwrap_or_default(), None).await;
                                         }
-                                        Err(rej) => {
+                                        Ok(Err(rej)) => {
                                             let _ = out.send("model.reject".to_string(), req_id, serde_json::to_value(rej).unwrap_or_default(), None).await;
+                                        }
+                                        Err(_) => {
+                                            let _ = out
+                                                .send(
+                                                    "model.reject".to_string(),
+                                                    req_id,
+                                                    serde_json::json!({
+                                                        "model_id": cmd.model_id,
+                                                        "command_id": cmd.command_id,
+                                                        "code": "timeout",
+                                                        "retryable": true,
+                                                    }),
+                                                    None,
+                                                )
+                                                .await;
                                         }
                                     }
                                     return;
@@ -1178,22 +1289,46 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 let bk_match = bk.models().into_iter().find(|m| m.model_id == cmd.model_id && matches!(m.state, NodeModelState::Loaded) && !bk.is_quarantined());
                                 let backend_loaded = bk_match.is_some();
                                 let bk_slots = bk_match.map(|m| m.max_slots).unwrap_or(max_slots_cap).max(1);
-                                match mgr
-                                    .handle_model_load(&cmd.model_id, &cmd.catalog_version, &cmd.command_id, backend_loaded, bk_slots, |prog| {
-                                        let out_c = out_p.clone();
-                                        let req_c = req_p.clone();
-                                        let val = serde_json::to_value(prog).unwrap_or_default();
-                                        tokio::spawn(async move {
-                                            let _ = out_c.try_send("model.progress".to_string(), req_c, val, None).await;
-                                        });
-                                    })
-                                    .await
-                                {
-                                    Ok(ready) => {
+                                let load_res = tokio::time::timeout(
+                                    cmd_dur,
+                                    mgr.handle_model_load(
+                                        &cmd.model_id,
+                                        &cmd.catalog_version,
+                                        &cmd.command_id,
+                                        backend_loaded,
+                                        bk_slots,
+                                        |prog| {
+                                            let out_c = out_p.clone();
+                                            let req_c = req_p.clone();
+                                            let val = serde_json::to_value(prog).unwrap_or_default();
+                                            tokio::spawn(async move {
+                                                let _ = out_c.try_send("model.progress".to_string(), req_c, val, None).await;
+                                            });
+                                        },
+                                    ),
+                                )
+                                .await;
+                                match load_res {
+                                    Ok(Ok(ready)) => {
                                         let _ = out.send("model.ready".to_string(), req_id, serde_json::to_value(ready).unwrap_or_default(), None).await;
                                     }
-                                    Err(rej) => {
+                                    Ok(Err(rej)) => {
                                         let _ = out.send("model.reject".to_string(), req_id, serde_json::to_value(rej).unwrap_or_default(), None).await;
+                                    }
+                                    Err(_) => {
+                                        let _ = out
+                                            .send(
+                                                "model.reject".to_string(),
+                                                req_id,
+                                                serde_json::json!({
+                                                    "model_id": cmd.model_id,
+                                                    "command_id": cmd.command_id,
+                                                    "code": "timeout",
+                                                    "retryable": true,
+                                                }),
+                                                None,
+                                            )
+                                            .await;
                                     }
                                 }
                             });
@@ -1383,7 +1518,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let model_id_for_quar = start.model_id.clone();
 
                         let handle = tokio::spawn(async move {
-                            let _lease_guard = lease_guard;
+                            let mut lease_guard = lease_guard;
                             let (chunk_tx, mut chunk_rx) =
                                 tokio::sync::mpsc::channel::<BackendChunk>(32);
                             let gen_req = InferenceRequest {
@@ -1415,6 +1550,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     _ = &mut deadline_sleep => {
                                         let _ = gen_cancel_tx.send(true);
                                         let _ = gen_fut.await;
+                                        lease_guard.release_now().await;
                                         send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "timeout", "inference lease deadline exceeded", true).await;
                                         break;
                                     }
@@ -1422,6 +1558,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         if *cancel_rx.borrow() {
                                             let _ = gen_cancel_tx.send(true);
                                             let _ = gen_fut.await;
+                                            lease_guard.release_now().await;
                                             let _ = out.send("inference.cancelled".to_string(), req_id.clone(), serde_json::json!({
                                                 "attempt_id": attempt_id,
                                                 "lease_id": lease_id,
@@ -1435,6 +1572,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 if validate_delta_text(&text).is_err() {
                                                     let _ = gen_cancel_tx.send(true);
                                                     let _ = gen_fut.await;
+                                                    lease_guard.release_now().await;
                                                     send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "output_limit", "delta exceeded 16 KiB limit", false).await;
                                                     break;
                                                 }
@@ -1456,6 +1594,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 let claimed = predicted_tokens.unwrap_or_else(|| {
                                                     u32::try_from(out_bytes.saturating_add(3) / 4).unwrap_or(u32::MAX)
                                                 });
+                                                lease_guard.release_now().await;
                                                 let _ = out.send("inference.complete".to_string(), req_id.clone(), serde_json::json!({
                                                     "attempt_id": attempt_id,
                                                     "lease_id": lease_id,
@@ -1470,12 +1609,14 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                                 let _ = gen_fut.await;
                                                 let safe_err = sanitize_error_message(&e);
                                                 eprintln!("inference.error: attempt_id={} err={}", attempt_id, safe_err);
+                                                lease_guard.release_now().await;
                                                 // C3 contract: emit error frame with code="inference_failed", NEVER inference.complete
                                                 send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", &safe_err, true).await;
                                                 break;
                                             }
                                             None => {
                                                 let _ = gen_fut.await;
+                                                lease_guard.release_now().await;
                                                 send_c3_error(&out, req_id.clone(), "inference.start", Some(attempt_id.clone()), Some(lease_id.clone()), None, "inference_failed", "inference stream ended unexpectedly", true).await;
                                                 break;
                                             }
@@ -1501,8 +1642,18 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 continue;
                             }
                         };
-                        if let Some(t) = active_tasks.lock().await.get(&c.attempt_id) {
-                            let _ = t.cancel_tx.send(true);
+                        let lease_mismatch = if let Some(t) = active_tasks.lock().await.get(&c.attempt_id) {
+                            if t.leases.iter().any(|l| l == &c.lease_id) {
+                                let _ = t.cancel_tx.send(true);
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if lease_mismatch {
+                            send_c3_error(&out_tx, env.request_id.clone(), "inference.cancel", Some(c.attempt_id), Some(c.lease_id), None, "invalid_message", "lease_id does not match active attempt", false).await;
                         }
                     }
                     "benchmark.start" => {
@@ -1600,7 +1751,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         let bench_id_done = bp.benchmark_id.clone();
 
                         let handle = tokio::spawn(async move {
-                            let _lease_guard = lease_guard;
+                            let mut lease_guard = lease_guard;
                             let input_tokens: Vec<i64> = bp.input_token_ids.into_iter().map(i64::from).collect();
                             let mut handles = Vec::with_capacity(bp.leases.len());
                             for l in bp.leases {
@@ -1711,8 +1862,9 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     mgr.quarantine_model(&bench_model_id).await;
                                 }
                             }
+                            lease_guard.release_now().await;
                             if !*cancel_rx.borrow() {
-                                let hw = local_hardware();
+                                let hw = local_hardware_async().await;
                                 let reported_peak = hw.reported_total_vram_bytes.saturating_sub(hw.reported_free_vram_bytes);
                                 let _ = out.send("benchmark.result".to_string(), req_id, serde_json::json!({
                                     "benchmark_id": bp.benchmark_id,
@@ -1989,5 +2141,25 @@ mod tests {
         .expect("producer/consumer must not deadlock from lost wakeup");
         prod_res.unwrap();
         assert_eq!(cons_res.unwrap(), total);
+    }
+
+    #[test]
+    fn test_compute_session_deadline_uses_welcome_sent_at() {
+        // Skewed future server clock: sent_at = 2030-01-01T00:00:00Z, expires = +10s
+        let dl = compute_session_deadline("2030-01-01T00:00:10Z", Some("2030-01-01T00:00:00Z"));
+        let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            rem <= Duration::from_secs(11) && rem >= Duration::from_secs(8),
+            "expected ~10s relative to welcome.sent_at, got {:?}",
+            rem
+        );
+
+        // Already expired relative to welcome.sent_at
+        let expired =
+            compute_session_deadline("2029-12-31T23:59:59Z", Some("2030-01-01T00:00:00Z"));
+        assert!(
+            expired.saturating_duration_since(tokio::time::Instant::now())
+                <= Duration::from_secs(1)
+        );
     }
 }

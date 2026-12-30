@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
@@ -203,6 +204,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /api/nodes/{id}", s.handlePatchNode)
 	s.mux.HandleFunc("POST /api/nodes/{id}/revoke", s.handleRevokeNode)
 	s.mux.HandleFunc("POST /api/node/enrollments", s.handleCreateEnrollment)
+	s.mux.HandleFunc("POST /api/node/enrollments/approve", s.handleApproveEnrollment)
 	s.mux.HandleFunc("POST /api/node/enrollments/token", s.handlePollEnrollmentToken)
 	s.mux.HandleFunc("POST /api/node/auth/challenge", s.handleNodeChallenge)
 	s.mux.HandleFunc("POST /api/node/auth/token", s.handleNodeAuthToken)
@@ -398,27 +400,59 @@ func (s *Server) resolveSession(r *http.Request) (*store.Session, error) {
 	th := auth.SHA256Hex(raw)
 	now := s.Store.Now()
 	var out *store.Session
-	err := s.Store.WithLock(func(tx *store.Tx) error {
+	var expired bool
+	var needsTouch bool
+	err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		ses, ok := tx.Sessions[th]
 		if !ok {
 			return store.ErrNotFound
 		}
 		if now.After(ses.ExpiresAt) || now.After(ses.AbsExpiry) {
-			delete(tx.Sessions, th)
+			expired = true
 			return store.ErrNotFound
 		}
-		// Sliding 12h idle expiry, bounded by 7d absolute expiry
-		nextIdle := now.Add(12 * 3600 * 1e9)
-		if nextIdle.After(ses.AbsExpiry) {
-			nextIdle = ses.AbsExpiry
+		if now.Sub(ses.LastSeen) >= 5*time.Minute {
+			needsTouch = true
 		}
-		ses.LastSeen = now
-		ses.ExpiresAt = nextIdle
 		cp := *ses
 		out = &cp
 		return nil
 	})
-	return out, err
+	if expired {
+		_ = s.Store.WithLock(func(tx *store.Tx) error {
+			if ses, ok := tx.Sessions[th]; ok && (now.After(ses.ExpiresAt) || now.After(ses.AbsExpiry)) {
+				delete(tx.Sessions, th)
+			}
+			return nil
+		})
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if needsTouch {
+		_ = s.Store.WithLock(func(tx *store.Tx) error {
+			ses, ok := tx.Sessions[th]
+			if !ok {
+				return nil
+			}
+			if now.After(ses.ExpiresAt) || now.After(ses.AbsExpiry) {
+				delete(tx.Sessions, th)
+				return store.ErrNotFound
+			}
+			// Sliding 12h idle expiry, bounded by 7d absolute expiry
+			nextIdle := now.Add(12 * 3600 * 1e9)
+			if nextIdle.After(ses.AbsExpiry) {
+				nextIdle = ses.AbsExpiry
+			}
+			ses.LastSeen = now
+			ses.ExpiresAt = nextIdle
+			cp := *ses
+			out = &cp
+			return nil
+		})
+	}
+	return out, nil
 }
 
 func (s *Server) validateOrigin(r *http.Request, requireHeader bool) (string, string, bool) {

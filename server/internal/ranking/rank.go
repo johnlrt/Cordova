@@ -232,8 +232,9 @@ type Processor struct {
 	bus   events.Bus
 	group string
 
-	mu    sync.Mutex
-	state map[string]*NodeMetrics
+	mu     sync.Mutex
+	state  map[string]*NodeMetrics
+	nodeMu map[string]*sync.Mutex
 }
 
 func NewProcessor(st store.Store, bus events.Bus, group string) *Processor {
@@ -242,12 +243,25 @@ func NewProcessor(st store.Store, bus events.Bus, group string) *Processor {
 	}
 	rs, _ := st.(*store.RedisStore)
 	return &Processor{
-		st:    st,
-		rs:    rs,
-		bus:   bus,
-		group: group,
-		state: make(map[string]*NodeMetrics),
+		st:     st,
+		rs:     rs,
+		bus:    bus,
+		group:  group,
+		state:  make(map[string]*NodeMetrics),
+		nodeMu: make(map[string]*sync.Mutex),
 	}
+}
+
+func (p *Processor) lockNode(nodeID string) func() {
+	p.mu.Lock()
+	m := p.nodeMu[nodeID]
+	if m == nil {
+		m = &sync.Mutex{}
+		p.nodeMu[nodeID] = m
+	}
+	p.mu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 func cloneNodeMetrics(m *NodeMetrics) *NodeMetrics {
@@ -294,6 +308,8 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 	}
 	nodeID := *env.NodeID
 	sessID, _ := env.Payload["session_id"].(string)
+	unlockNode := p.lockNode(nodeID)
+	defer unlockNode()
 
 	var redisLoaded *NodeMetrics
 	if p.rs != nil {
@@ -320,8 +336,8 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 
 	// Sync quarantine/revoked flags and persisted ranking state from authoritative store if present.
 	if p.st != nil {
-		_ = p.st.WithReadLock(func(tx *store.Tx) error {
-			if rec, ok := tx.Nodes[nodeID]; ok {
+		if nodes, gErr := store.GetNodesByIDs(ctx, p.st, []string{nodeID}); gErr == nil {
+			if rec, ok := nodes[nodeID]; ok && rec != nil {
 				if base == nil && redisLoaded == nil && len(rec.RankStateJSON) > 0 && cand.WindowStart.IsZero() && len(cand.HeartbeatSamples) == 0 && len(cand.AttemptSamples) == 0 {
 					var persisted NodeMetrics
 					if json.Unmarshal(rec.RankStateJSON, &persisted) == nil {
@@ -344,8 +360,7 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 					cand.MeasuredTPS = *rec.ThroughputTPS
 				}
 			}
-			return nil
-		})
+		}
 	}
 
 	// Reject out-of-order stale sequences for the same session.
@@ -384,15 +399,15 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 		}
 	case "node.benchmark":
 		passed, _ := env.Payload["passed"].(bool)
-		if capB, ok := asFloat(env.Payload["tested_capacity_bytes"]); ok && capB > 0 {
-			cand.TestedCapacityBytes = uint64(capB)
-		}
-		if tok, ok := asFloat(env.Payload["verified_output_tokens"]); ok {
-			if el, ok2 := asFloat(env.Payload["elapsed_ms"]); ok2 && el > 0 {
-				cand.MeasuredTPS = (tok * 1000.0) / el
-			}
-		}
 		if passed {
+			if capB, ok := asFloat(env.Payload["tested_capacity_bytes"]); ok && capB > 0 {
+				cand.TestedCapacityBytes = uint64(capB)
+			}
+			if tok, ok := asFloat(env.Payload["verified_output_tokens"]); ok {
+				if el, ok2 := asFloat(env.Payload["elapsed_ms"]); ok2 && el > 0 {
+					cand.MeasuredTPS = (tok * 1000.0) / el
+				}
+			}
 			cand.Benchmarked = true
 		}
 	case "node.request_outcome":
@@ -412,6 +427,17 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 		}
 		if claimDev, _ := env.Payload["claim_deviation"].(bool); claimDev {
 			cand.Quarantined = true
+		}
+		if sig, _ := env.Payload["throughput_signal"].(string); sig != "" {
+			switch sig {
+			case "t03_inflated_tps":
+				// Fabricated speed signal: count as a failed attempt signal for ranking penalty without auto-quarantine.
+				cand.AttemptSamples = append(cand.AttemptSamples, AttemptSample{At: now, Success: false})
+				finInc = true
+			case "t03_stalled_quality":
+				// Quality/latency degradation signal: record degraded latency sample without auto-confiscation.
+				cand.LatencySamples = append(cand.LatencySamples, LatencySample{At: now, MS: 2000})
+			}
 		}
 	case "node.quarantined":
 		cand.Quarantined = true
@@ -487,7 +513,7 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 	p.mu.Unlock()
 
 	if p.st != nil {
-		_ = p.st.WithLock(func(tx *store.Tx) error {
+		if wErr := p.st.WithLock(func(tx *store.Tx) error {
 			if rec, ok := tx.Nodes[nodeID]; ok {
 				r := rank
 				rec.Rank = &r
@@ -523,7 +549,9 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 				}
 			}
 			return nil
-		})
+		}); wErr != nil {
+			return false, rank, wErr
+		}
 	}
 
 	if p.bus != nil {
@@ -559,12 +587,22 @@ func (p *Processor) DecayAll(ctx context.Context) error {
 	}
 
 	nodeSet := make(map[string]bool)
-	_ = p.st.WithReadLock(func(tx *store.Tx) error {
-		for id := range tx.Nodes {
-			nodeSet[id] = true
+	if p.rs != nil {
+		if ids, sErr := p.rs.Client().SMembers(ctx, p.rs.KeyPrefix()+"nodes:idx").Result(); sErr == nil {
+			for _, id := range ids {
+				nodeSet[id] = true
+			}
 		}
-		return nil
-	})
+	} else {
+		if rErr := p.st.WithReadLock(func(tx *store.Tx) error {
+			for id := range tx.Nodes {
+				nodeSet[id] = true
+			}
+			return nil
+		}); rErr != nil {
+			return rErr
+		}
+	}
 	p.mu.Lock()
 	for id := range p.state {
 		nodeSet[id] = true
@@ -588,6 +626,7 @@ func (p *Processor) DecayAll(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		unlockNode := p.lockNode(id)
 		p.mu.Lock()
 		base := p.state[id]
 		var cand *NodeMetrics
@@ -596,12 +635,10 @@ func (p *Processor) DecayAll(ctx context.Context) error {
 		}
 		p.mu.Unlock()
 
-		var storeRankScore float64
 		var existsInStore bool
-		_ = p.st.WithReadLock(func(tx *store.Tx) error {
-			if rec, ok := tx.Nodes[id]; ok && rec != nil {
+		if nodes, gErr := store.GetNodesByIDs(ctx, p.st, []string{id}); gErr == nil {
+			if rec, ok := nodes[id]; ok && rec != nil {
 				existsInStore = true
-				storeRankScore = rec.RankScore
 				if cand == nil {
 					if len(rec.RankStateJSON) > 0 {
 						var parsed NodeMetrics
@@ -627,9 +664,9 @@ func (p *Processor) DecayAll(ctx context.Context) error {
 					cand.MeasuredTPS = *rec.ThroughputTPS
 				}
 			}
-			return nil
-		})
+		}
 		if !existsInStore || cand == nil {
+			unlockNode()
 			continue
 		}
 		cand.syncRolling24h(now, hbInterval)
@@ -650,20 +687,12 @@ func (p *Processor) DecayAll(ctx context.Context) error {
 			u.succRatio = float64(cand.SuccessfulAttempts) / float64(cand.FinishedAttempts)
 			u.hasSucc = true
 		}
-		_ = storeRankScore
-		updates = append(updates, u)
-	}
-
-	if len(updates) == 0 {
-		return nil
-	}
-	nowISO := now.Format(time.RFC3339)
-	for _, u := range updates {
 		p.mu.Lock()
-		p.state[u.nodeID] = u.cand
+		p.state[id] = cand
 		p.mu.Unlock()
 		if p.rs != nil {
-			rankKey := p.rs.KeyPrefix() + "rank:" + u.nodeID
+			nowISO := now.Format(time.RFC3339)
+			rankKey := p.rs.KeyPrefix() + "rank:" + id
 			_ = p.rs.Client().HSet(ctx, rankKey,
 				"rank", strconv.Itoa(u.rank),
 				"updated_at", nowISO,
@@ -671,8 +700,14 @@ func (p *Processor) DecayAll(ctx context.Context) error {
 				"uptime_connected", strconv.Itoa(u.cand.ConnectedIntervals),
 				"uptime_expected", strconv.Itoa(u.cand.ExpectedIntervals),
 			).Err()
-			_ = p.rs.Client().Set(ctx, p.rs.KeyPrefix()+"rank-state:"+u.nodeID, u.stateBytes, rankingWindowDuration).Err()
+			_ = p.rs.Client().Set(ctx, p.rs.KeyPrefix()+"rank-state:"+id, u.stateBytes, rankingWindowDuration).Err()
 		}
+		unlockNode()
+		updates = append(updates, u)
+	}
+
+	if len(updates) == 0 {
+		return nil
 	}
 	return p.st.WithLock(func(tx *store.Tx) error {
 		for _, u := range updates {

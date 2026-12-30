@@ -2473,7 +2473,7 @@ func TestStreamingCountOutputCalledOnceAndNoFreeRefundOnTokFailure(t *testing.T)
 			}
 			last := 3
 			seq++
-			sendNodeWS(t, wsConn, seq, sid, msg.RequestID, "inference.complete", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID, "last_chunk_index": last, "finish_reason": "stop"}, nil)
+			sendNodeWS(t, wsConn, seq, sid, msg.RequestID, "inference.complete", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID, "last_chunk_index": last, "finish_reason": "stop", "claimed_output_tokens": 4}, nil)
 		}
 	}()
 

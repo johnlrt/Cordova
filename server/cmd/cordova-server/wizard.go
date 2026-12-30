@@ -242,10 +242,10 @@ func runInteractiveServerWizardWithReader(r *bufio.Reader, dir string) (wizardOv
 		fmt.Printf("[OK] Loaded existing dev keys: %s\n", keysPath)
 	}
 
-	origin := fmt.Sprintf("http://%s:%d", ip, port)
-	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	origin := "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
+	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
 	if ip == "127.0.0.1" {
-		addr = fmt.Sprintf("127.0.0.1:%d", port)
+		addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	}
 
 	fmt.Println()

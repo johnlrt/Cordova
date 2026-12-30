@@ -29,7 +29,11 @@ set -a
 . ./.local/dev.env
 set +a
 
-export ADDR="0.0.0.0:8080"
+BIND_IP="$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)"
+if [ -z "$BIND_IP" ]; then
+  BIND_IP="127.0.0.1"
+fi
+export ADDR="${BIND_IP}:8080"
 export SNAP_PATH="$TMP/state.json"
 export STATIC_DIR="$ROOT/frontend/build"
 export DEV_MODE=1
@@ -41,10 +45,10 @@ export PUBLIC_ORIGIN="https://localhost:18444"
 SRV_PID=$!
 
 for _ in $(seq 1 40); do
-  if curl -sf "http://127.0.0.1:8080/healthz" >/dev/null; then break; fi
+  if curl -sf "http://${BIND_IP}:8080/healthz" >/dev/null; then break; fi
   sleep 0.2
 done
-curl -sf "http://127.0.0.1:8080/healthz" >/dev/null
+curl -sf "http://${BIND_IP}:8080/healthz" >/dev/null
 
 NGINX_IMAGE="cordova-nginx:local-test"
 docker build -q -f "$ROOT/infra/Dockerfile.nginx" -t "$NGINX_IMAGE" "$ROOT" >/dev/null
@@ -53,7 +57,7 @@ chmod 755 "$TMP" "$TMP/nginx-certs"
 cp "$ROOT/.local/certs/server.crt" "$ROOT/.local/certs/server.key" "$TMP/nginx-certs/"
 chmod 644 "$TMP/nginx-certs/server.crt" "$TMP/nginx-certs/server.key"
 
-docker run -d --name "$NGINX_NAME" \
+MSYS_NO_PATHCONV=1 docker run -d --name "$NGINX_NAME" \
   --read-only \
   --tmpfs /var/cache/nginx:mode=1777 \
   --tmpfs /var/run:mode=1777 \

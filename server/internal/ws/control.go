@@ -384,6 +384,7 @@ func (h *Hub) StartBenchmark(ctx context.Context, nodeID, modelID string, inputT
 		slotInvalid:         make(map[int]bool),
 		slotText:            make(map[int]*strings.Builder),
 	}
+	nc.pruneStaleBenchmarks(h.store.Now(), 5*time.Minute)
 	nc.benchmarks.Store(benchmarkID, bench)
 
 	if inputTokenIDs == nil {
@@ -622,7 +623,9 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 			if v, ok := nc.benchmarks.Load(d.BenchmarkID); ok {
 				b := v.(*activeBenchmark)
 				b.mu.Lock()
-				b.slotInvalid[d.SlotIndex] = true
+				if _, okLease := b.leaseIDs[d.SlotIndex]; okLease {
+					b.slotInvalid[d.SlotIndex] = true
+				}
 				b.mu.Unlock()
 			}
 			return true
@@ -846,10 +849,9 @@ func (h *Hub) DisconnectNode(nodeID, reason string) {
 	if h == nil {
 		return
 	}
-	h.nodesMu.Lock()
+	h.nodesMu.RLock()
 	nc := h.nodes[nodeID]
-	delete(h.nodes, nodeID)
-	h.nodesMu.Unlock()
+	h.nodesMu.RUnlock()
 	if nc != nil {
 		nc.close(4001, reason)
 	}

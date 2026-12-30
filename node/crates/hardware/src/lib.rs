@@ -2,7 +2,52 @@
 
 use cordova_contracts::{Arch, ComputeBackend, Hardware, Platform};
 use sha2::{Digest, Sha256};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = child.stdout.take()?;
+                let mut buf = Vec::new();
+                stdout.read_to_end(&mut buf).ok()?;
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+static STATIC_RAM_BYTES: OnceLock<u64> = OnceLock::new();
+static STATIC_MACOS_GPU_NAME: OnceLock<Option<String>> = OnceLock::new();
 
 pub fn probe_hardware() -> Hardware {
     let platform = match std::env::consts::OS {
@@ -68,31 +113,29 @@ fn detect_platform_ram_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
-            if out.status.success() {
-                if let Ok(val) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                    if val > 0 {
-                        return Some(val);
-                    }
+        if let Some(txt) = run_command_with_timeout("sysctl", &["-n", "hw.memsize"], PROBE_TIMEOUT)
+        {
+            if let Ok(val) = txt.trim().parse::<u64>() {
+                if val > 0 {
+                    return Some(val);
                 }
             }
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("powershell")
-            .args([
+        if let Some(txt) = run_command_with_timeout(
+            "powershell",
+            &[
                 "-NoProfile",
                 "-Command",
                 "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                    if v > 0 {
-                        return Some(v);
-                    }
+            ],
+            PROBE_TIMEOUT,
+        ) {
+            if let Ok(v) = txt.trim().parse::<u64>() {
+                if v > 0 {
+                    return Some(v);
                 }
             }
         }
@@ -115,7 +158,7 @@ fn resolve_ram_bytes_or_default(detected: Option<u64>) -> u64 {
 }
 
 pub fn probe_total_ram_bytes() -> u64 {
-    resolve_ram_bytes_or_default(detect_platform_ram_bytes())
+    *STATIC_RAM_BYTES.get_or_init(|| resolve_ram_bytes_or_default(detect_platform_ram_bytes()))
 }
 
 pub fn parse_linux_meminfo_bytes(content: &str) -> Option<u64> {
@@ -185,17 +228,14 @@ pub fn parse_nvidia_smi_output(output: &str) -> Option<(String, u64, u64)> {
 }
 
 fn probe_nvidia_smi() -> Option<(String, u64, u64)> {
-    let out = Command::new("nvidia-smi")
-        .args([
+    let txt = run_command_with_timeout(
+        "nvidia-smi",
+        &[
             "--query-gpu=name,memory.total,memory.free",
             "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let txt = String::from_utf8_lossy(&out.stdout);
+        ],
+        PROBE_TIMEOUT,
+    )?;
     parse_nvidia_smi_output(&txt)
 }
 
@@ -207,19 +247,21 @@ fn probe_macos_gpu_name() -> Option<String> {
     if std::env::consts::OS != "macos" {
         return None;
     }
-    let out = Command::new("sysctl")
-        .args(["-n", "machdep.cpu.brand_string"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    STATIC_MACOS_GPU_NAME
+        .get_or_init(|| {
+            let txt = run_command_with_timeout(
+                "sysctl",
+                &["-n", "machdep.cpu.brand_string"],
+                PROBE_TIMEOUT,
+            )?;
+            let s = txt.trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })
+        .clone()
 }
 
 pub fn compute_hwid_hash(salt: &str, hw: &Hardware) -> String {

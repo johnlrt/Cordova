@@ -23,6 +23,11 @@ describe('API error taxonomy and safe routing', () => {
 		expect(validateSafeNextPath('//evil.invalid/phish')).toBe('/dashboard');
 		expect(validateSafeNextPath('https://evil.invalid')).toBe('/dashboard');
 		expect(validateSafeNextPath('/\\evil.invalid')).toBe('/dashboard');
+		expect(validateSafeNextPath(' /dashboard')).toBe('/dashboard');
+		expect(validateSafeNextPath('/dashboard\tevil')).toBe('/dashboard');
+		expect(validateSafeNextPath('/dashboard\nLocation: evil')).toBe('/dashboard');
+		expect(validateSafeNextPath('/dashboard\\evil')).toBe('/dashboard');
+		expect(validateSafeNextPath('/dashboard\u0000')).toBe('/dashboard');
 		expect(validateSafeNextPath(null)).toBe('/dashboard');
 	});
 

@@ -1,4 +1,4 @@
-import { api } from '$lib/api';
+import { api, ApiError } from '$lib/api';
 import { setLiveUnauthorizedHandler, stopLiveConnection } from '$lib/live';
 import type { SessionView } from '$lib/types';
 
@@ -24,8 +24,8 @@ class SessionStore {
 			}
 			this.session = s;
 			return s;
-		} catch {
-			if (!ctrl.signal.aborted) {
+		} catch (err) {
+			if (!ctrl.signal.aborted && err instanceof ApiError && err.status === 401) {
 				this.session = null;
 				stopLiveConnection();
 			}

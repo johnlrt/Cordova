@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -170,11 +171,19 @@ func TestEndToEndPrivacySentinel(t *testing.T) {
 	assertNoSentinels(t, "cordova-event-publisher logs", []byte(pubProc.out.String()), sentinels)
 
 	// Audit 2: Prometheus metrics output
-	if mResp, err := http.Get(metricsURL); err == nil {
-		mb, _ := io.ReadAll(mResp.Body)
-		_ = mResp.Body.Close()
-		assertNoSentinels(t, "/metrics endpoint", mb, sentinels)
+	mResp, err := http.Get(metricsURL)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", metricsURL, err)
 	}
+	mb, readErr := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read %s body failed: %v", metricsURL, readErr)
+	}
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s returned status %d", metricsURL, mResp.StatusCode)
+	}
+	assertNoSentinels(t, "/metrics endpoint", mb, sentinels)
 
 	// Audit 3: Every single key & serialized value in live Redis
 	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
@@ -186,9 +195,13 @@ func TestEndToEndPrivacySentinel(t *testing.T) {
 	for _, k := range keys {
 		assertNoSentinels(t, "redis key name "+k, []byte(k), sentinels)
 		dump, err := rdb.Dump(context.Background(), k).Result()
-		if err == nil {
-			assertNoSentinels(t, "redis DUMP "+k, []byte(dump), sentinels)
+		if err != nil {
+			if errors.Is(err, redis.Nil) {
+				continue
+			}
+			t.Fatalf("redis DUMP %s failed: %v", k, err)
 		}
+		assertNoSentinels(t, "redis DUMP "+k, []byte(dump), sentinels)
 	}
 
 	// Audit 4: Every message published to all Kafka C7 topics

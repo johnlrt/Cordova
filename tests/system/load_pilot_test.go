@@ -364,10 +364,19 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mb, _ := io.ReadAll(mResp.Body)
+	mb, readErr := io.ReadAll(mResp.Body)
 	_ = mResp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read /metrics body: %v", readErr)
+	}
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics returned status %d", mResp.StatusCode)
+	}
 
-	resActive := parseMetric(string(mb), "cordova_reservations_active")
+	resActive, ok := parseMetric(string(mb), "cordova_reservations_active")
+	if !ok {
+		t.Fatalf("missing required metric cordova_reservations_active in /metrics response")
+	}
 	if resActive != 0 {
 		t.Fatalf("expected 0 leaked active reservations after drain, got %d", resActive)
 	}
@@ -410,12 +419,15 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 	_ = json.Marshal
 }
 
-func parseMetric(body, name string) int64 {
+func parseMetric(body, name string) (int64, bool) {
 	for _, line := range strings.Split(body, "\n") {
 		if strings.HasPrefix(line, name+" ") {
-			v, _ := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, name+" ")), 10, 64)
-			return v
+			v, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, name+" ")), 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			return v, true
 		}
 	}
-	return 0
+	return 0, false
 }

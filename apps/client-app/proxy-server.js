@@ -16,6 +16,13 @@ const HOST = '127.0.0.1';
 const PORT = parseInt(process.env.CORDOVA_CLIENT_PORT || '4173', 10) || 4173;
 const DEFAULT_SERVER = (process.env.CORDOVA_DEFAULT_SERVER || '').trim().replace(/\/+$/, '');
 const DEV_INSECURE_TLS = process.argv.includes('--dev-insecure-tls');
+const MAX_BODY_BYTES = 1024 * 1024;
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
 const SESSION_TOKEN = crypto.randomBytes(32).toString('hex');
 const SESSION_TOKEN_BUF = Buffer.from(SESSION_TOKEN, 'utf8');
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
@@ -63,6 +70,7 @@ function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS,
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
@@ -186,8 +194,19 @@ function handleProxyRequest(req, res, upstreamPath) {
   if (req.headers['content-type']) {
     forwardHeaders['Content-Type'] = req.headers['content-type'];
   }
-  if (req.headers['content-length']) {
-    forwardHeaders['Content-Length'] = req.headers['content-length'];
+  if (req.headers['content-length'] !== undefined) {
+    const rawCl = String(req.headers['content-length']).trim();
+    if (!/^\d+$/.test(rawCl)) {
+      return sendJson(res, 400, { error: { code: 'invalid_request', message: 'Invalid Content-Length' } });
+    }
+    const cl = Number.parseInt(rawCl, 10);
+    if (!Number.isSafeInteger(cl) || cl < 0) {
+      return sendJson(res, 400, { error: { code: 'invalid_request', message: 'Invalid Content-Length' } });
+    }
+    if (cl > MAX_BODY_BYTES) {
+      return sendJson(res, 413, { error: { code: 'payload_too_large', message: 'Request body exceeds 1 MiB limit' } });
+    }
+    forwardHeaders['Content-Length'] = String(cl);
   }
   if (req.headers['idempotency-key']) {
     forwardHeaders['Idempotency-Key'] = req.headers['idempotency-key'];
@@ -219,6 +238,7 @@ function handleProxyRequest(req, res, upstreamPath) {
     const outHeaders = {
       'Cache-Control': 'no-store',
       'X-Accel-Buffering': 'no',
+      ...SECURITY_HEADERS,
     };
     const passHeaders = ['content-type', 'x-request-id', 'retry-after'];
     for (const h of passHeaders) {
@@ -232,8 +252,10 @@ function handleProxyRequest(req, res, upstreamPath) {
     }
 
     upstreamRes.on('data', (chunk) => {
-      if (!res.writableEnded) {
-        res.write(chunk);
+      if (res.writableEnded) return;
+      if (!res.write(chunk)) {
+        upstreamRes.pause();
+        res.once('drain', () => upstreamRes.resume());
       }
     });
     upstreamRes.on('end', () => {
@@ -285,7 +307,35 @@ function handleProxyRequest(req, res, upstreamPath) {
     }
   });
 
-  req.pipe(upstreamReq);
+  let receivedBytes = 0;
+  let abortedForSize = false;
+  req.on('data', (chunk) => {
+    if (abortedForSize) return;
+    receivedBytes += chunk.length;
+    if (receivedBytes > MAX_BODY_BYTES) {
+      abortedForSize = true;
+      upstreamReq.destroy();
+      if (!res.headersSent) {
+        sendJson(res, 413, { error: { code: 'payload_too_large', message: 'Request body exceeds 1 MiB limit' } });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+      req.destroy();
+      return;
+    }
+    if (!upstreamReq.write(chunk)) {
+      req.pause();
+      upstreamReq.once('drain', () => req.resume());
+    }
+  });
+  req.on('end', () => {
+    if (!abortedForSize) {
+      upstreamReq.end();
+    }
+  });
+  req.on('error', () => {
+    upstreamReq.destroy();
+  });
 }
 
 const server = http.createServer((req, res) => {
@@ -347,6 +397,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {
       'Content-Type': entry.mime,
       'Cache-Control': 'no-store',
+      ...SECURITY_HEADERS,
       'Content-Length': payload.length,
     });
     if (req.method === 'HEAD') {

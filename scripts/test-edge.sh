@@ -33,8 +33,12 @@ trap cleanup EXIT
 
 docker network create "$NET_NAME" >/dev/null
 
-# Run Go gateway bound to host loopback and exposed as upstream 'server' to nginx container.
-export ADDR="0.0.0.0:18445"
+# Run Go gateway bound to the Docker bridge gateway (never 0.0.0.0) so nginx container can reach upstream 'server'.
+BIND_IP="$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)"
+if [ -z "$BIND_IP" ]; then
+  BIND_IP="127.0.0.1"
+fi
+export ADDR="${BIND_IP}:18445"
 export SNAP_PATH="$TMP/state.json"
 export STATIC_DIR="$ROOT/frontend/build"
 export DEV_MODE=1
@@ -45,27 +49,27 @@ export PUBLIC_ORIGIN="https://localhost:18443"
 SRV_PID=$!
 
 for _ in $(seq 1 40); do
-  if curl -sf "http://127.0.0.1:18445/healthz" >/dev/null; then break; fi
+  if curl -sf "http://${BIND_IP}:18445/healthz" >/dev/null; then break; fi
   sleep 0.2
 done
-curl -sf "http://127.0.0.1:18445/healthz" >/dev/null
+curl -sf "http://${BIND_IP}:18445/healthz" >/dev/null
 
 # Patch upstream port in a copy? No: nginx listens 8443 -> host container maps nginx -> upstream on host 18445?
 # Keep infra/nginx/nginx.conf unmodified by running a lightweight socat forwarder container or alias 'server' listening on 8080:
 # Instead, run nginx on bridge network with extra-host server:host-gateway if server listens :8080, OR let server bind 127.0.0.1:18080 only if free.
 # Better yet: let's launch nginx with --network host? Wait: upstream server:8080 needs DNS 'server'. If no port 8080 conflict exists, listen :8080 directly or check!
-if python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(0.2); sys.exit(0 if s.connect_ex(("127.0.0.1",8080))!=0 else 1)'; then
+if python3 -c 'import socket,sys; ip=sys.argv[1]; s=socket.socket(); s.settimeout(0.2); sys.exit(0 if s.connect_ex((ip,8080))!=0 else 1)' "$BIND_IP"; then
   kill "$SRV_PID" 2>/dev/null || true
   wait "$SRV_PID" 2>/dev/null || true
-  export ADDR="0.0.0.0:8080"
+  export ADDR="${BIND_IP}:8080"
   "$ROOT/server/bin/cordova-server" >"$TMP/server.log" 2>&1 &
   SRV_PID=$!
   for _ in $(seq 1 40); do
-    if curl -sf "http://127.0.0.1:8080/healthz" >/dev/null; then break; fi
+    if curl -sf "http://${BIND_IP}:8080/healthz" >/dev/null; then break; fi
     sleep 0.2
   done
 else
-  echo "FAIL: port 8080 already in use on host" >&2
+  echo "FAIL: port 8080 already in use on ${BIND_IP}" >&2
   exit 1
 fi
 
@@ -77,7 +81,7 @@ cp "$ROOT/.local/certs/server.crt" "$ROOT/.local/certs/server.key" "$TMP/nginx-c
 chmod 644 "$TMP/nginx-certs/server.crt" "$TMP/nginx-certs/server.key"
 
 echo "[1/7] Running nginx -t config validation..."
-docker run --rm --read-only \
+MSYS_NO_PATHCONV=1 docker run --rm --read-only \
   --tmpfs /var/cache/nginx:mode=1777 \
   --tmpfs /var/run:mode=1777 \
   --tmpfs /tmp:mode=1777 \
@@ -88,7 +92,7 @@ docker run --rm --read-only \
   "$NGINX_IMAGE" nginx -e /dev/stderr -t
 
 echo "[2/7] Starting nginx TLS edge container ($NGINX_IMAGE)..."
-docker run -d --name "$NGINX_NAME" \
+MSYS_NO_PATHCONV=1 docker run -d --name "$NGINX_NAME" \
   --read-only \
   --tmpfs /var/cache/nginx:mode=1777 \
   --tmpfs /var/run:mode=1777 \

@@ -30,7 +30,11 @@ func sanitizeLogVal(s string) string {
 func main() {
 	lockPath := strings.TrimSpace(os.Getenv("PAYMENTS_LOCK_FILE"))
 	if lockPath == "" {
-		lockPath = "/tmp/cordova-payments.lock"
+		if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+			lockPath = filepath.Join(cacheDir, "cordova", "payments.lock")
+		} else {
+			lockPath = filepath.Join(".local", "cordova-payments.lock")
+		}
 	}
 	writerLock, err := worker.AcquireWriterLock(lockPath)
 	if err != nil {

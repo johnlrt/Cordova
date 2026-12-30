@@ -63,7 +63,15 @@ func main() {
 	log.Println("cordova-event-publisher started")
 
 	if rs != nil {
-		pub := events.NewOutboxPublisher(rs, bus, events.DefaultOutboxGroup, "event-publisher")
+		consumerName := strings.TrimSpace(os.Getenv("OUTBOX_CONSUMER_NAME"))
+		if consumerName == "" {
+			if host, hErr := os.Hostname(); hErr == nil && strings.TrimSpace(host) != "" {
+				consumerName = "event-publisher-" + strings.TrimSpace(host)
+			} else {
+				consumerName = "event-publisher-" + uuid.NewString()[:8]
+			}
+		}
+		pub := events.NewOutboxPublisher(rs, bus, events.DefaultOutboxGroup, consumerName)
 		if err := pub.EnsureGroups(ctx); err != nil {
 			log.Fatalf("ensure outbox groups: %v", err)
 		}

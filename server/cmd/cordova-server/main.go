@@ -482,7 +482,9 @@ func main() {
 		}
 		go func() {
 			log.Printf("metrics listening on %s", strings.NewReplacer("\r", "", "\n", "").Replace(metricsAddr)) // #nosec G706 -- operator startup env config sanitized
-			_ = metricsSrv.ListenAndServe()
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("metrics server error: %v", err)
+			}
 		}()
 	}
 

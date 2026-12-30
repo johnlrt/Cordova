@@ -5,17 +5,23 @@ import (
 	"errors"
 	"hash/fnv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/ledger"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
 	"github.com/johnlrt/deliciouscow/server/internal/router"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 	"github.com/johnlrt/deliciouscow/server/internal/types"
+	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
+
+// verificationBudgetMu serializes remaining-budget check + ExecPayShadow across shadow and canary verification.
+var verificationBudgetMu sync.Mutex
 
 const (
 	DefaultShadowSampleRate = 0.01                       // 1% dispatch-time verification sampling per PLAN/A11
@@ -47,6 +53,25 @@ type ShadowSampler struct {
 	ShortfallBudget         atomic.Int64
 	SamplesPaid             atomic.Int64
 	Metrics                 *observability.Metrics
+	OnMismatch              func(ctx context.Context, primaryNodeID, requestID string, outcome *ShadowOutcome)
+}
+
+// EscalateShadowMismatch quarantines and holds a node for a confirmed a11_shadow_mismatch.
+func (s *ShadowSampler) EscalateShadowMismatch(
+	ctx context.Context,
+	st store.Store,
+	rtr *router.Router,
+	hub *ws.Hub,
+	bus events.Bus,
+	primaryNodeID string,
+	requestID string,
+) error {
+	now := time.Now().UTC()
+	if st != nil {
+		now = st.Now().UTC()
+	}
+	_, err := QuarantineAndHoldNode(ctx, st, rtr, hub, bus, primaryNodeID, "system:a11", "a11_shadow_mismatch:"+requestID, now)
+	return err
 }
 
 func NewShadowSampler(rate float64) *ShadowSampler {
@@ -181,6 +206,30 @@ func (s *ShadowSampler) ExecuteConcurrent(
 		return out, nil
 	}
 
+	var primaryOutput string
+	if primaryCh != nil {
+		select {
+		case pOut, ok := <-primaryCh:
+			if !ok {
+				return out, nil
+			}
+			primaryOutput = pOut
+		case <-ctx.Done():
+			return out, nil
+		}
+	}
+	defer func() {
+		primaryOutput = ""
+	}()
+
+	// Validate plausibility before paying the foreign shadow node.
+	plaus, suspicious := ComparePlausibility(primaryOutput, shadowOutput, elapsed, viaTor)
+	out.Plausible = plaus
+	out.SuspiciousMismatch = suspicious
+	if suspicious && s.OnMismatch != nil {
+		s.OnMismatch(ctx, primaryNodeID, requestID, out)
+	}
+
 	inRate, _ := types.ParseMoney(string(model.InputRatePiconeroPerMillion))
 	outRate, _ := types.ParseMoney(string(model.OutputRatePiconeroPerMillion))
 	_, shadowCredit, _, calcErr := ledger.ComputeSettlement(inputTokens, outTok, inRate, outRate, model.OwnerShareBps)
@@ -188,18 +237,21 @@ func (s *ShadowSampler) ExecuteConcurrent(
 		shadowCredit = 1
 	}
 
-	rem, bErr := s.RemainingBudget(ctx, st)
-	if bErr != nil || rem < shadowCredit {
-		s.ShortfallBudget.Add(1)
-		out.ShortfallReason = "budget_exhausted"
-		return out, nil
-	}
-
 	now := time.Now().UTC()
 	if st != nil {
 		now = st.Now().UTC()
 	}
+
+	verificationBudgetMu.Lock()
+	rem, bErr := s.RemainingBudget(ctx, st)
+	if bErr != nil || rem < shadowCredit {
+		verificationBudgetMu.Unlock()
+		s.ShortfallBudget.Add(1)
+		out.ShortfallReason = "budget_exhausted"
+		return out, nil
+	}
 	applied, err := ledger.ExecPayShadow(ctx, st, "shadow:"+requestID, claim.OwnerAccountID, requestID, shadowCredit, now)
+	verificationBudgetMu.Unlock()
 	if err != nil {
 		return out, err
 	}
@@ -222,26 +274,6 @@ func (s *ShadowSampler) ExecuteConcurrent(
 	if s.Metrics != nil {
 		s.Metrics.ShadowSamplesTotal.Add(1)
 	}
-
-	var primaryOutput string
-	if primaryCh != nil {
-		select {
-		case pOut, ok := <-primaryCh:
-			if !ok {
-				return out, nil
-			}
-			primaryOutput = pOut
-		case <-ctx.Done():
-			return out, nil
-		}
-	}
-	defer func() {
-		primaryOutput = ""
-	}()
-
-	plaus, suspicious := ComparePlausibility(primaryOutput, shadowOutput, elapsed, viaTor)
-	out.Plausible = plaus
-	out.SuspiciousMismatch = suspicious
 	return out, nil
 }
 

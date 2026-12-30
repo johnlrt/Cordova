@@ -70,7 +70,7 @@ echo "[2/5] Building and starting dev Compose stack..."
 BASE_URL="https://127.0.0.1:8443"
 CURL_BIN="curl"
 if ! command -v curl >/dev/null 2>&1; then
-  CURL_BIN="docker run --rm --network host curlimages/curl:8.12.1"
+  CURL_BIN="docker run --rm --network host curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6"
 fi
 
 echo "[3/5] Checking web UI and auth/billing flow via nginx ($BASE_URL)..."

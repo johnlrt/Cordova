@@ -12,6 +12,8 @@
 
 	let node = $state<Node | null>(null);
 	let newName = $state('');
+	let nameDirty = $state(false);
+	let loadedId = '';
 	let loading = $state(true);
 	let renaming = $state(false);
 	let revokeOpen = $state(false);
@@ -26,7 +28,9 @@
 			const res = await api.getNode(id, signal);
 			if (signal?.aborted || gen !== sessionStore.generation) return;
 			node = res;
-			newName = res.name;
+			if (!nameDirty) {
+				newName = res.name;
+			}
 			err = '';
 		} catch (x: unknown) {
 			if (!signal?.aborted && gen === sessionStore.generation) {
@@ -43,6 +47,7 @@
 	const reloader = createDebouncedReloader((signal) => load(signal), 250);
 
 	onMount(() => {
+		loadedId = page.params.id ?? '';
 		reloader.runNow();
 		const stopLive = connectLive((topic) => {
 			if (topic === 'nodes' || topic === 'billing') reloader.schedule();
@@ -51,6 +56,19 @@
 			reloader.dispose();
 			stopLive();
 		};
+	});
+
+	$effect(() => {
+		const nextId = page.params.id ?? '';
+		if (loadedId && nextId !== loadedId) {
+			loadedId = nextId;
+			nameDirty = false;
+			loading = true;
+			node = null;
+			err = '';
+			msg = '';
+			reloader.runNow();
+		}
 	});
 
 	async function rename(e: Event) {
@@ -62,6 +80,7 @@
 		try {
 			node = await api.renameNode(node.id, newName.trim());
 			newName = node.name;
+			nameDirty = false;
 			msg = 'Node name updated.';
 		} catch (x: unknown) {
 			err = x instanceof Error ? x.message : 'Failed to rename node.';
@@ -205,7 +224,7 @@
 		<form class="row" onsubmit={rename}>
 			<label>
 				Rename node
-				<input bind:value={newName} required maxlength="64" />
+				<input bind:value={newName} oninput={() => (nameDirty = true)} required maxlength="64" />
 			</label>
 			<button type="submit" disabled={renaming}>{renaming ? 'Saving…' : 'Save name'}</button>
 			<button type="button" class="del" onclick={() => (revokeOpen = true)}>Revoke node</button>

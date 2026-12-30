@@ -225,7 +225,6 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		nodeIdxCmd   *redis.StringSliceCmd
 		holdIdxCmd   *redis.StringSliceCmd
 		nonceIdxCmd  *redis.StringSliceCmd
-		jtiCmd       *redis.MapStringStringCmd
 		reqIdxCmd    *redis.StringSliceCmd
 		reqActiveCmd *redis.MapStringStringCmd
 		idemIdxCmd   *redis.StringSliceCmd
@@ -257,7 +256,6 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 		nodeIdxCmd = pipe.SMembers(ctx, r.k("nodes:idx"))
 		holdIdxCmd = pipe.SMembers(ctx, r.k("holds:idx"))
 		nonceIdxCmd = pipe.SMembers(ctx, r.k("nonces:idx"))
-		jtiCmd = pipe.HGetAll(ctx, r.k("jtis"))
 		reqIdxCmd = pipe.LRange(ctx, r.k("requests:idx"), 0, -1)
 		reqActiveCmd = pipe.HGetAll(ctx, r.k("requests:active"))
 		idemIdxCmd = pipe.SMembers(ctx, r.k("idems:idx"))
@@ -295,11 +293,6 @@ func (r *RedisStore) loadTx(ctx context.Context, cmdable redis.Cmdable) (*Tx, er
 	for k, v := range totpCmd.Val() {
 		if sv, perr := strconv.ParseInt(v, 10, 64); perr == nil {
 			t.UsedTOTPSteps[k] = sv
-		}
-	}
-	for k, v := range jtiCmd.Val() {
-		if ts, perr := time.Parse(time.RFC3339Nano, v); perr == nil {
-			t.UsedJTIs[k] = ts
 		}
 	}
 	for k, v := range reqActiveCmd.Val() {
@@ -765,7 +758,6 @@ func (r *RedisStore) diffPersistTx(ctx context.Context, pipe redis.Pipeliner, be
 	diffStringHash(ctx, pipe, r.k("key-by-hash"), before.keyHashIdx, after.keyHashIdx)
 	diffStringHash(ctx, pipe, r.k("user-codes"), before.ucodeIdx, after.ucodeIdx)
 	diffStringHash(ctx, pipe, r.k("device-codes"), before.dcodeIdx, after.dcodeIdx)
-	diffStringHash(ctx, pipe, r.k("jtis"), before.usedJTIs, after.usedJTIs)
 
 	beforeTotp := make(map[string]string, len(before.totpSteps))
 	for k, v := range before.totpSteps {

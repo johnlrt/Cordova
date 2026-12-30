@@ -97,17 +97,17 @@ if command -v redis-cli >/dev/null 2>&1; then
     fi
   fi
   redis-cli "${REDIS_CLI_ARGS[@]}" --rdb "$BUNDLE_DIR/dump.rdb" >/dev/null
-  LEDGER_HEAD="$(redis-cli "${REDIS_CLI_ARGS[@]}" GET "${REDIS_PREFIX}ledger-head" 2>/dev/null || echo "")"
-  LEDGER_COUNT="$(redis-cli "${REDIS_CLI_ARGS[@]}" XLEN "${REDIS_PREFIX}ledger" 2>/dev/null || echo "0")"
-  redis-cli "${REDIS_CLI_ARGS[@]}" --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw" 2>/dev/null || : > "$BUNDLE_DIR/ledger-stream.raw"
+  LEDGER_HEAD="$(redis-cli "${REDIS_CLI_ARGS[@]}" GET "${REDIS_PREFIX}ledger-head")"
+  LEDGER_COUNT="$(redis-cli "${REDIS_CLI_ARGS[@]}" XLEN "${REDIS_PREFIX}ledger")"
+  redis-cli "${REDIS_CLI_ARGS[@]}" --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw"
   unset REDISCLI_AUTH
 elif command -v docker >/dev/null 2>&1 && [ -n "${REDIS_CONTAINER:-}" ]; then
   MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli --rdb /tmp/cordova-dump.rdb >/dev/null
   docker cp "${REDIS_CONTAINER}:/tmp/cordova-dump.rdb" "$BUNDLE_DIR/dump.rdb"
   MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" rm -f /tmp/cordova-dump.rdb
-  LEDGER_HEAD="$(MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli GET "${REDIS_PREFIX}ledger-head" 2>/dev/null || echo "")"
-  LEDGER_COUNT="$(MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli XLEN "${REDIS_PREFIX}ledger" 2>/dev/null || echo "0")"
-  MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw" 2>/dev/null || : > "$BUNDLE_DIR/ledger-stream.raw"
+  LEDGER_HEAD="$(MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli GET "${REDIS_PREFIX}ledger-head")"
+  LEDGER_COUNT="$(MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli XLEN "${REDIS_PREFIX}ledger")"
+  MSYS_NO_PATHCONV=1 docker exec "$REDIS_CONTAINER" redis-cli --raw XRANGE "${REDIS_PREFIX}ledger" - + > "$BUNDLE_DIR/ledger-stream.raw"
 else
   echo "FAIL: neither local redis-cli nor REDIS_CONTAINER provided for coherent RDB export" >&2
   exit 1
@@ -136,12 +136,28 @@ PY
     chmod 600 "$CURL_CFG"
     CURL_CFG_ARGS=(-K "$CURL_CFG")
   fi
-  curl -sf "${CURL_CFG_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
+  STORE_RESP="$(curl -sf "${CURL_CFG_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
     -H "Content-Type: application/json" \
-    -d '{"jsonrpc":"2.0","id":"snap","method":"store","params":{}}' >/dev/null
-  WALLET_HEIGHT="$(curl -sf "${CURL_CFG_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
+    -d '{"jsonrpc":"2.0","id":"snap","method":"store","params":{}}')"
+  python3 - "$STORE_RESP" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+if data.get("error"):
+    sys.stderr.write(f"FAIL: monero-wallet-rpc store error: {data['error']}\n")
+    sys.exit(1)
+PY
+  HEIGHT_RESP="$(curl -sf "${CURL_CFG_ARGS[@]}" -X POST "${MONERO_WALLET_RPC}/json_rpc" \
     -H "Content-Type: application/json" \
-    -d '{"jsonrpc":"2.0","id":"h","method":"get_height","params":{}}' | python3 -c 'import sys,json; print(json.load(sys.stdin).get("result",{}).get("height",0))' 2>/dev/null || echo "0")"
+    -d '{"jsonrpc":"2.0","id":"h","method":"get_height","params":{}}')"
+  WALLET_HEIGHT="$(python3 - "$HEIGHT_RESP" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+if data.get("error"):
+    sys.stderr.write(f"FAIL: monero-wallet-rpc get_height error: {data['error']}\n")
+    sys.exit(1)
+print(data["result"]["height"])
+PY
+)"
 fi
 
 WALLET_TAR=""
@@ -276,18 +292,19 @@ PASS_ARG="$WORK_DIR/pass"
 if command -v cygpath >/dev/null 2>&1; then
   PASS_ARG="$(cygpath -m "$PASS_ARG")"
 fi
-openssl enc -aes-256-cbc -pbkdf2 -salt -pass "file:$PASS_ARG" -in "$ARCHIVE_PLAIN" -out "$ENC_OUT"
+openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass "file:$PASS_ARG" -in "$ARCHIVE_PLAIN" -out "$ENC_OUT"
 python3 - "$WORK_DIR/pass" "$ENC_OUT" "${ENC_OUT}.hmac" <<'PY'
-import hashlib, hmac, sys
+import hashlib, hmac, os, sys
 pass_path, ct_path, hmac_path = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(pass_path, "rb") as f:
     pw = f.read()
-mac_key = hashlib.sha256(b"cordova-backup-mac-v1:" + pw).digest()
+salt = os.urandom(16)
+mac_key = hashlib.pbkdf2_hmac("sha256", pw, b"cordova-backup-mac-v2:" + salt, 600000, dklen=32)
 with open(ct_path, "rb") as f:
     ct = f.read()
 tag = hmac.new(mac_key, ct, hashlib.sha256).hexdigest()
 with open(hmac_path, "w") as f:
-    f.write(tag + "\n")
+    f.write(f"{salt.hex()}:{tag}\n")
 PY
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$(dirname "$ENC_OUT")" && sha256sum "$(basename "$ENC_OUT")" > "$(basename "$ENC_OUT").sha256")

@@ -158,7 +158,7 @@ if updAnalytics and analyticsKey ~= '' then
 end
 
 if liveKey ~= '' and ARGV[2] ~= '' then
-  local rev = redis.call('HINCRBY', revKey, ARGV[2] .. ':' .. ARGV[3], 1)
+  local rev = redis.call('HINCRBY', revKey, ARGV[2] .. ':' .. ARGV[3] .. ':' .. ARGV[4], 1)
   redis.call('XADD', liveKey, 'MAXLEN', '~', 10000, '*',
     'event_id', ARGV[5],
     'topic', ARGV[3],

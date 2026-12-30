@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -53,9 +54,10 @@ type BenchmarkOutcome struct {
 // BenchmarkTracker evaluates C6 capacity/speed benchmarks using server-measured timings & token counts,
 // reserving 20% memory headroom and disqualifying models after 2 consecutive <2 tok/s or >30s TTFT runs.
 type BenchmarkTracker struct {
-	st      store.Store
-	bus     events.Bus
-	Metrics *observability.Metrics
+	st                store.Store
+	bus               events.Bus
+	Metrics           *observability.Metrics
+	BenchmarkFailures atomic.Int64
 
 	mu          sync.Mutex
 	consecFails map[string]int // nodeID:modelID -> consecutive failure count
@@ -156,19 +158,34 @@ func (b *BenchmarkTracker) RecordResult(
 	}
 
 	key := ch.NodeID + ":" + ch.ModelID
-	b.mu.Lock()
 	if failReason != "" {
-		b.consecFails[key]++
+		var count int
+		if rs, ok := b.st.(*store.RedisStore); ok && rs != nil {
+			if n, rErr := rs.Client().HIncrBy(ctx, rs.KeyPrefix()+"benchmark-fails", key, 1).Result(); rErr == nil {
+				count = int(n)
+			}
+		}
+		b.mu.Lock()
+		if count > 0 {
+			b.consecFails[key] = count
+		} else {
+			b.consecFails[key]++
+			count = b.consecFails[key]
+		}
+		b.mu.Unlock()
 		out.Passed = false
 		out.FailureReason = failReason
-		if b.consecFails[key] >= 2 {
+		if count >= 2 {
 			out.Disqualified = true
 		}
-		if b.Metrics != nil {
-			b.Metrics.CanaryFailuresTotal.Add(1)
-		}
+		b.BenchmarkFailures.Add(1)
 	} else {
+		if rs, ok := b.st.(*store.RedisStore); ok && rs != nil {
+			_ = rs.Client().HDel(ctx, rs.KeyPrefix()+"benchmark-fails", key).Err()
+		}
+		b.mu.Lock()
 		b.consecFails[key] = 0
+		b.mu.Unlock()
 		out.Passed = true
 		slots := completedSlots
 		if estimatedPerSlotBytes > 0 && safeCap > 0 {
@@ -181,10 +198,9 @@ func (b *BenchmarkTracker) RecordResult(
 		}
 		out.CalibratedMaxSlots = slots
 	}
-	b.mu.Unlock()
 
 	if b.st != nil {
-		_ = b.st.WithLock(func(tx *store.Tx) error {
+		if wErr := b.st.WithLock(func(tx *store.Tx) error {
 			rec, ok := tx.Nodes[ch.NodeID]
 			if !ok {
 				return nil
@@ -214,7 +230,9 @@ func (b *BenchmarkTracker) RecordResult(
 			}
 			store.EmitEventLocked(tx, rec.OwnerAccountID, "nodes", rec.ID)
 			return nil
-		})
+		}); wErr != nil {
+			return nil, wErr
+		}
 	}
 
 	nodeCopy := ch.NodeID

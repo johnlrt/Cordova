@@ -581,15 +581,16 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 
 	prep, err := rpc.PreparePayout(ctx, destinations)
 	if err != nil || prep == nil || len(prep.TxMetadataList) == 0 {
-		// Lost or failed PreparePayout reply -> mark queued records as "unknown", NEVER recreate or cancel blindly.
+		// PreparePayout runs with do_not_relay=true, so RPC failure/empty metadata has not broadcast on-chain.
+		// Keep records in "queued" so the next cycle can safely resume/retry them; reserve "unknown" strictly
+		// for ambiguous post-RelayTx states.
 		_ = st.WithLock(func(tx *store.Tx) error {
 			candSet := map[string]bool{}
 			for _, c := range cands {
 				candSet[c.payoutID] = true
 			}
 			for i := range tx.Payouts {
-				if candSet[tx.Payouts[i].ID] {
-					tx.Payouts[i].Status = "unknown"
+				if candSet[tx.Payouts[i].ID] && tx.Payouts[i].Status == "queued" {
 					tx.Payouts[i].UpdatedAt = st.Now().UTC()
 				}
 			}

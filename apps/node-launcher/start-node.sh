@@ -145,21 +145,44 @@ SAVED_CA_CERT=""
 SAVED_LLAMA_BIN=""
 SAVED_MODEL_ID="$DEFAULT_MODEL_ID"
 
-if [ -f "$STATE_FILE" ]; then
-  # shellcheck source=/dev/null
-  . "$STATE_FILE" || true
-fi
+load_state() {
+  [ -f "$STATE_FILE" ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|'#'*) continue ;;
+      *=*)
+        key="${line%%=*}"
+        val="${line#*=}"
+        ;;
+      *) continue ;;
+    esac
+    case "$key" in
+      SAVED_SERVER_URL) SAVED_SERVER_URL="$val" ;;
+      SAVED_NODE_NAME)  SAVED_NODE_NAME="$val" ;;
+      SAVED_CA_CERT)    SAVED_CA_CERT="$val" ;;
+      SAVED_LLAMA_BIN)  SAVED_LLAMA_BIN="$val" ;;
+      SAVED_MODEL_ID)   SAVED_MODEL_ID="$val" ;;
+    esac
+  done < "$STATE_FILE"
+}
+
+load_state
 
 save_state() {
   mkdir -p "$CONFIG_BASE"
-  umask 077
-  cat > "$STATE_FILE" <<EOF
-SAVED_SERVER_URL=$(printf '%q' "$SERVER_URL")
-SAVED_NODE_NAME=$(printf '%q' "$NODE_NAME")
-SAVED_CA_CERT=$(printf '%q' "$CA_CERT")
-SAVED_LLAMA_BIN=$(printf '%q' "$LLAMA_BIN")
-SAVED_MODEL_ID=$(printf '%q' "$CATALOG_MODEL")
+  (
+    umask 077
+    cat > "$STATE_FILE" <<EOF
+SAVED_SERVER_URL=${SERVER_URL}
+SAVED_NODE_NAME=${NODE_NAME}
+SAVED_CA_CERT=${CA_CERT}
+SAVED_LLAMA_BIN=${LLAMA_BIN}
+SAVED_MODEL_ID=${CATALOG_MODEL}
 EOF
+  )
+  chmod 600 "$STATE_FILE" 2>/dev/null || true
 }
 
 banner "CORDOVA NODE LAUNCHER (PC #2 — RTX 3050 4 GB VRAM)"

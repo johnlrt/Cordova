@@ -11,18 +11,37 @@ if (-not (Test-Path $SigPath)) { throw "Missing required signature SHA256SUMS.si
 
 $CosignKey = $env:COSIGN_PUBKEY
 $PemKey = if ($PublicKeyPath) { $PublicKeyPath } else { $env:RELEASE_PUBKEY_PEM }
+$BundlePath = Join-Path $ReleaseDir "SHA256SUMS.bundle"
 if ($CosignKey -and (Get-Command cosign -ErrorAction SilentlyContinue)) {
-  & cosign verify-blob --key $CosignKey --signature $SigPath $SumsPath
+  if (Test-Path $BundlePath) {
+    & cosign verify-blob --key $CosignKey --bundle $BundlePath $SumsPath
+  } else {
+    & cosign verify-blob --key $CosignKey --insecure-ignore-tlog --signature $SigPath $SumsPath
+  }
   if ($LASTEXITCODE -ne 0) { throw "cosign signature verification failed for $SumsPath" }
 } elseif ($PemKey -and (Test-Path $PemKey) -and (Get-Command openssl -ErrorAction SilentlyContinue)) {
-  & openssl dgst -sha256 -verify $PemKey -signature $SigPath $SumsPath
+  $KeyText = (& openssl pkey -pubin -in $PemKey -text -noout 2>$null) | Out-String
+  if ($KeyText -match "(?i)ed25519") {
+    & openssl pkeyutl -verify -rawin -pubin -inkey $PemKey -sigfile $SigPath -in $SumsPath
+  } else {
+    & openssl dgst -sha256 -verify $PemKey -signature $SigPath $SumsPath
+  }
   if ($LASTEXITCODE -ne 0) { throw "openssl signature verification failed for $SumsPath" }
 } else {
   throw "Signature verification required (provide COSIGN_PUBKEY+cosign or -PublicKeyPath/RELEASE_PUBKEY_PEM+openssl)"
 }
 
 $TargetName = Split-Path $ArchiveFile -Leaf
-$ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ArchiveFile).Hash.ToLowerInvariant()
+$TargetPath = $ArchiveFile
+if (-not (Test-Path $TargetPath)) {
+  $FallbackPath = Join-Path $ReleaseDir $TargetName
+  if (Test-Path $FallbackPath) {
+    $TargetPath = $FallbackPath
+  } else {
+    throw "Missing archive $ArchiveFile (also checked $FallbackPath)"
+  }
+}
+$ActualHash = (Get-FileHash -Algorithm SHA256 -Path $TargetPath).Hash.ToLowerInvariant()
 $MatchesFound = 0
 foreach ($line in Get-Content $SumsPath) {
   if ($line -match "^([0-9a-fA-F]{64})\s+\*?(.+)$") {

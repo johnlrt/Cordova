@@ -384,6 +384,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		var conflictCode string
 		var origReqID string
 		if err := s.Store.WithLock(func(tx *store.Tx) error {
+			for k, rec := range tx.Idempotency {
+				if rec != nil && now.Sub(rec.CreatedAt) > 24*time.Hour {
+					delete(tx.Idempotency, k)
+				}
+			}
 			if existing, exists := tx.Idempotency[scopeKey]; exists {
 				origReqID = existing.RequestID
 				if subtle.ConstantTimeCompare([]byte(existing.BodyDigest), []byte(bodyDigest)) != 1 {
@@ -543,6 +548,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	tried := make(map[string]bool)
 	triedOwners := make(map[string]bool)
 	for attemptNum := 1; attemptNum <= 2; attemptNum++ {
+		if attemptNum > 1 && shadowDone != nil {
+			finishShadow("", false)
+			<-shadowDone
+			shadowCancel = nil
+			shadowPrimaryCh = nil
+			shadowDone = nil
+			shadowCloseOnce = sync.Once{}
+		}
 		finalText.Reset()
 		finishReason = "stop"
 		var firstTokenMS *int64
@@ -947,10 +960,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					} else {
 						finishReason = "stop"
 					}
-					if ev.ClaimedOutputTokens > 0 || ev.ClaimedInputTokens > 0 {
-						claimedOutTok = ev.ClaimedOutputTokens
-						hasClaimedOut = true
-					}
+					claimedOutTok = ev.ClaimedOutputTokens
+					hasClaimedOut = true
 					finalizeComplete = true
 					break loop
 				case "error":
@@ -1631,5 +1642,12 @@ func (s *Server) runShadowSampleConcurrent(
 	}
 	if out != nil && out.SuspiciousMismatch {
 		log.Printf("antifraud signal=a11_shadow_mismatch request_id=%s primary_node=%s foreign_node=%s", requestID, primaryNodeID, out.ForeignNodeID)
+		var bus events.Bus
+		if s.Hub != nil {
+			bus = s.Hub.Bus()
+		}
+		if eErr := s.ShadowSampler.EscalateShadowMismatch(ctx, s.Store, s.Router, s.Hub, bus, primaryNodeID, requestID); eErr != nil {
+			log.Printf("antifraud shadow escalation error: request_id=%s primary_node=%s err=%v", requestID, primaryNodeID, eErr)
+		}
 	}
 }

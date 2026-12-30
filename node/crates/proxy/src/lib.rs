@@ -45,6 +45,9 @@ impl fmt::Display for ProxyConfig {
 }
 
 const SOCKS5_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn percent_decode_component(raw: &str) -> Result<String> {
     let bytes = raw.as_bytes();
@@ -137,7 +140,10 @@ pub fn build_http_client_pinned(
     proxy_url: Option<&str>,
     pinned_resolve: Option<(&str, &[std::net::SocketAddr])>,
 ) -> Result<Client> {
-    let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT);
     if let Some((host, addrs)) = pinned_resolve {
         builder = builder.resolve_to_addrs(host, addrs);
     }
@@ -149,6 +155,8 @@ pub fn build_http_client_pinned(
             p = p.basic_auth(u, cfg.password.as_deref().unwrap_or(""));
         }
         builder = builder.proxy(p);
+    } else {
+        builder = builder.no_proxy();
     }
     if let Some(path) = effective_ca_cert_path(ca_cert) {
         let pem = std::fs::read(&path)
@@ -211,7 +219,7 @@ pub async fn socks5h_connect(
     .with_context(|| format!("fail-closed: unable to reach SOCKS5h proxy {}", proxy))?;
 
     // 1. Greeting
-    let has_auth = proxy.username.is_some();
+    let has_auth = proxy.username.is_some() || proxy.password.is_some();
     if has_auth {
         tokio::time::timeout(
             SOCKS5_IO_TIMEOUT,
@@ -239,6 +247,12 @@ pub async fn socks5h_connect(
     match method_rep[1] {
         0x00 => {}
         0x02 => {
+            if !has_auth {
+                bail!(
+                    "SOCKS5h proxy {} selected unoffered auth method 0x02",
+                    proxy
+                );
+            }
             let user = proxy.username.as_deref().unwrap_or("");
             let pass = proxy.password.as_deref().unwrap_or("");
             if user.len() > 255 || pass.len() > 255 {
@@ -257,7 +271,7 @@ pub async fn socks5h_connect(
             tokio::time::timeout(SOCKS5_IO_TIMEOUT, stream.read_exact(&mut auth_rep))
                 .await
                 .map_err(|_| anyhow::anyhow!("SOCKS5h auth read timed out"))??;
-            if auth_rep[1] != 0x00 {
+            if auth_rep[0] != 0x01 || auth_rep[1] != 0x00 {
                 bail!("SOCKS5h proxy {} rejected credentials", proxy);
             }
         }
@@ -338,9 +352,13 @@ pub async fn connect_ws_stream_with_options(
     allow_insecure_transport: bool,
 ) -> Result<WsSocket> {
     let parsed = Url::parse(ws_url).context("invalid websocket URL")?;
-    let host = parsed
+    let raw_host = parsed
         .host_str()
-        .ok_or_else(|| anyhow::anyhow!("websocket URL missing host"))?
+        .ok_or_else(|| anyhow::anyhow!("websocket URL missing host"))?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
         .to_string();
     let is_tls = match parsed.scheme() {
         "wss" => true,
@@ -362,9 +380,13 @@ pub async fn connect_ws_stream_with_options(
         let px = parse_socks5h_url(px_raw)?;
         socks5h_connect(&px, &host, port).await?
     } else {
-        TcpStream::connect((host.as_str(), port))
-            .await
-            .with_context(|| format!("connect TCP {}:{}", host, port))?
+        tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("connect TCP {}:{} timed out", host, port))?
+        .with_context(|| format!("connect TCP {}:{}", host, port))?
     };
 
     let boxed: BoxedStream = if is_tls {
@@ -372,7 +394,10 @@ pub async fn connect_ws_stream_with_options(
         let connector = TlsConnector::from(tls_cfg);
         let server_name = rustls_pki_types::ServerName::try_from(host.clone())
             .map_err(|_| anyhow::anyhow!("invalid TLS hostname {}", host))?;
-        let tls_stream = connector.connect(server_name, tcp).await?;
+        let tls_stream =
+            tokio::time::timeout(WS_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| anyhow::anyhow!("TLS handshake timed out for {}", host))??;
         Box::new(tls_stream)
     } else {
         Box::new(tcp)
@@ -387,8 +412,12 @@ pub async fn connect_ws_stream_with_options(
         max_frame_size: Some(1_048_576),
         ..Default::default()
     };
-    let (ws_stream, _) =
-        tokio_tungstenite::client_async_with_config(req, boxed, Some(ws_cfg)).await?;
+    let (ws_stream, _) = tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        tokio_tungstenite::client_async_with_config(req, boxed, Some(ws_cfg)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("websocket handshake timed out for {}", host))??;
     Ok(ws_stream)
 }
 
@@ -490,5 +519,50 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("ws://"));
+    }
+
+    #[tokio::test]
+    async fn test_socks5h_rejects_unoffered_auth_and_bad_auth_version() {
+        // Case 1: no credentials offered, server selects 0x02 anyway -> reject
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let s1 = tokio::spawn(async move {
+            let (mut s, _) = l1.accept().await.unwrap();
+            let mut g = [0u8; 3];
+            s.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [0x05, 0x01, 0x00]);
+            s.write_all(&[0x05, 0x02]).await.unwrap();
+        });
+        let px1 = parse_socks5h_url(&format!("socks5h://{}", addr1)).unwrap();
+        let err1 = socks5h_connect(&px1, "example.onion", 443)
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains("unoffered auth method"));
+        s1.await.unwrap();
+
+        // Case 2: RFC 1929 auth reply with bad version byte (0x05 instead of 0x01) -> reject
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let (mut s, _) = l2.accept().await.unwrap();
+            let mut g = [0u8; 4];
+            s.read_exact(&mut g).await.unwrap();
+            s.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut ah = [0u8; 2];
+            s.read_exact(&mut ah).await.unwrap();
+            let mut u = vec![0u8; ah[1] as usize];
+            s.read_exact(&mut u).await.unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).await.unwrap();
+            let mut p = vec![0u8; plen[0] as usize];
+            s.read_exact(&mut p).await.unwrap();
+            s.write_all(&[0x05, 0x00]).await.unwrap();
+        });
+        let px2 = parse_socks5h_url(&format!("socks5h://u:p@{}", addr2)).unwrap();
+        let err2 = socks5h_connect(&px2, "example.onion", 443)
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains("rejected credentials"));
+        s2.await.unwrap();
     }
 }

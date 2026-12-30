@@ -11,6 +11,7 @@
 	let settings = $state<PayoutSettings | null>(null);
 	let payouts = $state<Payout[]>([]);
 	let address = $state('');
+	let addressDirty = $state(false);
 	let password = $state('');
 	let totpCode = $state('');
 	let loading = $state(true);
@@ -29,7 +30,9 @@
 			if (signal?.aborted || gen !== sessionStore.generation) return;
 			balance = b;
 			settings = s;
-			address = s.address || '';
+			if (!addressDirty) {
+				address = s.address || '';
+			}
 			payouts = p.data;
 			err = '';
 		} catch (x: unknown) {
@@ -68,6 +71,7 @@
 			password = '';
 			totpCode = '';
 			msg = 'Payout destination updated. A 24-hour security cooldown now applies.';
+			addressDirty = false;
 			await load();
 		} catch (x: unknown) {
 			err = x instanceof Error ? x.message : 'Failed to save payout address.';
@@ -123,7 +127,7 @@
 	<form class="col" onsubmit={saveAddress}>
 		<label>
 			Monero payout address ({settings?.network ?? 'stagenet'})
-			<input bind:value={address} required placeholder="95 or 106 Base58 characters" />
+			<input bind:value={address} oninput={() => (addressDirty = true)} required placeholder="95 or 106 Base58 characters" />
 		</label>
 		<label>
 			Account password (step-up confirmation)

@@ -217,13 +217,81 @@ fn should_force_file_fallback() -> bool {
     )
 }
 
+#[cfg(windows)]
+fn resolve_windows_acl_grantee() -> Result<String> {
+    // Prefer exact user SID via `whoami /user /fo csv /nh` (works for local, domain, and AAD accounts).
+    if let Ok(out) = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+    {
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout);
+            if let Some(sid_field) = line.trim().split(',').nth(1) {
+                let sid = sid_field.trim().trim_matches('"');
+                if sid.starts_with("S-1-")
+                    && sid.bytes().all(|b| matches!(b, b'S' | b'0'..=b'9' | b'-'))
+                {
+                    return Ok(format!("*{sid}"));
+                }
+            }
+        }
+    }
+    let user = std::env::var("USERNAME")
+        .map_err(|_| anyhow::anyhow!("unable to determine Windows user for ACL restriction"))?;
+    let user = user.trim();
+    if user.is_empty() {
+        bail!("USERNAME is empty; refusing to write secret file without ACL restriction");
+    }
+    if let Ok(domain) = std::env::var("USERDOMAIN") {
+        let domain = domain.trim();
+        if !domain.is_empty() {
+            return Ok(format!("{domain}\\{user}"));
+        }
+    }
+    Ok(user.to_string())
+}
+
+#[cfg(windows)]
+fn apply_windows_owner_only_acl(target: &Path, is_dir: bool) -> Result<()> {
+    let grantee = resolve_windows_acl_grantee()?;
+    let perm = if is_dir {
+        format!("{grantee}:(OI)(CI)(F)")
+    } else {
+        format!("{grantee}:(F)")
+    };
+    let out = std::process::Command::new("icacls")
+        .arg(target)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(&perm)
+        .output()
+        .with_context(|| format!("running icacls on {}", target.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "icacls failed for {} (status {}): {}",
+            target.display(),
+            out.status,
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
 fn write_restricted_file(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
+        let parent_existed = parent.exists();
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(windows)]
+        {
+            if !parent_existed && parent != std::env::temp_dir().as_path() {
+                apply_windows_owner_only_acl(parent, true)?;
+            }
         }
     }
     let mut rand_bytes = [0u8; 8];
@@ -243,23 +311,17 @@ fn write_restricted_file(path: &Path, contents: &str) -> Result<()> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(user) = std::env::var("USERNAME") {
-            let trimmed = user.trim();
-            if !trimmed.is_empty() {
-                let grant = format!("{trimmed}:(F)");
-                let _ = std::process::Command::new("icacls")
-                    .arg(&tmp)
-                    .arg("/inheritance:r")
-                    .arg("/grant:r")
-                    .arg(&grant)
-                    .output();
+        #[cfg(windows)]
+        {
+            // Restrict ACL BEFORE writing any secret bytes to disk; fail closed if icacls fails.
+            if let Err(e) = apply_windows_owner_only_acl(&tmp, false) {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
             }
         }
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
     }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -341,9 +403,41 @@ pub fn load_config(path: &Path) -> Result<NodeConfig> {
     })
 }
 
+pub fn proxy_password_key(raw_proxy_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_proxy_url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port()?;
+    Some(format!("{host}:{port}"))
+}
+
+pub fn delete_proxy_password(proxy_key: &str, cfg_path: &Path) {
+    if !should_force_file_fallback() {
+        if let Ok(entry) = keyring_entry(&format!("proxy-pass:{proxy_key}")) {
+            let _ = entry.delete_credential();
+        }
+    }
+    let fallback = cfg_path.with_file_name("proxy-auth.json");
+    if let Ok(raw) = fs::read_to_string(&fallback) {
+        if let Ok(mut map) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+        {
+            if map.remove(proxy_key).is_some() {
+                if map.is_empty() {
+                    let _ = fs::remove_file(&fallback);
+                } else if let Ok(json) = serde_json::to_string_pretty(&map) {
+                    let _ = write_restricted_file(&fallback, &json);
+                }
+            }
+        }
+    }
+}
+
 pub fn delete_config(path: &Path) -> Result<()> {
     let settings = load_settings(path);
     if let Some(px) = settings.proxy_url.as_deref() {
+        if let Some(key) = proxy_password_key(px) {
+            delete_proxy_password(&key, path);
+        }
         if let Ok(entry) = keyring_entry(&format!("proxy-pass:{}", strip_proxy_password(px))) {
             let _ = entry.delete_credential();
         }
@@ -363,6 +457,10 @@ pub fn delete_config(path: &Path) -> Result<()> {
     }
     if proxy_fallback.exists() {
         let _ = fs::remove_file(&proxy_fallback);
+    }
+    let settings_file = settings_path_for(path);
+    if settings_file.exists() {
+        let _ = fs::remove_file(&settings_file);
     }
     if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(p) = serde_json::from_str::<PersistedConfig>(&raw) {
@@ -542,6 +640,36 @@ mod tests {
                 && !stripped.contains("s3cr3t")
                 && !stripped.contains("REDACTED")
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_delete_config_removes_settings_and_proxy_key() {
+        let dir = std::env::temp_dir().join(format!("cordova-cred-del-{}", rand::random::<u64>()));
+        let path = dir.join("config.json");
+        let cfg = NodeConfig {
+            server_origin: "https://localhost:8443".into(),
+            node_id: "node-del".into(),
+            node_secret: "secret-del".into(),
+            install_salt: "salt-del".into(),
+        };
+        save_config_with_keyring(&path, &cfg, false).unwrap();
+        let px_url = "socks5h://alice:pw@127.0.0.1:9050";
+        let key = proxy_password_key(px_url).expect("proxy key");
+        assert_eq!(key, "127.0.0.1:9050");
+
+        let mut s = load_settings(&path);
+        s.proxy_url = Some(strip_proxy_password(px_url));
+        save_settings(&path, &s).unwrap();
+        let fallback = path.with_file_name("proxy-auth.json");
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(key.clone(), "pw".to_string());
+        write_restricted_file(&fallback, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
+
+        delete_config(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!settings_path_for(&path).exists());
+        assert!(!fallback.exists());
         let _ = fs::remove_dir_all(dir);
     }
 }

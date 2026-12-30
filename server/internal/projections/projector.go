@@ -131,12 +131,18 @@ func (p *Projector) HandleRawEvent(ctx context.Context, topic string, partition 
 					return false, fmt.Errorf("projection script failed: %s", msg)
 				}
 			}
+			if spendStr != "0" {
+				_ = store.EmitLiveEvent(ctx, p.st, accountID, "billing", resID)
+			}
 			return true, nil
 		}
 
 		if p.st != nil {
 			_ = p.st.WithLock(func(tx *store.Tx) error {
 				store.EmitEventLocked(tx, accountID, "usage", resID)
+				if spendStr != "0" {
+					store.EmitEventLocked(tx, accountID, "billing", resID)
+				}
 				return nil
 			})
 		}
@@ -149,12 +155,11 @@ func (p *Projector) HandleRawEvent(ctx context.Context, topic string, partition 
 		nodeID := *env.NodeID
 		var ownerID string
 		if p.st != nil {
-			_ = p.st.WithReadLock(func(tx *store.Tx) error {
-				if rec, ok := tx.Nodes[nodeID]; ok {
+			if nodes, gErr := store.GetNodesByIDs(ctx, p.st, []string{nodeID}); gErr == nil {
+				if rec := nodes[nodeID]; rec != nil {
 					ownerID = rec.OwnerAccountID
 				}
-				return nil
-			})
+			}
 		}
 		if ownerID == "" {
 			return false, nil

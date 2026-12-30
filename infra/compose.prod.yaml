@@ -1,21 +1,19 @@
 services:
   nginx:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-nginx@sha256:${CORDOVA_NGINX_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
-    ports:
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-nginx@sha256:${CORDOVA_NGINX_SHA256:?CORDOVA_NGINX_SHA256 required}
+    ports: !override
       - "443:8443"
     volumes:
       - ${NGINX_TLS_DIR:?NGINX_TLS_DIR must provide Nginx TLS certs}/server.crt:/etc/nginx/certs/server.crt:ro
       - ${NGINX_TLS_DIR:?NGINX_TLS_DIR must provide Nginx TLS certs}/server.key:/etc/nginx/certs/server.key:ro
 
-  frontend:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-frontend@sha256:${CORDOVA_FRONTEND_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
-
   server:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:?CORDOVA_SERVER_SHA256 required}
     environment:
       DEV_MODE: "0"
       DEV_INSECURE_COOKIES: "0"
       PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:?PUBLIC_ORIGIN required}"
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:?TRUSTED_PROXY_CIDRS must be set to the edge Docker subnet CIDR}"
       REDIS_REQUIRE_REPLICA: "1"
       REDIS_USERNAME: "${REDIS_USERNAME_SERVER:-cordova-server}"
       REDIS_PASSWORD_FILE: "${REDIS_PASSWORD_SERVER_FILE:-${REDIS_PASSWORD_FILE:-/run/secrets/redis_password_server}}"
@@ -51,7 +49,7 @@ services:
       - ${CORDOVA_CONFIG_DIR:-/etc/cordova}/model-pins.json:/etc/cordova/model-pins.json:ro
 
   tokenizer:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-tokenizer@sha256:${CORDOVA_TOKENIZER_SHA256:-${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}}
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-tokenizer@sha256:${CORDOVA_TOKENIZER_SHA256:?CORDOVA_TOKENIZER_SHA256 required}
     environment:
       DEV_MODE: "0"
       CATALOG_VERSION: "${CATALOG_VERSION:-00000000-0000-4000-8000-000000000001}"
@@ -64,7 +62,7 @@ services:
       - ${CORDOVA_MODELS_DIR:-/opt/cordova/models}:/models:ro
 
   payments:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:?CORDOVA_SERVER_SHA256 required}
     tmpfs:
       - /tmp:mode=1777
       - /var/run/cordova:mode=1777
@@ -95,7 +93,7 @@ services:
       - ${CORDOVA_CONFIG_DIR:-/etc/cordova}/cold-attestation.json:/etc/cordova/cold-attestation.json:ro
 
   event-publisher:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:?CORDOVA_SERVER_SHA256 required}
     environment:
       DEV_MODE: "0"
       REDIS_REQUIRE_REPLICA: "1"
@@ -123,7 +121,7 @@ services:
       - ${CORDOVA_SECRETS_DIR:-/run/secrets}/kafka_sasl_password:/run/secrets/kafka_sasl_password:ro
 
   ranker:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:?CORDOVA_SERVER_SHA256 required}
     environment:
       DEV_MODE: "0"
       REDIS_REQUIRE_REPLICA: "1"
@@ -151,7 +149,7 @@ services:
       - ${CORDOVA_SECRETS_DIR:-/run/secrets}/kafka_sasl_password_ranker:/run/secrets/kafka_sasl_password_ranker:ro
 
   projections:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-server@sha256:${CORDOVA_SERVER_SHA256:?CORDOVA_SERVER_SHA256 required}
     environment:
       DEV_MODE: "0"
       REDIS_REQUIRE_REPLICA: "1"
@@ -179,7 +177,7 @@ services:
       - ${CORDOVA_SECRETS_DIR:-/run/secrets}/kafka_sasl_password_projections:/run/secrets/kafka_sasl_password_projections:ro
 
   backup:
-    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-backup@sha256:${CORDOVA_BACKUP_SHA256:-${CORDOVA_IMAGE_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}}
+    image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-backup@sha256:${CORDOVA_BACKUP_SHA256:?CORDOVA_BACKUP_SHA256 required}
     environment:
       REDIS_ADDR: "redis:6379"
       REDIS_PREFIX: "cv:v1:"

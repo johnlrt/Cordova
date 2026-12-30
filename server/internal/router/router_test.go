@@ -341,14 +341,14 @@ func TestC6TiersPriorityRankAndOwnerExclusions(t *testing.T) {
 		t.Fatalf("expected Tier 1 nodeA %s, got node=%s tier=%d", nodeA.NodeID, c2.NodeID, c2.Tier)
 	}
 
-	// Now sync all three Tier1/Tier2 nodes as loaded busy (1/2) -> Tier 2 picks highest rank (nodeC rank 99 > B 80 > A 50)
+	// Release prior leases first, then sync all three Tier1/Tier2 nodes as loaded busy (1/2) -> Tier 2 picks highest rank (nodeC rank 99 > B 80 > A 50)
+	_ = rtr.ReleaseLease(ctx, c1.LeaseID)
+	_ = rtr.ReleaseLease(ctx, c2.LeaseID)
 	_ = st.WithLock(func(tx *store.Tx) error {
 		tx.Nodes[nodeA.NodeID].Models[0].ActiveSlots = 1
 		tx.Nodes[nodeB.NodeID].Models[0].ActiveSlots = 1
 		return nil
 	})
-	_ = rtr.ReleaseLease(ctx, c1.LeaseID)
-	_ = rtr.ReleaseLease(ctx, c2.LeaseID)
 	// Sync active slots via heartbeat on A & B so store.Tx reflects busy tier 2
 	nodeA.SendFrame("heartbeat", nil, map[string]any{
 		"active_leases": []string{},

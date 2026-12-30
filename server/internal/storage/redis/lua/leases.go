@@ -31,7 +31,7 @@ local status = redis.call('HGET', KEYS[1], 'status')
 if not sid or sid ~= ARGV[1] then
 	return 'SESSION_STALE'
 end
-if status == 'offline' or status == 'draining' or status == 'quarantined' or status == 'revoked' then
+if status ~= 'online' then
 	return 'NODE_UNAVAILABLE'
 end
 
@@ -83,7 +83,7 @@ local status = redis.call('HGET', KEYS[1], 'status')
 if not sid or sid ~= ARGV[1] then
 	return 'SESSION_STALE'
 end
-if status == 'offline' or status == 'draining' or status == 'quarantined' or status == 'revoked' then
+if status ~= 'online' then
 	return 'NODE_UNAVAILABLE'
 end
 
@@ -147,7 +147,7 @@ local status = redis.call('HGET', KEYS[1], 'status')
 if not sid or sid ~= ARGV[1] then
 	return 'SESSION_STALE'
 end
-if status == 'offline' or status == 'draining' or status == 'quarantined' or status == 'revoked' then
+if status ~= 'online' then
 	return 'NODE_UNAVAILABLE'
 end
 
@@ -314,17 +314,34 @@ if loading_id ~= '' and ARGV[1] ~= 'loaded' and ARGV[1] ~= 'failed' then
 	return cur_state or 'loading'
 end
 
+local active_num = tonumber(redis.call('HGET', KEYS[1], 'active_slots') or '0') or 0
+if cur_state == 'loaded' and ARGV[1] == 'on_disk' and active_num > 0 then
+	redis.call('HSET', KEYS[1], 'updated_at_ms', ARGV[3])
+	return cur_state
+end
+
 local active = redis.call('HGET', KEYS[1], 'active_slots')
 if not active or ARGV[1] ~= 'loaded' then
 	active = '0'
 end
 
-redis.call('HSET', KEYS[1],
-	'state', ARGV[1],
-	'active_slots', active,
-	'max_slots', ARGV[2],
-	'updated_at_ms', ARGV[3]
-)
+local clear_loading = (ARGV[1] == 'loaded' or ARGV[1] == 'failed')
+if clear_loading then
+	redis.call('HSET', KEYS[1],
+		'state', ARGV[1],
+		'loading_lease_id', '',
+		'active_slots', active,
+		'max_slots', ARGV[2],
+		'updated_at_ms', ARGV[3]
+	)
+else
+	redis.call('HSET', KEYS[1],
+		'state', ARGV[1],
+		'active_slots', active,
+		'max_slots', ARGV[2],
+		'updated_at_ms', ARGV[3]
+	)
+end
 return ARGV[1]
 `)
 

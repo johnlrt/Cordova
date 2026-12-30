@@ -186,12 +186,20 @@ func SaveHold(ctx context.Context, st Store, hold *HoldRecord) error {
 func GetHold(ctx context.Context, st Store, nodeID string) (*HoldRecord, error) {
 	if rs, ok := st.(*RedisStore); ok && rs != nil {
 		raw, err := rs.Client().Get(ctx, rs.KeyPrefix()+"hold:"+nodeID).Result()
-		if err == nil && raw != "" {
-			var h HoldRecord
-			if json.Unmarshal([]byte(raw), &h) == nil {
-				return &h, nil
-			}
+		if errors.Is(err, redis.Nil) {
+			return nil, nil
 		}
+		if err != nil {
+			return nil, err
+		}
+		if raw == "" {
+			return nil, nil
+		}
+		var h HoldRecord
+		if err := json.Unmarshal([]byte(raw), &h); err != nil {
+			return nil, err
+		}
+		return &h, nil
 	}
 	var out *HoldRecord
 	err := st.WithReadLock(func(tx *Tx) error {
@@ -306,8 +314,25 @@ func RecordEarningLot(ctx context.Context, st Store, lot *EarningLot) error {
 	})
 }
 
+// TouchAPIKeyLastUsedLua atomically updates last_used_at only if the API key exists and is not revoked.
+// KEYS[1]: <prefix>key:<id>
+// ARGV[1]: RFC3339Nano timestamp string
+var TouchAPIKeyLastUsedLua = redis.NewScript(`
+local raw = redis.call('GET', KEYS[1])
+if not raw or raw == '' then
+  return 0
+end
+local rec = cjson.decode(raw)
+if rec['revoked_at'] ~= nil and rec['revoked_at'] ~= cjson.null and rec['revoked_at'] ~= '' then
+  return -1
+end
+rec['last_used_at'] = ARGV[1]
+redis.call('SET', KEYS[1], cjson.encode(rec))
+return 1
+`)
+
 // ResolveAPIKeyByHash looks up an active API key directly in Redis without WATCH(meta)/loadTx/WAITAOF.
-// LastUsedAt is persisted at most once per minute per key to avoid hot-path write amplification.
+// LastUsedAt is persisted at most once per minute per key via Lua checking revoked_at is unset.
 func ResolveAPIKeyByHash(ctx context.Context, st Store, verifier string, now time.Time) (*APIKeyRecord, error) {
 	if rs, ok := st.(*RedisStore); ok && rs != nil {
 		p := rs.KeyPrefix()
@@ -333,10 +358,12 @@ func ResolveAPIKeyByHash(ctx context.Context, st Store, verifier string, now tim
 			return nil, ErrNotFound
 		}
 		if rec.LastUsedAt == nil || now.Sub(*rec.LastUsedAt) >= time.Minute {
-			ts := now
-			rec.LastUsedAt = &ts
-			if b, mErr := json.Marshal(&rec); mErr == nil {
-				_ = rs.Client().Set(ctx, p+"key:"+id, b, 0).Err()
+			ts := now.UTC()
+			if res, lErr := TouchAPIKeyLastUsedLua.Run(ctx, rs.Client(), []string{p + "key:" + id}, ts.Format(time.RFC3339Nano)).Int64(); lErr == nil {
+				if res < 0 || res == 0 {
+					return nil, ErrNotFound
+				}
+				rec.LastUsedAt = &ts
 			}
 		}
 		return &rec, nil
@@ -636,7 +663,7 @@ func UpdateNodeHeartbeat(ctx context.Context, st Store, nodeID string, mutate fu
 	})
 }
 
-// ConsumeNodeJTIAndLoad atomically claims a node JWT JTI (using HSetNX on cv:v1:jtis)
+// ConsumeNodeJTIAndLoad atomically claims a node JWT JTI using a TTL key (<prefix>jti:<jti>, 15m TTL)
 // and loads node:<nodeID> directly without WATCH(meta)/loadTx/WAITAOF.
 func ConsumeNodeJTIAndLoad(ctx context.Context, st Store, nodeID, jti string, secretVersion int, now time.Time) (ownerID string, quarantined bool, err error) {
 	if rs, ok := st.(*RedisStore); ok && rs != nil {
@@ -658,7 +685,7 @@ func ConsumeNodeJTIAndLoad(ctx context.Context, st Store, nodeID, jti string, se
 		if rec.Status == "quarantined" {
 			return "", true, errors.New("node quarantined")
 		}
-		claimed, cErr := rs.Client().HSetNX(ctx, p+"jtis", jti, now.UTC().Format(time.RFC3339Nano)).Result()
+		claimed, cErr := rs.Client().SetNX(ctx, p+"jti:"+jti, now.UTC().Format(time.RFC3339Nano), 15*time.Minute).Result()
 		if cErr != nil {
 			return "", false, cErr
 		}

@@ -19,6 +19,7 @@ jobs:
         run: |
           docker build -f infra/Dockerfile.server -t "cordova-server:${{ github.sha }}" .
           docker build -f infra/Dockerfile.frontend -t "cordova-frontend:${{ github.sha }}" .
+          docker build -f infra/Dockerfile.node -t "cordova-node:${{ github.sha }}" .
           docker build -f infra/Dockerfile.backup -t "cordova-backup:${{ github.sha }}" .
           docker build -f infra/Dockerfile.nginx -t "cordova-nginx:${{ github.sha }}" .
       - name: Generate CycloneDX SBOMs via Syft
@@ -26,12 +27,14 @@ jobs:
           mkdir -p dist-oci
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-server:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-server.cdx.json
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-frontend:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-frontend.cdx.json
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-node:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-node.cdx.json
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-backup:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-backup.cdx.json
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0 "cordova-nginx:${{ github.sha }}" -o cyclonedx-json > dist-oci/sbom-nginx.cdx.json
       - name: Scan OCI layers with Trivy (HIGH/CRITICAL blocking)
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-server:${{ github.sha }}"
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-frontend:${{ github.sha }}"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-node:${{ github.sha }}"
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-backup:${{ github.sha }}"
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.60.0@sha256:91c3a842834563a6860dbaec5af7c1949df5caf988f9632ef5cbb0a5cd59d8f8 image --severity HIGH,CRITICAL --exit-code 1 "cordova-nginx:${{ github.sha }}"
       - name: Push immutable @sha256 OCI images and sign with Cosign
@@ -53,7 +56,7 @@ jobs:
           fi
           REG_HOST="${GHCR_REGISTRY%%/*}"
           printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REG_HOST" -u "${{ github.actor }}" --password-stdin
-          for svc in server frontend backup nginx; do
+          for svc in server frontend node backup nginx; do
             SRC="cordova-${svc}:${{ github.sha }}"
             DST="${GHCR_REGISTRY}/cordova-${svc}:${REF_NAME}"
             docker tag "$SRC" "$DST"

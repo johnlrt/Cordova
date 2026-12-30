@@ -521,7 +521,10 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	modelFilter := r.URL.Query().Get("model_id")
+	modelFilter := strings.TrimSpace(r.URL.Query().Get("model"))
+	if modelFilter == "" {
+		modelFilter = strings.TrimSpace(r.URL.Query().Get("model_id"))
+	}
 	var fromPtr, toPtr *time.Time
 	if f := strings.TrimSpace(r.URL.Query().Get("from")); f != "" {
 		ft, err := time.Parse(time.RFC3339, f)
@@ -588,7 +591,18 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid request id", types.ErrPtr("id"))
 		return
 	}
-	var found *types.UsageRow
+	type requestStatusDTO struct {
+		RequestID       string           `json:"request_id"`
+		ModelID         string           `json:"model_id"`
+		Status          string           `json:"status"`
+		InputTokens     int              `json:"input_tokens"`
+		OutputTokens    int              `json:"output_tokens"`
+		ChargedPiconero *contracts.Money `json:"charged_piconero"`
+		LatencyMS       *int64           `json:"latency_ms"`
+		CreatedAt       string           `json:"created_at"`
+		FinishedAt      *string          `json:"finished_at"`
+	}
+	var found *requestStatusDTO
 	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
 		for i := len(tx.Usage) - 1; i >= 0; i-- {
 			u := tx.Usage[i]
@@ -596,7 +610,22 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request) {
 				if keyIDFilter != "" && u.APIKeyID != keyIDFilter {
 					return nil
 				}
-				dto := toUsageRowDTO(u)
+				var charged *contracts.Money
+				if u.ChargedPiconero != nil && u.Status != "recovering" {
+					m := types.ContractMoney(*u.ChargedPiconero)
+					charged = &m
+				}
+				dto := requestStatusDTO{
+					RequestID:       u.RequestID,
+					ModelID:         u.ModelID,
+					Status:          u.Status,
+					InputTokens:     u.InputTokens,
+					OutputTokens:    u.OutputTokens,
+					ChargedPiconero: charged,
+					LatencyMS:       u.LatencyMS,
+					CreatedAt:       types.FormatTS(u.CreatedAt),
+					FinishedAt:      types.FormatTSPtr(u.FinishedAt),
+				}
 				found = &dto
 				return nil
 			}
@@ -622,7 +651,7 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	now := s.Store.Now()
 	bucket := r.URL.Query().Get("bucket")
 	if bucket == "" {
-		bucket = "day"
+		bucket = "hour"
 	} else if bucket != "hour" && bucket != "day" {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "bucket must be hour or day", types.ErrPtr("bucket"))
 		return
@@ -653,9 +682,12 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "analytics span cannot exceed 30 days", nil)
 		return
 	}
-	modelFilter := r.URL.Query().Get("model_id")
+	modelFilter := strings.TrimSpace(r.URL.Query().Get("model"))
+	if modelFilter == "" {
+		modelFilter = strings.TrimSpace(r.URL.Query().Get("model_id"))
+	}
 	if modelFilter != "" && !contracts.IsValidModelSlug(modelFilter) {
-		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid model_id", types.ErrPtr("model_id"))
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "invalid model", types.ErrPtr("model"))
 		return
 	}
 

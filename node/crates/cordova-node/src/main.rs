@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use cordova_node::{auth, backend, config, ws};
-use cordova_node_credentials::{load_proxy_password, store_proxy_password};
+use cordova_node_credentials::{
+    delete_proxy_password, load_proxy_password, proxy_password_key, store_proxy_password,
+};
 use cordova_node_model_manager::{parse_catalog_verifying_key, DownloadPolicy, ModelManager};
 use cordova_node_proxy::{build_http_client, parse_socks5h_url};
 use std::io::{self, IsTerminal, Write};
@@ -182,7 +184,8 @@ fn prepare_proxy_url(
         _ => return Ok(None),
     };
     let parsed_cfg = parse_socks5h_url(&raw)?;
-    let proxy_key = format!("{}:{}", parsed_cfg.host, parsed_cfg.port);
+    let proxy_key = proxy_password_key(&raw)
+        .unwrap_or_else(|| format!("{}:{}", parsed_cfg.host, parsed_cfg.port));
 
     if let Some(pw) = parsed_cfg.password.as_deref() {
         if from_explicit && pw != "REDACTED" {
@@ -210,39 +213,87 @@ fn escape_xml_attr_or_text(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn escape_systemd_arg(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+fn escape_systemd_arg(raw: &str) -> Result<String> {
+    if raw.contains('\r') || raw.contains('\n') {
+        bail!("service unit path must not contain CR/LF characters");
+    }
+    Ok(raw
+        .replace('%', "%%")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\""))
 }
 
-fn generate_user_service_definition(os: &str, cfg_path: &Path) -> (PathBuf, String) {
+fn generate_user_service_definition(os: &str, cfg_path: &Path) -> Result<(PathBuf, String)> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     let raw_cfg = cfg_path.display().to_string();
+    if raw_cfg.contains('\r') || raw_cfg.contains('\n') {
+        bail!("config path must not contain CR/LF characters");
+    }
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+        .map(|p| p.display().to_string())
+        .filter(|s| Path::new(s).is_absolute())
+        .unwrap_or_else(|| "/usr/local/bin/cordova-node".to_string());
+    if exe_path.contains('\r') || exe_path.contains('\n') {
+        bail!("executable path must not contain CR/LF characters");
+    }
     let xml_cfg = escape_xml_attr_or_text(&raw_cfg);
     match os {
-        "macos" => (
+        "macos" => Ok((
             PathBuf::from(&home).join("Library/LaunchAgents/io.cordova.node.plist"),
             format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>io.cordova.node</string><key>ProgramArguments</key><array><string>cordova-node</string><string>--config</string><string>{}</string><string>run</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>io.cordova.node</string><key>ProgramArguments</key><array><string>{}</string><string>--config</string><string>{}</string><string>run</string><string>--backend</string><string>llama</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
+                escape_xml_attr_or_text(&exe_path),
                 xml_cfg
             ),
-        ),
-        "windows" => (
+        )),
+        "windows" => Ok((
             cfg_path.with_file_name("cordova-node-task.xml"),
             format!(
-                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions><Exec><Command>cordova-node.exe</Command><Arguments>--config &quot;{}&quot; run</Arguments></Exec></Actions></Task>\n",
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions><Exec><Command>{}</Command><Arguments>--config &quot;{}&quot; run --backend llama</Arguments></Exec></Actions></Task>\n",
+                escape_xml_attr_or_text(&exe_path),
                 xml_cfg
             ),
-        ),
-        _ => (
+        )),
+        _ => Ok((
             PathBuf::from(&home).join(".config/systemd/user/cordova-node.service"),
             format!(
-                "[Unit]\nDescription=Cordova Community Inference Node\nAfter=network-online.target\n\n[Service]\nExecStart=cordova-node --config \"{}\" run\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
-                escape_systemd_arg(&raw_cfg)
+                "[Unit]\nDescription=Cordova Community Inference Node\nAfter=network-online.target\n\n[Service]\nExecStart=\"{}\" --config \"{}\" run --backend llama\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+                escape_systemd_arg(&exe_path)?,
+                escape_systemd_arg(&raw_cfg)?
             ),
-        ),
+        )),
     }
+}
+
+fn canonical_origin(raw: &str) -> Result<String> {
+    let u = Url::parse(raw.trim()).context("invalid coordinator origin URL")?;
+    let scheme = u.scheme().to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        bail!("unsupported coordinator origin scheme: {}", scheme);
+    }
+    let host = u
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("coordinator origin missing host"))?
+        .to_ascii_lowercase();
+    let port = u
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("coordinator origin missing port"))?;
+    Ok(format!("{scheme}://{host}:{port}"))
+}
+
+fn verify_enrollment_origin(expected_server: &str, returned_origin: &str) -> Result<()> {
+    let exp = canonical_origin(expected_server)?;
+    let ret = canonical_origin(returned_origin)?;
+    if exp != ret {
+        bail!(
+            "enrollment response server_origin ({ret}) does not match requested --server ({exp})"
+        );
+    }
+    Ok(())
 }
 
 fn init_console_utf8() {
@@ -492,6 +543,7 @@ async fn enroll_node_interactive(
         Some(&enr.expires_at),
     )
     .await?;
+    verify_enrollment_origin(&server_raw, &tok.server_origin)?;
 
     let node_cfg = config::NodeConfig {
         server_origin: tok.server_origin,
@@ -824,6 +876,7 @@ async fn main() -> Result<()> {
                 Some(&enr.expires_at),
             )
             .await?;
+            verify_enrollment_origin(&server, &tok.server_origin)?;
             config::save_config(
                 &cfg_path,
                 &config::NodeConfig {
@@ -840,7 +893,7 @@ async fn main() -> Result<()> {
             );
             if install_service && !cli.foreground {
                 let (unit_path, unit_body) =
-                    generate_user_service_definition(std::env::consts::OS, &cfg_path);
+                    generate_user_service_definition(std::env::consts::OS, &cfg_path)?;
                 if let Some(p) = unit_path.parent() {
                     let _ = std::fs::create_dir_all(p);
                 }
@@ -976,6 +1029,11 @@ async fn main() -> Result<()> {
             install_service,
         } => {
             if clear_proxy {
+                if let Some(old_px) = settings.proxy_url.as_deref() {
+                    if let Some(key) = proxy_password_key(old_px) {
+                        delete_proxy_password(&key, &cfg_path);
+                    }
+                }
                 settings.proxy_url = None;
             } else if let Some(px) = &proxy_url {
                 settings.proxy_url = Some(config::strip_proxy_password(px));
@@ -986,7 +1044,7 @@ async fn main() -> Result<()> {
             }
             if install_service {
                 let (unit_path, unit_body) =
-                    generate_user_service_definition(std::env::consts::OS, &cfg_path);
+                    generate_user_service_definition(std::env::consts::OS, &cfg_path)?;
                 if let Some(p) = unit_path.parent() {
                     let _ = std::fs::create_dir_all(p);
                 }
@@ -1339,5 +1397,35 @@ qwen2.5:3b              357c53fb659c    1.9 GB    5 days ago
         assert_eq!(none_selected, None);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_systemd_unit_escaping_and_enrollment_origin_verification() {
+        assert_eq!(escape_systemd_arg("/tmp/a%b\"c").unwrap(), "/tmp/a%%b\\\"c");
+        assert!(escape_systemd_arg("/tmp/bad\nline").is_err());
+        assert!(escape_systemd_arg("/tmp/bad\rline").is_err());
+
+        let cfg_path = Path::new("/tmp/test%dir/config.json");
+        let (_p, body) = generate_user_service_definition("linux", cfg_path).unwrap();
+        assert!(body.contains("%%dir"));
+        assert!(body.contains("--backend llama"));
+        assert!(!body.contains("--backend mock"));
+        assert!(!body.contains("ExecStart=cordova-node "));
+
+        assert!(verify_enrollment_origin(
+            "https://node.example.com",
+            "https://node.example.com:443"
+        )
+        .is_ok());
+        assert!(verify_enrollment_origin(
+            "https://node.example.com:8443",
+            "https://evil.example.com:8443"
+        )
+        .is_err());
+        assert!(verify_enrollment_origin(
+            "https://node.example.com:8443",
+            "http://node.example.com:8443"
+        )
+        .is_err());
     }
 }

@@ -1,3 +1,4 @@
+import { ApiError } from '../api/errors';
 import { assertLiveFrame, type LiveConnectionState, type LiveTicket, type LiveTopic, type WsLiveEventPayload } from '../types';
 import { InvalidationTracker } from './invalidation';
 
@@ -54,6 +55,7 @@ export class LiveConnection {
 	private stopped = true;
 	private pausedHidden = false;
 	private attemptCount = 0;
+	private attemptId = 0;
 	private pingTimer: ReturnType<typeof setInterval> | null = null;
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -99,6 +101,7 @@ export class LiveConnection {
 
 	stop(): void {
 		this.stopped = true;
+		this.attemptId += 1;
 		this.clearTimers();
 		this.closeSocketOnly();
 		this.sessionId = null;
@@ -114,6 +117,7 @@ export class LiveConnection {
 		if (this.stopped) return;
 		if (hidden && !this.pausedHidden) {
 			this.pausedHidden = true;
+			this.attemptId += 1;
 			this.staleWhileHidden = true;
 			this.clearTimers();
 			this.closeSocketOnly();
@@ -200,6 +204,7 @@ export class LiveConnection {
 
 	async connectNow(): Promise<void> {
 		if (this.stopped || this.pausedHidden) return;
+		const myAttempt = ++this.attemptId;
 		this.clearConnectionTimers();
 		this.closeSocketOnly();
 		this.sessionId = null;
@@ -210,13 +215,17 @@ export class LiveConnection {
 		let ticket: LiveTicket;
 		try {
 			ticket = await this.opts.getTicket();
-		} catch {
-			if (!this.stopped && !this.pausedHidden) {
-				this.scheduleReconnect();
+		} catch (err) {
+			if (myAttempt !== this.attemptId || this.stopped || this.pausedHidden) return;
+			if (err instanceof ApiError && err.status === 401) {
+				this.stop();
+				this.opts.onUnauthorized?.();
+				return;
 			}
+			this.scheduleReconnect();
 			return;
 		}
-		if (this.stopped || this.pausedHidden) return;
+		if (myAttempt !== this.attemptId || this.stopped || this.pausedHidden) return;
 
 		const ws = this.opts.createSocket(this.opts.wsUrl());
 		this.socket = ws;

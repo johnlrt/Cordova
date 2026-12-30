@@ -646,11 +646,12 @@ func TestAmbiguousPrepareMarksUnknownWithoutRetry(t *testing.T) {
 		tx.Accounts["o-unk"] = &store.Account{
 			ID: "o-unk", Username: "o-unk", PayoutAddress: &addr, EarningsAvailablePiconero: 10_000_000_000, BalanceUpdatedAt: now,
 		}
-		tx.CashHot = 10_000_000_000
+		tx.CashHot = 10_000_001_000
+		tx.PlatformEquity = 1_000
 		return nil
 	})
 	rpcState := &mockMoneroState{
-		user: "u", pass: "p", height: 700, balance: 10_000_000_000, unlocked: 10_000_000_000,
+		user: "u", pass: "p", height: 700, balance: 10_000_001_000, unlocked: 10_000_001_000,
 		relayed: map[string]wallet.TransferInfo{},
 	}
 	rpcState.failPrepare.Store(true)
@@ -661,15 +662,17 @@ func TestAmbiguousPrepareMarksUnknownWithoutRetry(t *testing.T) {
 	if err := worker.ProcessPayoutsWithConfig(ctx, st, rpc, cfg); err == nil {
 		t.Fatal("expected error from failed transfer_split")
 	}
-	// Retry once prepare recovers -> must NOT recreate batch while "unknown" payout exists!
+	// Retry once prepare recovers -> queued payout IS resumed (no duplicate payout created).
 	rpcState.failPrepare.Store(false)
-	_ = worker.ProcessPayoutsWithConfig(ctx, st, rpc, cfg)
-	if rpcState.prepareCalls.Load() != 1 {
-		t.Fatalf("expected NO blind recreation when payout is unknown, got %d prepare calls", rpcState.prepareCalls.Load())
+	if err := worker.ProcessPayoutsWithConfig(ctx, st, rpc, cfg); err != nil {
+		t.Fatalf("expected queued payout resume to succeed after prepare recovers, got: %v", err)
+	}
+	if rpcState.prepareCalls.Load() != 2 {
+		t.Fatalf("expected queued payout to be retried once after prepare failure (2 total), got %d prepare calls", rpcState.prepareCalls.Load())
 	}
 	_ = st.WithReadLock(func(tx *store.Tx) error {
-		if len(tx.Payouts) != 1 || tx.Payouts[0].Status != "unknown" {
-			t.Fatalf("expected 1 payout with status unknown, got %+v", tx.Payouts)
+		if len(tx.Payouts) != 1 || tx.Payouts[0].Status == "unknown" {
+			t.Fatalf("expected 1 payout resumed cleanly (not stuck in unknown), got %+v", tx.Payouts)
 		}
 		return nil
 	})

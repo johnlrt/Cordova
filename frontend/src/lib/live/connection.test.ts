@@ -1,5 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { ApiError } from '../api/errors';
 import { LiveConnection, type LiveSocketLike } from './connection';
+import { InvalidationTracker } from './invalidation';
 import type { LiveConnectionState, LiveTopic, WsLiveEventPayload } from '../types';
 
 class FakeSocket implements LiveSocketLike {
@@ -450,5 +452,67 @@ describe('C4 LiveConnection protocol and deduplication', () => {
 		} finally {
 			Object.defineProperty(crypto, 'randomUUID', { value: originalRandomUUID, configurable: true });
 		}
+	});
+
+	it('ignores stale getTicket resolution after stop() and invokes onUnauthorized on 401 ApiError', async () => {
+		let resolveTicket!: (v: { ticket: string; expires_at: string }) => void;
+		const sockets: FakeSocket[] = [];
+		const onUnauthorized = vi.fn();
+
+		const conn = new LiveConnection({
+			getTicket: () =>
+				new Promise((resolve) => {
+					resolveTicket = resolve;
+				}),
+			createSocket: () => {
+				const s = new FakeSocket();
+				sockets.push(s);
+				return s;
+			},
+			wsUrl: () => 'wss://localhost:8443/api/live',
+			onInvalidate: () => {},
+			onResync: () => {},
+			onUnauthorized,
+			randomFn: () => 0.5
+		});
+
+		conn.start();
+		conn.stop();
+		resolveTicket({ ticket: 't'.repeat(32), expires_at: '2026-10-10T10:00:30Z' });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sockets).toHaveLength(0);
+
+		const conn401 = new LiveConnection({
+			getTicket: async () => {
+				throw new ApiError(401, 'unauthenticated', 'Auth required');
+			},
+			createSocket: () => new FakeSocket(),
+			wsUrl: () => 'wss://localhost:8443/api/live',
+			onInvalidate: () => {},
+			onResync: () => {},
+			onUnauthorized,
+			randomFn: () => 0.5
+		});
+		conn401.start();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(onUnauthorized).toHaveBeenCalledTimes(1);
+		expect(conn401.getState()).toBe('offline');
+	});
+
+	it('bounds InvalidationTracker revisions map size', () => {
+		const tracker = new InvalidationTracker(2, 2);
+		expect(
+			tracker.shouldAccept({ event_id: 'e1', topic: 'nodes', resource_id: 'r1', revision: 1, action: 'invalidate' })
+		).toBe(true);
+		expect(
+			tracker.shouldAccept({ event_id: 'e2', topic: 'nodes', resource_id: 'r2', revision: 1, action: 'invalidate' })
+		).toBe(true);
+		expect(
+			tracker.shouldAccept({ event_id: 'e3', topic: 'nodes', resource_id: 'r3', revision: 1, action: 'invalidate' })
+		).toBe(true);
+		// r1 was evicted so a new event_id with revision 1 is accepted again
+		expect(
+			tracker.shouldAccept({ event_id: 'e4', topic: 'nodes', resource_id: 'r1', revision: 1, action: 'invalidate' })
+		).toBe(true);
 	});
 });

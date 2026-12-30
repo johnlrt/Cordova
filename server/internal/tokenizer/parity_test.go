@@ -257,6 +257,7 @@ func TestTokenizerC9ParityAndWholeTextCounting(t *testing.T) {
 	mgr, err := tokenizer.NewLlamaTokenizerManager(context.Background(), tokenizer.ManagerConfig{
 		LlamaBin:       bin,
 		CatalogVersion: testCatalogVer,
+		ExtraEnv:       []string{"FAKE_LLAMA_STATE_DIR=" + stateDir},
 		Models: []tokenizer.ManagedModelSpec{{
 			ModelID:              "cordova-chat-small-v1",
 			GGUFPath:             ggufPath,
@@ -428,6 +429,7 @@ func TestTokenizerC9ConcurrencyQueueAndSlotEraseRestart(t *testing.T) {
 	mgr, err := tokenizer.NewLlamaTokenizerManager(context.Background(), tokenizer.ManagerConfig{
 		LlamaBin:              bin,
 		CatalogVersion:        testCatalogVer,
+		ExtraEnv:              []string{"FAKE_LLAMA_STATE_DIR=" + stateDir},
 		QueueTimeout:          200 * time.Millisecond,
 		OperationDeadline:     2000 * time.Millisecond,
 		MaxConcurrentPerModel: 2,
@@ -629,6 +631,7 @@ func TestP2TokenizerEmptySecretRefusalNonHexDevMarkerAndDetachedStartup(t *testi
 		CatalogVersion:    testCatalogVer,
 		StartupTimeout:    3 * time.Second,
 		OperationDeadline: 90 * time.Millisecond,
+		ExtraEnv:          []string{"FAKE_LLAMA_STATE_DIR=" + stateDir},
 		Models: []tokenizer.ManagedModelSpec{{
 			ModelID:         "cordova-chat-small-v1",
 			GGUFPath:        gguf,

@@ -141,7 +141,12 @@ func (m *Metrics) RefreshFromStore(ctx context.Context, st store.Store) {
 		m.LeasesActive.Store(activeLeases)
 
 		var queued, prepared, unknown int64
-		if payIDs, err := rs.Client().LRange(rCtx, rs.KeyPrefix()+"payouts:idx", 0, -1).Result(); err == nil && len(payIDs) > 0 {
+		const payoutScanBatch int64 = 500
+		for start := int64(0); ; start += payoutScanBatch {
+			payIDs, err := rs.Client().LRange(rCtx, rs.KeyPrefix()+"payouts:idx", start, start+payoutScanBatch-1).Result()
+			if err != nil || len(payIDs) == 0 {
+				break
+			}
 			keys := make([]string, len(payIDs))
 			for i, id := range payIDs {
 				keys[i] = rs.KeyPrefix() + "payout:" + id
@@ -164,6 +169,9 @@ func (m *Metrics) RefreshFromStore(ctx context.Context, st store.Store) {
 						}
 					}
 				}
+			}
+			if int64(len(payIDs)) < payoutScanBatch {
+				break
 			}
 		}
 		m.PayoutsQueued.Store(queued)

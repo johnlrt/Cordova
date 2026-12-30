@@ -90,9 +90,71 @@ pub fn is_allowed_c3_type(msg_type: &str) -> bool {
     C3_ALLOWED_TYPES.contains(&msg_type)
 }
 
+/// Validates an RFC 3339 date-time string without extra crate dependencies.
+pub fn is_valid_rfc3339(s: &str) -> bool {
+    let b = s.as_bytes();
+    // Minimum: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
+    if b.len() < 20 {
+        return false;
+    }
+    let digits = |slice: &[u8]| slice.iter().all(|c| c.is_ascii_digit());
+    if !digits(&b[0..4])
+        || b[4] != b'-'
+        || !digits(&b[5..7])
+        || b[7] != b'-'
+        || !digits(&b[8..10])
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || !digits(&b[11..13])
+        || b[13] != b':'
+        || !digits(&b[14..16])
+        || b[16] != b':'
+        || !digits(&b[17..19])
+    {
+        return false;
+    }
+    let month: u8 = (b[5] - b'0') * 10 + (b[6] - b'0');
+    let day: u8 = (b[8] - b'0') * 10 + (b[9] - b'0');
+    let hour: u8 = (b[11] - b'0') * 10 + (b[12] - b'0');
+    let min: u8 = (b[14] - b'0') * 10 + (b[15] - b'0');
+    let sec: u8 = (b[17] - b'0') * 10 + (b[18] - b'0');
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return false;
+    }
+    let mut i = 19;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i >= b.len() {
+        return false;
+    }
+    if matches!(b[i], b'Z' | b'z') {
+        return i + 1 == b.len();
+    }
+    if matches!(b[i], b'+' | b'-') {
+        if i + 6 != b.len() || b[i + 3] != b':' {
+            return false;
+        }
+        if !digits(&b[i + 1..i + 3]) || !digits(&b[i + 4..i + 6]) {
+            return false;
+        }
+        let oh: u8 = (b[i + 1] - b'0') * 10 + (b[i + 2] - b'0');
+        let om: u8 = (b[i + 4] - b'0') * 10 + (b[i + 5] - b'0');
+        return oh <= 23 && om <= 59;
+    }
+    false
+}
+
 /// Strictly validates a raw text frame for C3 constraints:
 /// 1 MiB limit, duplicate JSON keys at any depth, unknown envelope fields, version == 1,
-/// allowed C3 message type, monotonic `seq`, and bound `session_id` after `welcome`.
+/// allowed C3 message type, valid UUIDv4 `message_id`, RFC 3339 `sent_at`, monotonic `seq`,
+/// and bound `session_id` after `welcome`.
 pub fn parse_and_validate_frame(
     raw: &str,
     expected_session_id: Option<&str>,
@@ -114,6 +176,16 @@ pub fn parse_and_validate_frame(
     }
     if !is_allowed_c3_type(&env.msg_type) {
         return Err(ProtocolError::UnknownMessageType(env.msg_type));
+    }
+    if !is_valid_uuid_v4(&env.message_id) {
+        return Err(ProtocolError::MalformedJson(
+            "message_id must be a valid UUIDv4".into(),
+        ));
+    }
+    if !is_valid_rfc3339(&env.sent_at) {
+        return Err(ProtocolError::MalformedJson(
+            "sent_at must be a valid RFC 3339 timestamp".into(),
+        ));
     }
     if !env.payload.is_object() {
         return Err(ProtocolError::MalformedJson(
@@ -226,6 +298,18 @@ mod tests {
         assert!(matches!(
             parse_and_validate_frame(bad_ver, None, 0),
             Err(ProtocolError::UnsupportedVersion(2))
+        ));
+
+        let bad_mid = r#"{"v":1,"type":"welcome","message_id":"not-a-uuid","request_id":null,"session_id":"s1","seq":1,"sent_at":"2026-01-01T00:00:00Z","payload":{},"error":null}"#;
+        assert!(matches!(
+            parse_and_validate_frame(bad_mid, None, 0),
+            Err(ProtocolError::MalformedJson(_))
+        ));
+
+        let bad_ts = r#"{"v":1,"type":"welcome","message_id":"550e8400-e29b-41d4-a716-446655440000","request_id":null,"session_id":"s1","seq":1,"sent_at":"not-a-timestamp","payload":{},"error":null}"#;
+        assert!(matches!(
+            parse_and_validate_frame(bad_ts, None, 0),
+            Err(ProtocolError::MalformedJson(_))
         ));
 
         let good = mk_frame("heartbeat.ack", 2, Some("s1"), serde_json::json!({}));

@@ -454,12 +454,17 @@
 
     const nowLabel = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const userMsg = { role: 'user', content, time: nowLabel };
-    const assistantMsg = { role: 'assistant', content: '', model: modelId, time: nowLabel, streaming: true, meta: '' };
+    const assistantMsg = { role: 'assistant', content: '', model: modelId, time: nowLabel, streaming: true, meta: '', failed: false };
 
+    const messagesPayload = state.history
+      .filter((m) => !m.failed && m.content && !m.content.startsWith('[Ошибка:'))
+      .map((m) => ({ role: m.role, content: m.content }));
+    messagesPayload.push({ role: 'user', content });
     state.history.push(userMsg);
-    const messagesPayload = state.history.map((m) => ({ role: m.role, content: m.content }));
     state.history.push(assistantMsg);
     renderMessages();
+    const activeMsgBodies = els.messagesContainer.querySelectorAll('.msg-body');
+    const activeBodyEl = activeMsgBodies.length > 0 ? activeMsgBodies[activeMsgBodies.length - 1] : null;
 
     const controller = new AbortController();
     state.activeController = controller;
@@ -520,6 +525,7 @@
         showError(d.title, d.detail, d.href, d.label);
         els.metricStatus.textContent = `Ошибка (${resp.status})`;
         assistantMsg.streaming = false;
+        assistantMsg.failed = true;
         assistantMsg.content = `[Ошибка: ${code || resp.status}] ${msg}`;
         renderMessages();
         return;
@@ -535,6 +541,63 @@
       let buffer = '';
       let streamErr = null;
 
+      const processSseLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(':')) return; // ignore blank & : heartbeat
+        if (!line.startsWith('data:')) return;
+
+        const dataStr = line.slice(5).trim();
+        if (dataStr === '[DONE]') {
+          return;
+        }
+
+        let parsed;
+        try {
+          parsed = JSON.parse(dataStr);
+        } catch {
+          return;
+        }
+
+        if (parsed.error) {
+          streamErr = {
+            code: parsed.error.code || 'stream_error',
+            message: parsed.error.message || 'Ошибка во время стриминга',
+          };
+          if (parsed.request_id) {
+            requestId = parsed.request_id;
+            els.metricReqId.textContent = requestId;
+          }
+          return;
+        }
+
+        if (Array.isArray(parsed.choices) && parsed.choices.length > 0) {
+          const ch = parsed.choices[0];
+          if (ch.delta && typeof ch.delta.content === 'string' && ch.delta.content.length > 0) {
+            if (ttftMs === null) {
+              ttftMs = Math.round(performance.now() - tStart);
+              els.metricTtft.textContent = `${ttftMs} мс`;
+            }
+            chunkCount += 1;
+            assistantMsg.content += ch.delta.content;
+            if (activeBodyEl) {
+              activeBodyEl.textContent = assistantMsg.content;
+              els.messagesContainer.scrollTop = els.messagesContainer.scrollHeight;
+            } else {
+              renderMessages();
+            }
+          }
+          if (ch.finish_reason) {
+            finishReason = ch.finish_reason;
+          }
+        }
+
+        if (parsed.usage) {
+          promptTokens = parsed.usage.prompt_tokens;
+          completionTokens = parsed.usage.completion_tokens;
+          els.metricTokens.textContent = `${promptTokens} / ${completionTokens} (всего ${parsed.usage.total_tokens})`;
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -544,57 +607,20 @@
         buffer = lines.pop() || '';
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line || line.startsWith(':')) continue; // ignore blank & : heartbeat
-          if (!line.startsWith('data:')) continue;
-
-          const dataStr = line.slice(5).trim();
-          if (dataStr === '[DONE]') {
-            continue;
-          }
-
-          let parsed;
-          try {
-            parsed = JSON.parse(dataStr);
-          } catch {
-            continue;
-          }
-
-          if (parsed.error) {
-            streamErr = {
-              code: parsed.error.code || 'stream_error',
-              message: parsed.error.message || 'Ошибка во время стриминга',
-            };
-            if (parsed.request_id) {
-              requestId = parsed.request_id;
-              els.metricReqId.textContent = requestId;
-            }
-            break;
-          }
-
-          if (Array.isArray(parsed.choices) && parsed.choices.length > 0) {
-            const ch = parsed.choices[0];
-            if (ch.delta && typeof ch.delta.content === 'string' && ch.delta.content.length > 0) {
-              if (ttftMs === null) {
-                ttftMs = Math.round(performance.now() - tStart);
-                els.metricTtft.textContent = `${ttftMs} мс`;
-              }
-              chunkCount += 1;
-              assistantMsg.content += ch.delta.content;
-              renderMessages();
-            }
-            if (ch.finish_reason) {
-              finishReason = ch.finish_reason;
-            }
-          }
-
-          if (parsed.usage) {
-            promptTokens = parsed.usage.prompt_tokens;
-            completionTokens = parsed.usage.completion_tokens;
-            els.metricTokens.textContent = `${promptTokens} / ${completionTokens} (всего ${parsed.usage.total_tokens})`;
-          }
+          processSseLine(rawLine);
+          if (streamErr) break;
         }
         if (streamErr) break;
+      }
+
+      if (!streamErr) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const rawLine of buffer.split(/\r?\n/)) {
+            processSseLine(rawLine);
+            if (streamErr) break;
+          }
+        }
       }
 
       const totalMs = Math.round(performance.now() - tStart);
@@ -604,6 +630,7 @@
         const d = describeCordovaError(streamErr.code, streamErr.message);
         showError(d.title, d.detail, d.href, d.label);
         els.metricStatus.textContent = 'Ошибка стрима';
+        assistantMsg.failed = true;
         assistantMsg.meta = `Прервано с ошибкой: ${streamErr.code} (${totalMs} мс)`;
       } else {
         els.metricStatus.textContent = 'Готово';
@@ -632,6 +659,7 @@
           'Сетевая ошибка / разрыв соединения:',
           `${err.message}. Проверьте, что запущен локальный прокси (Start-Cordova-Client.bat) и сервер ПК #1 доступен.`
         );
+        assistantMsg.failed = true;
         assistantMsg.content = assistantMsg.content || `[Сетевая ошибка: ${err.message}]`;
       }
       renderMessages();
@@ -654,6 +682,12 @@
     els.rememberKeyCheckbox.checked = rememberKey;
     if (rememberKey) {
       els.apiKeyInput.value = localStorage.getItem(STORAGE_KEYS.apiKey) || '';
+    } else {
+      try {
+        els.apiKeyInput.value = sessionStorage.getItem(STORAGE_KEYS.apiKey) || '';
+      } catch {
+        els.apiKeyInput.value = '';
+      }
     }
 
     updateDashboardLinks();
@@ -677,16 +711,28 @@
     els.rememberKeyCheckbox.addEventListener('change', () => {
       const keep = els.rememberKeyCheckbox.checked;
       localStorage.setItem(STORAGE_KEYS.rememberKey, keep ? '1' : '0');
+      const val = els.apiKeyInput.value.trim();
       if (keep) {
-        localStorage.setItem(STORAGE_KEYS.apiKey, els.apiKeyInput.value.trim());
+        localStorage.setItem(STORAGE_KEYS.apiKey, val);
+        try { sessionStorage.removeItem(STORAGE_KEYS.apiKey); } catch {}
       } else {
         localStorage.removeItem(STORAGE_KEYS.apiKey);
+        try {
+          if (val) sessionStorage.setItem(STORAGE_KEYS.apiKey, val);
+          else sessionStorage.removeItem(STORAGE_KEYS.apiKey);
+        } catch {}
       }
     });
 
     els.apiKeyInput.addEventListener('input', () => {
+      const val = els.apiKeyInput.value.trim();
       if (els.rememberKeyCheckbox.checked) {
-        localStorage.setItem(STORAGE_KEYS.apiKey, els.apiKeyInput.value.trim());
+        localStorage.setItem(STORAGE_KEYS.apiKey, val);
+      } else {
+        try {
+          if (val) sessionStorage.setItem(STORAGE_KEYS.apiKey, val);
+          else sessionStorage.removeItem(STORAGE_KEYS.apiKey);
+        } catch {}
       }
     });
 

@@ -58,17 +58,19 @@ export function getCsrfToken(): string {
 
 export function validateSafeNextPath(next: string | null | undefined): string {
 	if (!next) return '/dashboard';
-	const trimmed = next.trim();
-	if (
-		!trimmed.startsWith('/') ||
-		trimmed.startsWith('//') ||
-		trimmed.startsWith('/\\') ||
-		trimmed.includes('\n') ||
-		trimmed.includes('\r')
-	) {
+	if (next.includes('\\') || next.includes('\t')) {
 		return '/dashboard';
 	}
-	return trimmed;
+	for (let i = 0; i < next.length; i += 1) {
+		const code = next.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) {
+			return '/dashboard';
+		}
+	}
+	if (!next.startsWith('/') || next.startsWith('//') || next.startsWith('/\\')) {
+		return '/dashboard';
+	}
+	return next;
 }
 
 export interface DevDepositResponse {
@@ -346,12 +348,13 @@ export const api = {
 		),
 
 	listUsage: (
-		params: string | { model_id?: string; cursor?: string } = {},
+		params: string | { model?: string; model_id?: string; cursor?: string } = {},
 		signal?: AbortSignal
 	): Promise<UsagePage> => {
-		const opts = typeof params === 'string' ? { model_id: params } : params;
+		const opts = typeof params === 'string' ? { model: params } : params;
 		const qs = new URLSearchParams();
-		if (opts.model_id) qs.set('model_id', opts.model_id);
+		const model = opts.model ?? opts.model_id;
+		if (model) qs.set('model', model);
 		if (opts.cursor) qs.set('cursor', opts.cursor);
 		const suffix = qs.toString() ? `?${qs.toString()}` : '';
 		return request<UsagePage>(`/api/usage${suffix}`, { signal }, assertUsagePage);
@@ -359,13 +362,14 @@ export const api = {
 	getRequestStatus: (id: string, signal?: AbortSignal): Promise<UsageRow> =>
 		request<UsageRow>(`/api/requests/${encodeURIComponent(id)}`, { signal }, assertUsageRow),
 	getAnalytics: (
-		params: 'hour' | 'day' | { bucket?: 'hour' | 'day'; model_id?: string; from?: string; to?: string } = 'day',
+		params: 'hour' | 'day' | { bucket?: 'hour' | 'day'; model?: string; model_id?: string; from?: string; to?: string } = 'day',
 		signal?: AbortSignal
 	): Promise<Analytics> => {
 		const opts = typeof params === 'string' ? { bucket: params } : params;
 		const qs = new URLSearchParams();
 		qs.set('bucket', opts.bucket ?? 'day');
-		if (opts.model_id) qs.set('model_id', opts.model_id);
+		const model = opts.model ?? opts.model_id;
+		if (model) qs.set('model', model);
 		if (opts.from) qs.set('from', opts.from);
 		if (opts.to) qs.set('to', opts.to);
 		return request<Analytics>(`/api/analytics?${qs.toString()}`, { signal }, assertAnalytics);

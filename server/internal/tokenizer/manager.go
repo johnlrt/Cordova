@@ -62,6 +62,7 @@ type ManagerConfig struct {
 	OperationDeadline     time.Duration      `json:"-"`
 	MaxConcurrentPerModel int                `json:"-"`
 	MaxQueuePerModel      int                `json:"-"`
+	ExtraEnv              []string           `json:"-"`
 }
 
 // LoadManagerModelsFile reads an operator JSON config of managed tokenizer models.
@@ -134,6 +135,7 @@ type childProc struct {
 type managedModel struct {
 	spec       ManagedModelSpec
 	llamaBin   string
+	extraEnv   []string
 	startupTO  time.Duration
 	queueTO    time.Duration
 	opTO       time.Duration
@@ -221,6 +223,7 @@ func NewLlamaTokenizerManager(ctx context.Context, cfg ManagerConfig) (*LlamaTok
 		mm := &managedModel{
 			spec:       spec,
 			llamaBin:   cfg.LlamaBin,
+			extraEnv:   append([]string(nil), cfg.ExtraEnv...),
 			startupTO:  cfg.StartupTimeout,
 			queueTO:    cfg.QueueTimeout,
 			opTO:       cfg.OperationDeadline,
@@ -641,7 +644,7 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 		"--no-webui",
 	}
 	cmd := exec.Command(mm.llamaBin, args...) // #nosec G204,G702 -- operator-pinned SHA-256 verified llama-server binary and GGUF
-	cmd.Env = append(os.Environ(), "LLAMA_API_KEY="+apiKey)
+	cmd.Env = minimalChildEnv(apiKey, mm.extraEnv...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	configureChildProcAttr(cmd)
@@ -774,4 +777,33 @@ func (mm *managedModel) eraseSlot(ctx context.Context, proc *childProc, slotID i
 		return fmt.Errorf("slot erase status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+var childEnvAllowlist = []string{
+	"PATH",
+	"HOME",
+	"TMPDIR",
+	"TEMP",
+	"TMP",
+	"LD_LIBRARY_PATH",
+	"DYLD_LIBRARY_PATH",
+	"CUDA_VISIBLE_DEVICES",
+	"SystemRoot",
+	"WINDIR",
+	"LOCALAPPDATA",
+	"USERPROFILE",
+	"APPDATA",
+	"NUMBER_OF_PROCESSORS",
+}
+
+func minimalChildEnv(apiKey string, extra ...string) []string {
+	env := make([]string, 0, len(childEnvAllowlist)+len(extra)+1)
+	for _, k := range childEnvAllowlist {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	env = append(env, extra...)
+	env = append(env, "LLAMA_API_KEY="+apiKey)
+	return env
 }

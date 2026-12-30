@@ -4,11 +4,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# 1. Verify no forbidden host port publications for internal services in compose.yaml
-if grep -E '6379:|9092:|18082:|18081:' infra/compose.yaml >/dev/null; then
-  echo "FAIL: internal service port published in infra/compose.yaml" >&2
-  exit 1
-fi
+# 1. Verify no forbidden host port publications for internal services across all compose*.yaml
+#    (only REDIS_REPLICA_BIND_IP-scoped 6379:6379 in compose.prod.yaml is permitted for C-3 replication).
+for cf in infra/compose*.yaml; do
+  BAD_PORTS="$(grep -E '6379:|9092:|18082:|18081:' "$cf" || true)"
+  if [ -n "$BAD_PORTS" ]; then
+    if [ "$cf" = "infra/compose.prod.yaml" ]; then
+      BAD_PORTS="$(printf '%s\n' "$BAD_PORTS" | grep -vF '${REDIS_REPLICA_BIND_IP:?REDIS_REPLICA_BIND_IP required for off-host replica}:6379:6379' || true)"
+    fi
+    if [ -n "$BAD_PORTS" ]; then
+      echo "FAIL: internal service port published in $cf:" >&2
+      printf '%s\n' "$BAD_PORTS" >&2
+      exit 1
+    fi
+  fi
+done
 
 # 2. Enforce zero :latest tags across all Compose files and Dockerfiles
 if grep -nE 'image:.*:latest|FROM .*:latest' infra/compose*.yaml infra/Dockerfile* >/dev/null; then
@@ -25,9 +35,14 @@ for path in sorted(glob.glob("infra/compose*.yaml")):
     with open(path) as f:
         for i, line in enumerate(f, 1):
             m = re.match(r"^\s*image:\s*(\S+)", line)
-            if m and "@sha256:" not in m.group(1):
-                print(f"FAIL: unpinned image without @sha256 in {path}:{i}: {m.group(1)}", file=sys.stderr)
-                sys.exit(1)
+            if m:
+                img = m.group(1)
+                if "@sha256:" not in img:
+                    print(f"FAIL: unpinned image without @sha256 in {path}:{i}: {img}", file=sys.stderr)
+                    sys.exit(1)
+                if "0" * 64 in img:
+                    print(f"FAIL: forbidden all-zero fallback digest in {path}:{i}: {img}", file=sys.stderr)
+                    sys.exit(1)
 
 for path in sorted(glob.glob("infra/Dockerfile*")):
     with open(path) as f:

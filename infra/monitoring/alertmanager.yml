@@ -13,7 +13,11 @@ route:
       repeat_interval: 15m
 
 receivers:
+  # Operator configuration required before enabling alerting in staging/prod:
+  # Replace `url` below with your reachable ops webhook endpoint (e.g. PagerDuty,
+  # Opsgenie, ntfy, or internal alert relay) via a bind-mounted override or
+  # deploy-time template rendering.
   - name: cordova-ops-webhook
     webhook_configs:
-      - url: "http://alertmanager-webhook:8080/alerts"
+      - url: "http://127.0.0.1:9099/alerts"
         send_resolved: true

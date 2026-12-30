@@ -55,22 +55,42 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 	reqIDOR, _ := http.NewRequest(http.MethodDelete, baseURL+"/api/keys/"+key2ID, nil)
 	reqIDOR.Header.Set("X-CSRF-Token", u1.csrf)
 	reqIDOR.Header.Set("Origin", baseURL)
-	if resp, err := u1.http.Do(reqIDOR); err != nil || (resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden) {
-		t.Fatalf("T05 cross-account key delete must fail 403/404, got %d err=%v", resp.StatusCode, err)
+	respIDOR, err := u1.http.Do(reqIDOR)
+	if err != nil {
+		t.Fatalf("T05 cross-account key delete request error: %v", err)
+	}
+	_ = respIDOR.Body.Close()
+	if respIDOR.StatusCode != http.StatusNotFound && respIDOR.StatusCode != http.StatusForbidden {
+		t.Fatalf("T05 cross-account key delete must fail 403/404, got %d", respIDOR.StatusCode)
 	}
 	reqNodeIDOR, _ := http.NewRequest(http.MethodGet, baseURL+"/api/nodes/"+node1ID, nil)
-	if resp, err := u2.http.Do(reqNodeIDOR); err != nil || (resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden) {
-		t.Fatalf("T05 cross-account GET node must fail 403/404, got %d err=%v", resp.StatusCode, err)
+	respNodeIDOR, err := u2.http.Do(reqNodeIDOR)
+	if err != nil {
+		t.Fatalf("T05 cross-account GET node request error: %v", err)
+	}
+	_ = respNodeIDOR.Body.Close()
+	if respNodeIDOR.StatusCode != http.StatusNotFound && respNodeIDOR.StatusCode != http.StatusForbidden {
+		t.Fatalf("T05 cross-account GET node must fail 403/404, got %d", respNodeIDOR.StatusCode)
 	}
 	// Missing CSRF on mutation -> 403
 	reqBadCSRF, _ := http.NewRequest(http.MethodPost, baseURL+"/api/live-ticket", bytes.NewReader([]byte(`{}`)))
 	reqBadCSRF.Header.Set("Content-Type", "application/json")
-	if resp, err := u1.http.Do(reqBadCSRF); err != nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("T05 missing CSRF must return 403, got %d err=%v", resp.StatusCode, err)
+	respBadCSRF, err := u1.http.Do(reqBadCSRF)
+	if err != nil {
+		t.Fatalf("T05 missing CSRF request error: %v", err)
+	}
+	_ = respBadCSRF.Body.Close()
+	if respBadCSRF.StatusCode != http.StatusForbidden {
+		t.Fatalf("T05 missing CSRF must return 403, got %d", respBadCSRF.StatusCode)
 	}
 	// Unauthenticated private endpoint -> 401
-	if resp, err := http.Get(baseURL + "/api/billing/balance"); err != nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("T06 unauthenticated balance must return 401, got %d err=%v", resp.StatusCode, err)
+	respUnauth, err := http.Get(baseURL + "/api/billing/balance")
+	if err != nil {
+		t.Fatalf("T06 unauthenticated balance request error: %v", err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("T06 unauthenticated balance must return 401, got %d", respUnauth.StatusCode)
 	}
 
 	// T07: Duplicate JSON keys, unknown fields, and >1 MiB body rejected cleanly
@@ -197,7 +217,10 @@ func TestAdversarialThreatMatrix(t *testing.T) {
 	delReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/api/keys/"+kRevID, nil)
 	delReq.Header.Set("X-CSRF-Token", u1.csrf)
 	delReq.Header.Set("Origin", baseURL)
-	delResp, _ := u1.http.Do(delReq)
+	delResp, err := u1.http.Do(delReq)
+	if err != nil {
+		t.Fatalf("delete key request error: %v", err)
+	}
 	_ = delResp.Body.Close()
 	revCode, _, _ := doChatCompletion(t, baseURL, kRevSecret, false, "after revoke")
 	if revCode != http.StatusUnauthorized {

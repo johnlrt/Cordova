@@ -86,29 +86,43 @@ function Initialize-DevEnv {
         New-Item -ItemType Directory -Path $certsDir -Force | Out-Null
     }
 
+    $caCrtPath = Join-Path $certsDir "ca.crt"
+    $caKeyPath = Join-Path $certsDir "ca.key"
     $crtPath = Join-Path $certsDir "server.crt"
     $keyPath = Join-Path $certsDir "server.key"
-    if (-not (Test-Path -LiteralPath $crtPath) -or -not (Test-Path -LiteralPath $keyPath)) {
+    if (-not (Test-Path -LiteralPath $caCrtPath) -or -not (Test-Path -LiteralPath $crtPath) -or -not (Test-Path -LiteralPath $keyPath)) {
         if (Get-Command openssl -ErrorAction SilentlyContinue) {
+            $tmpSsl = Join-Path ([System.IO.Path]::GetTempPath()) ("cordova-ssl-" + [System.Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $tmpSsl -Force | Out-Null
             $prevPathConv = $env:MSYS_NO_PATHCONV
             $env:MSYS_NO_PATHCONV = "1"
             try {
-                & openssl req -x509 -newkey rsa:2048 -nodes -days 365 `
-                    -keyout $keyPath -out $crtPath `
-                    -subj "/CN=localhost" `
-                    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" *> $null
-                if ($LASTEXITCODE -ne 0) { throw "openssl failed to generate dev certs" }
+                $extPath = Join-Path $tmpSsl "ext.cnf"
+                $csrPath = Join-Path $tmpSsl "server.csr"
+                [System.IO.File]::WriteAllText($extPath, "basicConstraints=CA:FALSE`nkeyUsage=digitalSignature,keyEncipherment`nextendedKeyUsage=serverAuth`nsubjectAltName=DNS:localhost,IP:127.0.0.1`n", (New-Object System.Text.UTF8Encoding($false)))
+                & openssl req -x509 -newkey rsa:2048 -nodes -days 3650 `
+                    -keyout $caKeyPath -out $caCrtPath `
+                    -subj "/CN=Cordova Local Dev CA" *> $null
+                if ($LASTEXITCODE -ne 0) { throw "openssl failed to generate dev CA" }
+                & openssl req -newkey rsa:2048 -nodes `
+                    -keyout $keyPath -out $csrPath `
+                    -subj "/CN=localhost" *> $null
+                if ($LASTEXITCODE -ne 0) { throw "openssl failed to generate dev server CSR" }
+                & openssl x509 -req -in $csrPath -CA $caCrtPath -CAkey $caKeyPath -CAcreateserial `
+                    -out $crtPath -days 365 -sha256 -extfile $extPath *> $null
+                if ($LASTEXITCODE -ne 0) { throw "openssl failed to sign dev server cert" }
             }
             finally {
                 $env:MSYS_NO_PATHCONV = $prevPathConv
+                Remove-Item -LiteralPath $tmpSsl -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
         else {
             & docker run --rm -v "${certsDir}:/certs" alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e `
-                sh -c "apk add --no-cache openssl >/dev/null && openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout /certs/server.key -out /certs/server.crt -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'" *> $null
-            if ($LASTEXITCODE -ne 0) { throw "alpine openssl container failed to generate dev certs" }
+                sh -c "apk add --no-cache openssl >/dev/null && printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' > /tmp/ext.cnf && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /certs/ca.key -out /certs/ca.crt -subj '/CN=Cordova Local Dev CA' && openssl req -newkey rsa:2048 -nodes -keyout /certs/server.key -out /tmp/server.csr -subj '/CN=localhost' && openssl x509 -req -in /tmp/server.csr -CA /certs/ca.crt -CAkey /certs/ca.key -CAcreateserial -out /certs/server.crt -days 365 -sha256 -extfile /tmp/ext.cnf" *> $null
+            if ($LASTEXITCODE -ne 0) { throw "alpine openssl container failed to generate dev CA and certs" }
         }
-        Write-Host "Generated self-signed dev certs in .local/certs/"
+        Write-Host "Generated local dev CA and CA-signed localhost cert in .local/certs/"
     }
     else {
         Write-Host "Keeping existing dev certs in .local/certs/"

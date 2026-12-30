@@ -82,9 +82,11 @@ cert_has_ip() {
     return 1
   fi
   if command -v openssl >/dev/null 2>&1; then
-    local txt
+    local txt escaped_ip
     txt="$(openssl x509 -in "$cert" -noout -text 2>/dev/null || true)"
-    echo "$txt" | grep -q "DNS:localhost" && echo "$txt" | grep -q "IP Address:$target_ip"
+    escaped_ip="$(printf '%s' "$target_ip" | sed 's/[.]/\\./g')"
+    printf '%s\n' "$txt" | grep -qE "(^|[^0-9A-Za-z])DNS:localhost([^0-9A-Za-z]|$)" \
+      && printf '%s\n' "$txt" | grep -qE "(^|[^0-9A-Za-z])IP Address:${escaped_ip}([^0-9.]|$)"
     return $?
   fi
   return 1
@@ -139,28 +141,39 @@ extendedKeyUsage=serverAuth
 subjectAltName=${san}
 EOF
     if [ "$need_ca" -eq 1 ]; then
-      openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-        -config "$tmp_dir/ca.ext" -keyout "$CA_KEY" -out "$CA_CRT" >/dev/null 2>&1
+      (
+        umask 077
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+          -config "$tmp_dir/ca.ext" -keyout "$CA_KEY" -out "$CA_CRT" >/dev/null 2>&1
+      )
       chmod 600 "$CA_KEY"
       chmod 644 "$CA_CRT"
       echo "[OK] Создан локальный Dev CA: $CA_CRT"
     fi
-    openssl req -newkey rsa:2048 -nodes \
-      -keyout "$SRV_KEY" -out "$tmp_dir/server.csr" -subj "/CN=${lan_ip}" >/dev/null 2>&1
+    (
+      umask 077
+      openssl req -newkey rsa:2048 -nodes \
+        -keyout "$SRV_KEY" -out "$tmp_dir/server.csr" -subj "/CN=${lan_ip}" >/dev/null 2>&1
+    )
     openssl x509 -req -in "$tmp_dir/server.csr" -CA "$CA_CRT" -CAkey "$CA_KEY" -CAcreateserial \
       -out "$SRV_CRT" -days 365 -sha256 -extfile "$tmp_dir/srv.ext" >/dev/null 2>&1
     rm -rf "$tmp_dir"
     # Dev-only self-signed key readable by non-root nginx uid 101 inside container
-    chmod 644 "$SRV_CRT" "$SRV_KEY"
+    chmod 644 "$SRV_CRT"
+    chmod 600 "$SRV_KEY"
     echo "[OK] Подписан server.crt с SAN: $san"
   else
     echo "[!] Локальный openssl не найден — генерируем сертификаты через Docker (alpine)..."
     docker run --rm -v "${CERTS_DIR}:/certs" \
       alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
-      sh -c "
+      sh -c '
 set -e
+umask 077
+san="$1"
+lan_ip="$2"
+need_ca="$3"
 apk add --no-cache openssl >/dev/null
-cat > /tmp/ca.ext <<'EOF'
+cat > /tmp/ca.ext <<EOF
 [req]
 distinguished_name=dn
 x509_extensions=v3_ca
@@ -178,14 +191,14 @@ keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 subjectAltName=${san}
 EOF
-if [ '${need_ca}' = '1' ]; then
+if [ "$need_ca" = "1" ]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config /tmp/ca.ext -keyout /certs/ca.key -out /certs/ca.crt >/dev/null 2>&1
 fi
-openssl req -newkey rsa:2048 -nodes -keyout /certs/server.key -out /tmp/server.csr -subj '/CN=${lan_ip}' >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -keyout /certs/server.key -out /tmp/server.csr -subj "/CN=${lan_ip}" >/dev/null 2>&1
 openssl x509 -req -in /tmp/server.csr -CA /certs/ca.crt -CAkey /certs/ca.key -CAcreateserial -out /certs/server.crt -days 365 -sha256 -extfile /tmp/srv.ext >/dev/null 2>&1
-chmod 644 /certs/ca.crt /certs/server.crt /certs/server.key
-chmod 600 /certs/ca.key
-"
+chmod 644 /certs/ca.crt /certs/server.crt
+chmod 600 /certs/ca.key /certs/server.key
+' _ "$san" "$lan_ip" "$need_ca"
     echo "[OK] Сертификаты обновлены для SAN: $san"
   fi
 }
@@ -193,8 +206,9 @@ chmod 600 /certs/ca.key
 ensure_dev_env() {
   mkdir -p "$LOCAL_DIR"
   if [ ! -f "$DEV_ENV" ]; then
-    umask 077
-    cat > "$DEV_ENV" <<EOF
+    (
+      umask 077
+      cat > "$DEV_ENV" <<EOF
 # Auto-generated local development configuration (never used in production).
 # Empty PUBLIC_ORIGIN in DEV_MODE=1 allows both https://localhost:8443 and https://<LAN-IP>:8443.
 PUBLIC_ORIGIN=
@@ -205,6 +219,7 @@ TOKENIZER_SECRET=$(rand_hex32)
 API_KEY_PEPPER=$(rand_hex32)
 NODE_SECRET_MASTER_KEY=$(rand_hex32)
 EOF
+    )
     chmod 600 "$DEV_ENV"
     echo "[OK] Создан .local/dev.env (PUBLIC_ORIGIN пустой для LAN + localhost)"
   else

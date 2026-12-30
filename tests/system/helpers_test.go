@@ -134,9 +134,13 @@ func registerUserAndKey(t *testing.T, baseURL, username, depositPiconero string)
 		"privacy_notice_version": "privacy-v1",
 	})
 	resp, err := cli.Post(baseURL+"/api/auth/register", "application/json", bytes.NewReader(regBody))
-	if err != nil || resp.StatusCode >= 300 {
+	if err != nil {
+		t.Fatalf("register %s failed: err=%v", username, err)
+	}
+	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		t.Fatalf("register %s failed: status=%v body=%s err=%v", username, resp.StatusCode, string(b), err)
+		_ = resp.Body.Close()
+		t.Fatalf("register %s failed: status=%d body=%s", username, resp.StatusCode, string(b))
 	}
 	var regOut struct {
 		Session struct {

@@ -361,9 +361,13 @@ func (m *MemoryLeaseStore) ReapExpired(_ context.Context, limit int) ([]ReapedLe
 	}
 	now := m.clock()
 	var out []ReapedLease
-	for _, l := range m.leases {
+	for id, l := range m.leases {
+		if l.state != "active" && !l.expiresAt.After(now.Add(-1*time.Minute)) {
+			delete(m.leases, id)
+			continue
+		}
 		if len(out) >= limit {
-			break
+			continue
 		}
 		if l.state == "active" && !l.expiresAt.After(now) {
 			l.state = "expired"
@@ -546,6 +550,11 @@ func (r *RedisLeaseStore) ReapExpired(ctx context.Context, limit int) ([]ReapedL
 
 // ---------- Router (C6 5-tier model-aware router) ----------
 
+type leaseRef struct {
+	nodeID  string
+	modelID string
+}
+
 type Router struct {
 	store                  store.Store
 	hub                    *ws.Hub
@@ -555,9 +564,11 @@ type Router struct {
 	DeterministicTieBreak  bool
 	AllowLegacyEmptyModels bool
 
-	dlMu       sync.Mutex
-	lastDL     map[string]time.Time // nodeID + ":" + modelID
-	reaperOnce sync.Once
+	dlMu         sync.Mutex
+	lastDL       map[string]time.Time // nodeID + ":" + modelID
+	leaseMu      sync.Mutex
+	activeLeases map[string]leaseRef // leaseID -> {nodeID, modelID}
+	reaperOnce   sync.Once
 }
 
 func New(st store.Store, hub *ws.Hub, customLeases ...LeaseStore) *Router {
@@ -580,11 +591,66 @@ func New(st store.Store, hub *ws.Hub, customLeases ...LeaseStore) *Router {
 		LoadTimeout:      10 * time.Second,
 		DownloadCooldown: 30 * time.Second,
 		lastDL:           make(map[string]time.Time),
+		activeLeases:     make(map[string]leaseRef),
 	}
 	if hub != nil {
 		hub.SetNodeStateCallback(r.onNodeStateChange)
 	}
 	return r
+}
+
+func (r *Router) adjustNodeActiveSlots(ctx context.Context, nodeID, modelID string, delta int) {
+	if r == nil || r.store == nil || nodeID == "" || delta == 0 {
+		return
+	}
+	_ = store.UpdateNodeHeartbeat(ctx, r.store, nodeID, func(rec *store.NodeRecord) {
+		var total int
+		matched := false
+		for i := range rec.Models {
+			if rec.Models[i].ModelID == modelID {
+				matched = true
+				rec.Models[i].ActiveSlots += delta
+				if rec.Models[i].ActiveSlots < 0 {
+					rec.Models[i].ActiveSlots = 0
+				}
+			}
+			total += rec.Models[i].ActiveSlots
+		}
+		if matched {
+			rec.ActiveSlots = total
+		} else {
+			rec.ActiveSlots += delta
+			if rec.ActiveSlots < 0 {
+				rec.ActiveSlots = 0
+			}
+		}
+	})
+}
+
+func (r *Router) recordActiveLease(ctx context.Context, leaseID, nodeID, modelID string) {
+	r.leaseMu.Lock()
+	r.activeLeases[leaseID] = leaseRef{nodeID: nodeID, modelID: modelID}
+	r.leaseMu.Unlock()
+	r.adjustNodeActiveSlots(ctx, nodeID, modelID, 1)
+}
+
+func (r *Router) clearNodeActiveSlots(ctx context.Context, nodeID string) {
+	r.leaseMu.Lock()
+	for id, ref := range r.activeLeases {
+		if ref.nodeID == nodeID {
+			delete(r.activeLeases, id)
+		}
+	}
+	r.leaseMu.Unlock()
+	if r.store == nil || nodeID == "" {
+		return
+	}
+	_ = store.UpdateNodeHeartbeat(ctx, r.store, nodeID, func(rec *store.NodeRecord) {
+		rec.ActiveSlots = 0
+		for i := range rec.Models {
+			rec.Models[i].ActiveSlots = 0
+		}
+	})
 }
 
 func (r *Router) Leases() LeaseStore { return r.leases }
@@ -595,6 +661,7 @@ func (r *Router) onNodeStateChange(nodeID, sessionID, ownerID, status string, mo
 
 	if status == "offline" || status == "revoked" || status == "quarantined" {
 		_ = r.leases.MarkNodeOffline(ctx, nodeID, sessionID)
+		r.clearNodeActiveSlots(ctx, nodeID)
 		return
 	}
 
@@ -857,6 +924,7 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				}
 			}
 			if err == nil {
+				r.recordActiveLease(ctx, leaseID, c.nodeID, req.ModelID)
 				return &ClaimedRoute{
 					NodeID:         c.nodeID,
 					OwnerAccountID: c.ownerID,
@@ -927,6 +995,7 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				convErr := r.leases.ConvertLoadToInference(loadCtx, c.nodeID, c.sessionID, req.ModelID, loadLeaseID, leaseID, req.RequestID, attemptID, maxS, ttl)
 				cancelLoad()
 				if convErr == nil {
+					r.recordActiveLease(ctx, leaseID, c.nodeID, req.ModelID)
 					return &ClaimedRoute{
 						NodeID:         c.nodeID,
 						OwnerAccountID: c.ownerID,
@@ -941,7 +1010,7 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				continue
 			}
 
-			readyResp, lErr := r.hub.LoadModel(loadCtx, c.nodeID, req.ModelID, "cmd-"+uuid.NewString())
+			readyResp, lErr := r.hub.LoadModel(loadCtx, c.nodeID, req.ModelID, uuid.NewString())
 			cancelLoad()
 			if lErr != nil {
 				relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -958,6 +1027,7 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 			}
 			convErr := r.leases.ConvertLoadToInference(ctx, c.nodeID, c.sessionID, req.ModelID, loadLeaseID, leaseID, req.RequestID, attemptID, maxS, ttl)
 			if convErr == nil {
+				r.recordActiveLease(ctx, leaseID, c.nodeID, req.ModelID)
 				return &ClaimedRoute{
 					NodeID:         c.nodeID,
 					OwnerAccountID: c.ownerID,
@@ -1008,7 +1078,7 @@ func (r *Router) triggerBackgroundDownloads(cands []nodeCandidate, modelID strin
 		r.dlMu.Unlock()
 
 		nodeID := c.nodeID
-		cmdID := "dl-" + uuid.NewString()
+		cmdID := uuid.NewString()
 		go func() {
 			dlCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -1073,6 +1143,7 @@ func (r *Router) ClaimNodeLease(ctx context.Context, targetNodeID string, req Ro
 	if err != nil {
 		return nil, err
 	}
+	r.recordActiveLease(ctx, leaseID, targetNodeID, req.ModelID)
 	return &ClaimedRoute{
 		NodeID:         targetNodeID,
 		OwnerAccountID: ownerID,
@@ -1086,8 +1157,22 @@ func (r *Router) ReleaseLease(ctx context.Context, leaseID string) error {
 	if leaseID == "" || r == nil || r.leases == nil {
 		return nil
 	}
-	_, err := r.leases.ReleaseLease(ctx, leaseID, "on_disk")
-	return err
+	released, err := r.leases.ReleaseLease(ctx, leaseID, "on_disk")
+	if err != nil {
+		return err
+	}
+	if released {
+		r.leaseMu.Lock()
+		ref, ok := r.activeLeases[leaseID]
+		if ok {
+			delete(r.activeLeases, leaseID)
+		}
+		r.leaseMu.Unlock()
+		if ok {
+			r.adjustNodeActiveSlots(ctx, ref.nodeID, ref.modelID, -1)
+		}
+	}
+	return nil
 }
 
 func (r *Router) ReapOnce(ctx context.Context) ([]ReapedLease, error) {
@@ -1099,8 +1184,14 @@ func (r *Router) ReapOnce(ctx context.Context) ([]ReapedLease, error) {
 		return nil, err
 	}
 	for _, rl := range reaped {
-		if rl.Kind == "inference" && r.hub != nil && rl.AttemptID != "" {
-			r.hub.CancelLease(rl.NodeID, rl.AttemptID, rl.LeaseID, "lease_expired")
+		if rl.Kind == "inference" {
+			r.leaseMu.Lock()
+			delete(r.activeLeases, rl.LeaseID)
+			r.leaseMu.Unlock()
+			r.adjustNodeActiveSlots(ctx, rl.NodeID, rl.ModelID, -1)
+			if r.hub != nil && rl.AttemptID != "" {
+				r.hub.CancelLease(rl.NodeID, rl.AttemptID, rl.LeaseID, "lease_expired")
+			}
 		}
 	}
 	return reaped, nil

@@ -154,11 +154,20 @@ import hashlib, hmac, sys
 pass_path, ct_path, hmac_path = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(pass_path, "rb") as f:
     pw = f.read()
-mac_key = hashlib.sha256(b"cordova-backup-mac-v1:" + pw).digest()
 with open(ct_path, "rb") as f:
     ct = f.read()
 with open(hmac_path, "r") as f:
-    expected = f.read().strip().lower()
+    raw_hmac = f.read().strip().lower()
+if ":" not in raw_hmac:
+    print("FAIL: backup HMAC file missing salt prefix (expected <salt_hex>:<hmac_hex>)", file=sys.stderr)
+    sys.exit(1)
+salt_hex, expected = raw_hmac.split(":", 1)
+try:
+    salt = bytes.fromhex(salt_hex)
+except ValueError:
+    print("FAIL: backup HMAC salt is not valid hex", file=sys.stderr)
+    sys.exit(1)
+mac_key = hashlib.pbkdf2_hmac("sha256", pw, b"cordova-backup-mac-v2:" + salt, 600000, dklen=32)
 got = hmac.new(mac_key, ct, hashlib.sha256).hexdigest()
 if not hmac.compare_digest(got, expected):
     print("FAIL: backup ciphertext HMAC verification failed", file=sys.stderr)
@@ -168,7 +177,7 @@ PY
   if command -v cygpath >/dev/null 2>&1; then
     PASS_ARG="$(cygpath -m "$PASS_ARG")"
   fi
-  openssl enc -d -aes-256-cbc -pbkdf2 -pass "file:$PASS_ARG" -in "$SNAP_INPUT" -out "$WORK_DIR/bundle.tar.gz"
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass "file:$PASS_ARG" -in "$SNAP_INPUT" -out "$WORK_DIR/bundle.tar.gz"
   tar -xzf "$WORK_DIR/bundle.tar.gz" -C "$TARGET_DIR"
 fi
 
@@ -186,8 +195,15 @@ files = manifest.get("files", {})
 if "dump.rdb" not in files:
     print("FAIL: manifest missing dump.rdb", file=sys.stderr)
     sys.exit(1)
+tdir_real = os.path.realpath(tdir)
 for fname, meta in files.items():
-    p = os.path.join(tdir, fname)
+    if os.path.isabs(fname) or fname.startswith(("/", "\\")) or ".." in fname.replace("\\", "/").split("/"):
+        print(f"FAIL: unsafe path in manifest: {fname}", file=sys.stderr)
+        sys.exit(1)
+    p = os.path.realpath(os.path.join(tdir_real, fname))
+    if not p.startswith(tdir_real + os.sep):
+        print(f"FAIL: manifest path escapes restore directory: {fname}", file=sys.stderr)
+        sys.exit(1)
     with open(p, "rb") as fd:
         got = hashlib.sha256(fd.read()).hexdigest()
     if got != meta["sha256"]:

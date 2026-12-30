@@ -237,6 +237,8 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
             let seg = v6.segments();
             let is_ula = (seg[0] & 0xfe00) == 0xfc00;
             let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            let is_6to4 = seg[0] == 0x2002;
             let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
             let is_nat64_well_known = seg[0] == 0x0064
                 && seg[1] == 0xff9b
@@ -250,6 +252,8 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || is_ula
                 || is_link_local
+                || is_site_local
+                || is_6to4
                 || is_doc
                 || is_nat64_well_known
                 || is_nat64_local
@@ -386,14 +390,17 @@ pub fn safe_artifact_path(model_dir: &Path, model_id: &str, sha256: &str) -> Res
             bail!("path traversal detected in artifact path");
         }
     }
-    if candidate.exists() {
-        let m = fs::symlink_metadata(&candidate)?;
-        if m.file_type().is_symlink() {
-            bail!(
-                "artifact path {} must not be a symlink",
-                candidate.display()
-            );
+    match fs::symlink_metadata(&candidate) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                bail!(
+                    "artifact path {} must not be a symlink",
+                    candidate.display()
+                );
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     Ok(candidate)
 }
@@ -468,6 +475,54 @@ fn scan_existing_models_on_disk(model_dir: &Path) -> HashMap<String, ModelRecord
         );
     }
     found
+}
+
+async fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    let Ok(mut f) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hex::encode(hasher.finalize()) == expected_hex
+}
+
+fn validate_content_range_header(
+    header_val: &str,
+    expected_start: u64,
+    expected_total: u64,
+) -> Result<()> {
+    let rest = header_val
+        .trim()
+        .strip_prefix("bytes ")
+        .ok_or_else(|| anyhow::anyhow!("invalid Content-Range unit: {header_val}"))?;
+    let (range_part, total_part) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("invalid Content-Range format: {header_val}"))?;
+    let (start_s, end_s) = range_part
+        .split_once('-')
+        .ok_or_else(|| anyhow::anyhow!("invalid Content-Range range: {header_val}"))?;
+    let start: u64 = start_s
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid Content-Range start: {header_val}"))?;
+    let end: u64 = end_s
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid Content-Range end: {header_val}"))?;
+    let total: u64 = total_part
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid Content-Range total: {header_val}"))?;
+    if start != expected_start || end < start || total != expected_total || end >= total {
+        bail!(
+            "Content-Range mismatch: got bytes {start}-{end}/{total}, expected start={expected_start} total={expected_total}"
+        );
+    }
+    Ok(())
 }
 
 impl ModelManager {
@@ -681,8 +736,29 @@ impl ModelManager {
         }
     }
 
+    /// Computes total bytes of regular files in `model_dir` that are not already tracked
+    /// in `tracked_paths` (e.g. `.gguf.part` or unmanaged files).
+    fn untracked_disk_bytes(model_dir: &Path, tracked_paths: &HashSet<PathBuf>) -> u64 {
+        let Ok(entries) = fs::read_dir(model_dir) else {
+            return 0;
+        };
+        let mut total: u64 = 0;
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if tracked_paths.contains(&path) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        total
+    }
+
     /// Evicts ONLY idle (`active_leases.is_empty()`) models until at least `needed_bytes` fit within `max_disk_bytes`.
-    /// Accounts for in-flight download reservations in `reserved_bytes`.
+    /// Accounts for all files on disk in `model_dir` and in-flight download reservations in `reserved_bytes`.
     pub async fn ensure_disk_budget(&self, target_model: &str, needed_bytes: u64) -> Result<()> {
         if needed_bytes > self.max_disk_bytes {
             bail!(
@@ -692,7 +768,19 @@ impl ModelManager {
             );
         }
         let mut st = self.inner.lock().await;
-        Self::ensure_disk_budget_locked(&mut st, self.max_disk_bytes, target_model, needed_bytes)
+        let tracked: HashSet<PathBuf> = st
+            .models
+            .values()
+            .filter_map(|r| r.artifact_path.clone())
+            .collect();
+        let extra_bytes = Self::untracked_disk_bytes(&self.model_dir, &tracked);
+        Self::ensure_disk_budget_locked(
+            &mut st,
+            self.max_disk_bytes,
+            target_model,
+            needed_bytes,
+            extra_bytes,
+        )
     }
 
     fn ensure_disk_budget_locked(
@@ -700,6 +788,7 @@ impl ModelManager {
         max_disk_bytes: u64,
         target_model: &str,
         needed_bytes: u64,
+        extra_disk_bytes: u64,
     ) -> Result<()> {
         if needed_bytes > max_disk_bytes {
             bail!(
@@ -721,7 +810,9 @@ impl ModelManager {
                 .filter(|(id, _)| id.as_str() != target_model)
                 .map(|(_, bytes)| *bytes)
                 .sum();
-            let used = on_disk.saturating_add(reserved);
+            let used = on_disk
+                .saturating_add(extra_disk_bytes)
+                .saturating_add(reserved);
             if used.saturating_add(needed_bytes) <= max_disk_bytes {
                 return Ok(());
             }
@@ -747,9 +838,29 @@ impl ModelManager {
         }
     }
 
-    async fn reserve_disk_budget(&self, target_model: &str, needed_bytes: u64) -> Result<()> {
+    async fn reserve_disk_budget(
+        &self,
+        target_model: &str,
+        target_part_path: Option<&Path>,
+        needed_bytes: u64,
+    ) -> Result<()> {
         let mut st = self.inner.lock().await;
-        Self::ensure_disk_budget_locked(&mut st, self.max_disk_bytes, target_model, needed_bytes)?;
+        let mut tracked: HashSet<PathBuf> = st
+            .models
+            .values()
+            .filter_map(|r| r.artifact_path.clone())
+            .collect();
+        if let Some(p) = target_part_path {
+            tracked.insert(p.to_path_buf());
+        }
+        let extra_bytes = Self::untracked_disk_bytes(&self.model_dir, &tracked);
+        Self::ensure_disk_budget_locked(
+            &mut st,
+            self.max_disk_bytes,
+            target_model,
+            needed_bytes,
+            extra_bytes,
+        )?;
         st.reserved_bytes
             .insert(target_model.to_string(), needed_bytes);
         Ok(())
@@ -871,8 +982,25 @@ impl ModelManager {
         let model_lock = self.model_lock(model_id).await;
         let _model_guard = model_lock.lock().await;
 
+        let dest = match safe_artifact_path(
+            &self.model_dir,
+            model_id,
+            manifest.artifact_sha256.as_str(),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                return Err(ModelRejectPayload {
+                    model_id: model_id.to_string(),
+                    command_id: Some(command_id.to_string()),
+                    code: "download_failed".to_string(),
+                    retryable: false,
+                });
+            }
+        };
+        let target_part = dest.with_extension("gguf.part");
+
         if let Err(e) = self
-            .reserve_disk_budget(model_id, manifest.artifact_size_bytes)
+            .reserve_disk_budget(model_id, Some(&target_part), manifest.artifact_size_bytes)
             .await
         {
             let code = if e.to_string().contains("disk_full") {
@@ -915,30 +1043,6 @@ impl ModelManager {
                 rec.updated_at = Utc::now().to_rfc3339();
             }
             (prev_state, prev_path)
-        };
-
-        let dest = match safe_artifact_path(
-            &self.model_dir,
-            model_id,
-            manifest.artifact_sha256.as_str(),
-        ) {
-            Ok(p) => p,
-            Err(_) => {
-                self.release_disk_reservation(model_id).await;
-                if !matches!(prev_state, NodeModelState::Loaded) {
-                    let mut st = self.inner.lock().await;
-                    if let Some(rec) = st.models.get_mut(model_id) {
-                        rec.state = prev_state;
-                        rec.updated_at = Utc::now().to_rfc3339();
-                    }
-                }
-                return Err(ModelRejectPayload {
-                    model_id: model_id.to_string(),
-                    command_id: Some(command_id.to_string()),
-                    code: "download_failed".to_string(),
-                    retryable: false,
-                });
-            }
         };
 
         let dl_res = self
@@ -1032,7 +1136,7 @@ impl ModelManager {
     where
         F: FnMut(ModelProgressPayload),
     {
-        let (manifest, on_disk_ok) = {
+        let (manifest, candidate_disk_path) = {
             let st = self.inner.lock().await;
             let cat_ok = st
                 .catalog_version
@@ -1055,17 +1159,25 @@ impl ModelManager {
                     retryable: false,
                 });
             };
-            let has_disk_match = st
+            let disk_path = st
                 .models
                 .get(model_id)
                 .and_then(|r| r.artifact_path.as_ref().zip(r.artifact_sha256.as_ref()))
-                .is_some_and(|(p, sha)| {
-                    sha == manifest.artifact_sha256.as_str()
+                .filter(|(p, sha)| {
+                    *sha == manifest.artifact_sha256.as_str()
                         && fs::symlink_metadata(p)
                             .map(|m| !m.file_type().is_symlink() && m.is_file())
                             .unwrap_or(false)
-                });
-            (manifest, has_disk_match)
+                })
+                .map(|(p, _)| p.clone());
+            (manifest, disk_path)
+        };
+
+        let on_disk_ok = if let Some(path) = candidate_disk_path {
+            let expected = manifest.artifact_sha256.as_str().to_string();
+            verify_file_sha256(&path, &expected).await
+        } else {
+            false
         };
 
         if !on_disk_ok && !backend_loaded {
@@ -1194,7 +1306,19 @@ impl ModelManager {
             bail!("artifact download HTTP {}", status);
         }
 
-        let appending = status == StatusCode::PARTIAL_CONTENT && existing_len > 0;
+        let appending = if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+            let cr = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("HTTP 206 resume response missing Content-Range header")
+                })?;
+            validate_content_range_header(cr, existing_len, manifest.artifact_size_bytes)?;
+            true
+        } else {
+            false
+        };
         let mut file = if appending {
             OpenOptions::new()
                 .create(true)
@@ -1464,7 +1588,10 @@ mod tests {
                 } else if req.contains("range: bytes=16-") || req.contains("Range: bytes=16-") {
                     let rem = &full_payload[part1_len..];
                     let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        part1_len,
+                        full_payload.len() - 1,
+                        full_payload.len(),
                         rem.len()
                     );
                     let _ = s.write_all(hdr.as_bytes()).await;
@@ -1822,7 +1949,7 @@ mod tests {
             .unwrap();
         // In-flight reservation for another model blocks over-committing disk budget
         // without evicting the leased model.
-        mm.reserve_disk_budget("other-model", payload_v2.len() as u64 + 5)
+        mm.reserve_disk_budget("other-model", None, payload_v2.len() as u64 + 5)
             .await
             .unwrap();
         assert!(mm
@@ -1849,5 +1976,19 @@ mod tests {
 
         srv.abort();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_ipv6_site_local_6to4_and_content_range_validation() {
+        assert!(is_forbidden_ip("fec0::1".parse().unwrap()));
+        assert!(is_forbidden_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(is_forbidden_ip("2002:c0a8:0101::1".parse().unwrap()));
+        assert!(!is_forbidden_ip("2606:4700:4700::1111".parse().unwrap()));
+
+        assert!(validate_content_range_header("bytes 10-99/100", 10, 100).is_ok());
+        assert!(validate_content_range_header("bytes 0-99/100", 10, 100).is_err());
+        assert!(validate_content_range_header("bytes 10-99/101", 10, 100).is_err());
+        assert!(validate_content_range_header("bytes 10-100/100", 10, 100).is_err());
+        assert!(validate_content_range_header("items 10-99/100", 10, 100).is_err());
     }
 }

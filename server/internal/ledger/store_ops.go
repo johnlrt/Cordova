@@ -642,9 +642,18 @@ func GetAccountLedger(ctx context.Context, st store.Store, accountID string) ([]
 	}
 
 	_, _, _, _, _, _, accLedgerPref, _ := redisKeys(rs)
-	rawRows, err := rs.Client().LRange(ctx, accLedgerPref+accountID, 0, -1).Result()
-	if err != nil {
-		return nil, err
+	const pageSize = int64(500)
+	key := accLedgerPref + accountID
+	var rawRows []string
+	for start := int64(0); ; start += pageSize {
+		chunk, err := rs.Client().LRange(ctx, key, start, start+pageSize-1).Result()
+		if err != nil {
+			return nil, err
+		}
+		rawRows = append(rawRows, chunk...)
+		if int64(len(chunk)) < pageSize {
+			break
+		}
 	}
 	out := make([]store.AccountLedgerRow, 0, len(rawRows))
 	for i := len(rawRows) - 1; i >= 0; i-- {
@@ -869,6 +878,13 @@ func ExecReorgReversal(ctx context.Context, st store.Store, opID, accountID, ref
 	}
 	if depositD <= 0 || depositD > MaxMoney {
 		return false, 0, ErrInvalidAmount
+	}
+	exists, err := rs.AccountExists(ctx, accountID)
+	if err != nil {
+		return false, 0, err
+	}
+	if !exists {
+		return false, 0, store.ErrNotFound
 	}
 
 	opPref, balPref, platKey, _, ledgerKey, headKey, _, outboxKey := redisKeys(rs)

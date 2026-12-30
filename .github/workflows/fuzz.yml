@@ -29,6 +29,16 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ]; then FUZZ_TIME="30m"; fi
           (cd server && go test ./internal/ws/... -run='^$' -fuzz=FuzzDecodeEnvelopeStrict -fuzztime="$FUZZ_TIME")
           test -d contracts/fixtures
+      - name: Check and fuzz Go httpapi strict decoders (when Fuzz targets exist)
+        run: |
+          FUZZ_TIME="30s"
+          if [ "${{ github.event_name }}" = "schedule" ]; then FUZZ_TIME="30m"; fi
+          if grep -rnE '^func Fuzz[A-Z]' server/internal/httpapi/ >/dev/null 2>&1; then
+            (cd server && go test ./internal/httpapi/... -run='^$' -fuzz='^Fuzz' -fuzztime="$FUZZ_TIME")
+          else
+            echo "NOTE: no func Fuzz targets found in server/internal/httpapi/ yet; running unit test suite as baseline."
+            (cd server && go test -count=1 ./internal/httpapi/...)
+          fi
       - name: Build and fuzz Rust node protocol targets (fuzz/fuzz_targets)
         run: |
           FUZZ_TIME="60"

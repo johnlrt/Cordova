@@ -83,7 +83,6 @@ public static class CordovaProxyTlsHelper {
         string expectedThumb = caCert.Thumbprint;
         byte[] caRaw = caCert.RawData;
         return delegate(HttpRequestMessage msg, X509Certificate2 cert, X509Chain chain, SslPolicyErrors errs) {
-            if (errs == SslPolicyErrors.None) return true;
             if (cert == null) return false;
             if ((errs & SslPolicyErrors.RemoteCertificateNameMismatch) != 0) return false;
             using (var customChain = new X509Chain())
@@ -139,6 +138,17 @@ function Start-PowerShellFallbackProxy {
         ".svg"  = "image/svg+xml"
     }
 
+    $maxBodyBytes = 1048576
+    $cspValue = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+    function Add-SecurityHeaders {
+        param($Response)
+        $Response.Headers["Content-Security-Policy"] = $cspValue
+        $Response.Headers["X-Content-Type-Options"] = "nosniff"
+        $Response.Headers["X-Frame-Options"] = "DENY"
+        $Response.Headers["Referrer-Policy"] = "no-referrer"
+    }
+
     function Send-JsonError {
         param($Response, [int]$StatusCode, [string]$Code, [string]$Message)
         $json = (@{ error = @{ code = $Code; message = $Message } } | ConvertTo-Json -Compress)
@@ -146,6 +156,7 @@ function Start-PowerShellFallbackProxy {
         $Response.StatusCode = $StatusCode
         $Response.ContentType = "application/json; charset=utf-8"
         $Response.Headers.Add("Cache-Control", "no-store")
+        Add-SecurityHeaders -Response $Response
         $Response.OutputStream.Write($bytes, 0, $bytes.Length)
         $Response.Close()
     }
@@ -186,118 +197,209 @@ function Start-PowerShellFallbackProxy {
     Write-Host "[OK] Локальный прокси (PowerShell .NET fallback) запущен: $prefix" -ForegroundColor Green
     Write-Host "     Нажмите Ctrl+C для остановки." -ForegroundColor DarkGray
 
-    try {
-        while ($listener.IsListening) {
-            $ctx = $listener.GetContext()
-            $req = $ctx.Request
-            $res = $ctx.Response
-            try {
-                $path = $req.Url.AbsolutePath
+    $runspacePool = [runspacefactory]::CreateRunspacePool(1, 8)
+    $runspacePool.Open()
+    $activeJobs = New-Object System.Collections.Generic.List[object]
 
-                if ($path -eq "/proxy/info") {
-                    if (-not (Test-LocalRequest -Request $req -Response $res -RequireToken $true)) { continue }
-                    $infoObj = @{
-                        proxyMode           = $true
-                        runtime             = "powershell"
-                        hasCaCert           = [bool]($null -ne $caCertObj)
-                        caCertPath          = if ($CaPath) { $CaPath } else { $null }
-                        allowInsecureLanTls = [bool]($AllowInsecureTlsFlag -and ($null -eq $caCertObj))
-                        defaultServerUrl    = $DefaultServer
-                    }
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($infoObj | ConvertTo-Json -Compress))
-                    $res.StatusCode = 200
-                    $res.ContentType = "application/json; charset=utf-8"
-                    $res.Headers.Add("Cache-Control", "no-store")
-                    $res.OutputStream.Write($bytes, 0, $bytes.Length)
-                    $res.Close()
-                    continue
+    $requestHandler = {
+        param(
+            $ctx,
+            [string]$ScriptDir,
+            [string]$CaPath,
+            [byte[]]$CaRaw,
+            [string]$CaThumbprint,
+            [string]$DefaultServer,
+            [bool]$AllowInsecureTlsFlag,
+            [string]$sessionToken,
+            [byte[]]$sessionTokenBytes,
+            [string[]]$allowedHosts,
+            [string[]]$allowedOrigins,
+            [string[]]$allowedEndpoints,
+            [hashtable]$mimeMap,
+            [int]$maxBodyBytes,
+            [string]$cspValue
+        )
+        $req = $ctx.Request
+        $res = $ctx.Response
+
+        function Add-SecHdr($Response) {
+            $Response.Headers["Content-Security-Policy"] = $cspValue
+            $Response.Headers["X-Content-Type-Options"] = "nosniff"
+            $Response.Headers["X-Frame-Options"] = "DENY"
+            $Response.Headers["Referrer-Policy"] = "no-referrer"
+        }
+
+        function Send-Err($Response, [int]$StatusCode, [string]$Code, [string]$Message) {
+            $json = (@{ error = @{ code = $Code; message = $Message } } | ConvertTo-Json -Compress)
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+            $Response.StatusCode = $StatusCode
+            $Response.ContentType = "application/json; charset=utf-8"
+            $Response.Headers["Cache-Control"] = "no-store"
+            Add-SecHdr $Response
+            $Response.OutputStream.Write($bytes, 0, $bytes.Length)
+            $Response.Close()
+        }
+
+        function Check-Local($Request, $Response, [bool]$RequireToken) {
+            $hostHdr = if ($Request.Headers["Host"]) { $Request.Headers["Host"].Trim().ToLowerInvariant() } else { "" }
+            if ($allowedHosts -notcontains $hostHdr) {
+                Send-Err $Response 403 "forbidden" "Invalid Host header"
+                return $false
+            }
+            $sfs = if ($Request.Headers["Sec-Fetch-Site"]) { $Request.Headers["Sec-Fetch-Site"].Trim().ToLowerInvariant() } else { "" }
+            if ($sfs -eq "cross-site") {
+                Send-Err $Response 403 "forbidden" "Cross-site requests are forbidden"
+                return $false
+            }
+            $originHdr = if ($Request.Headers["Origin"]) { $Request.Headers["Origin"].Trim().ToLowerInvariant() } else { "" }
+            if ($originHdr -and ($allowedOrigins -notcontains $originHdr)) {
+                Send-Err $Response 403 "forbidden" "Invalid Origin header"
+                return $false
+            }
+            if ($RequireToken) {
+                $provided = if ($Request.Headers["X-Cordova-Proxy-Token"]) { $Request.Headers["X-Cordova-Proxy-Token"].Trim() } else { "" }
+                $providedBytes = [System.Text.Encoding]::UTF8.GetBytes($provided)
+                $diff = $providedBytes.Length -bxor $sessionTokenBytes.Length
+                $cmpLen = [Math]::Min($providedBytes.Length, $sessionTokenBytes.Length)
+                for ($i = 0; $i -lt $cmpLen; $i++) {
+                    $diff = $diff -bor ($providedBytes[$i] -bxor $sessionTokenBytes[$i])
+                }
+                if ($diff -ne 0 -or $providedBytes.Length -ne $sessionTokenBytes.Length) {
+                    Send-Err $Response 403 "forbidden" "Missing or invalid X-Cordova-Proxy-Token"
+                    return $false
+                }
+            }
+            return $true
+        }
+
+        try {
+            $path = $req.Url.AbsolutePath
+
+            if ($path -eq "/proxy/info") {
+                if (-not (Check-Local $req $res $true)) { return }
+                $infoObj = @{
+                    proxyMode           = $true
+                    runtime             = "powershell"
+                    hasCaCert           = [bool]($null -ne $CaRaw)
+                    caCertPath          = if ($CaPath) { $CaPath } else { $null }
+                    allowInsecureLanTls = [bool]($AllowInsecureTlsFlag -and ($null -eq $CaRaw))
+                    defaultServerUrl    = $DefaultServer
+                }
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes(($infoObj | ConvertTo-Json -Compress))
+                $res.StatusCode = 200
+                $res.ContentType = "application/json; charset=utf-8"
+                $res.Headers["Cache-Control"] = "no-store"
+                Add-SecHdr $res
+                $res.OutputStream.Write($bytes, 0, $bytes.Length)
+                $res.Close()
+                return
+            }
+
+            if ($path.StartsWith("/proxy/")) {
+                if (-not (Check-Local $req $res $true)) { return }
+                $upstreamPath = $path.Substring(6)
+                $endpointKey = "$($req.HttpMethod) $upstreamPath"
+                if ($allowedEndpoints -notcontains $endpointKey) {
+                    Send-Err $res 403 "forbidden" "$endpointKey not allowed by local demo proxy"
+                    return
                 }
 
-                if ($path.StartsWith("/proxy/")) {
-                    if (-not (Test-LocalRequest -Request $req -Response $res -RequireToken $true)) { continue }
-                    $upstreamPath = $path.Substring(6)
-                    $endpointKey = "$($req.HttpMethod) $upstreamPath"
-                    if ($allowedEndpoints -notcontains $endpointKey) {
-                        Send-JsonError -Response $res -StatusCode 403 -Code "forbidden" -Message "$endpointKey not allowed by local demo proxy"
-                        continue
-                    }
+                $targetBase = $req.Headers["X-Cordova-Target"]
+                if (-not $targetBase) { $targetBase = $DefaultServer }
+                $targetBase = if ($targetBase) { $targetBase.Trim() } else { "" }
+                $targetUri = $null
+                $validTarget = (
+                    $targetBase -and
+                    (-not $targetBase.Contains("?")) -and
+                    (-not $targetBase.Contains("#")) -and
+                    [System.Uri]::TryCreate($targetBase, [System.UriKind]::Absolute, [ref]$targetUri) -and
+                    ($targetUri.Scheme -eq "http" -or $targetUri.Scheme -eq "https") -and
+                    (-not $targetUri.UserInfo) -and
+                    (-not $targetUri.Query) -and
+                    (-not $targetUri.Fragment) -and
+                    ($targetUri.AbsolutePath -eq "" -or $targetUri.AbsolutePath -eq "/")
+                )
+                if (-not $validTarget) {
+                    Send-Err $res 400 "invalid_request" "invalid X-Cordova-Target URL (only scheme://host[:port] allowed)"
+                    return
+                }
 
-                    $targetBase = $req.Headers["X-Cordova-Target"]
-                    if (-not $targetBase) { $targetBase = $DefaultServer }
-                    $targetBase = if ($targetBase) { $targetBase.Trim() } else { "" }
-                    $targetUri = $null
-                    $validTarget = (
-                        $targetBase -and
-                        (-not $targetBase.Contains("?")) -and
-                        (-not $targetBase.Contains("#")) -and
-                        [System.Uri]::TryCreate($targetBase, [System.UriKind]::Absolute, [ref]$targetUri) -and
-                        ($targetUri.Scheme -eq "http" -or $targetUri.Scheme -eq "https") -and
-                        (-not $targetUri.UserInfo) -and
-                        (-not $targetUri.Query) -and
-                        (-not $targetUri.Fragment) -and
-                        ($targetUri.AbsolutePath -eq "" -or $targetUri.AbsolutePath -eq "/")
-                    )
-                    if (-not $validTarget) {
-                        Send-JsonError -Response $res -StatusCode 400 -Code "invalid_request" -Message "invalid X-Cordova-Target URL (only scheme://host[:port] allowed)"
-                        continue
-                    }
+                if ($targetUri.Scheme -eq "http" -and $req.Headers["Authorization"] -and (-not $AllowInsecureTlsFlag)) {
+                    Send-Err $res 403 "insecure_transport_blocked" "Authorization over plain http:// is blocked unless -DevInsecureTls is passed"
+                    return
+                }
 
-                    if ($targetUri.Scheme -eq "http" -and $req.Headers["Authorization"] -and (-not $AllowInsecureTlsFlag)) {
-                        Send-JsonError -Response $res -StatusCode 403 -Code "insecure_transport_blocked" -Message "Authorization over plain http:// is blocked unless -DevInsecureTls is passed"
-                        continue
-                    }
+                $handler = New-Object System.Net.Http.HttpClientHandler
+                $handler.AllowAutoRedirect = $false
+                $caObj = $null
+                if ($null -ne $CaRaw) {
+                    $caObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$CaRaw)
+                    $handler.ServerCertificateCustomValidationCallback = [CordovaProxyTlsHelper]::PinCa($caObj)
+                }
+                elseif ($AllowInsecureTlsFlag) {
+                    $handler.ServerCertificateCustomValidationCallback = [CordovaProxyTlsHelper]::AllowAll()
+                }
 
-                    # Never honor X-Cordova-Insecure-Tls from HTTP headers; only explicit -DevInsecureTls switch when no ca.crt is loaded.
-                    $handler = New-Object System.Net.Http.HttpClientHandler
-                    $handler.AllowAutoRedirect = $false
-                    if ($null -ne $caCertObj) {
-                        $handler.ServerCertificateCustomValidationCallback = [CordovaProxyTlsHelper]::PinCa($caCertObj)
+                $httpClient = New-Object System.Net.Http.HttpClient($handler)
+                $httpClient.Timeout = [TimeSpan]::FromSeconds(160)
+                $upReq = $null
+                $upRes = $null
+                $headersSent = $false
+                try {
+                    $upUri = New-Object System.Uri($targetUri, $upstreamPath)
+                    $upReq = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($req.HttpMethod)), $upUri)
+                    if ($req.Headers["Authorization"]) {
+                        [void]$upReq.Headers.TryAddWithoutValidation("Authorization", $req.Headers["Authorization"])
                     }
-                    elseif ($AllowInsecureTlsFlag) {
-                        $handler.ServerCertificateCustomValidationCallback = [CordovaProxyTlsHelper]::AllowAll()
+                    if ($req.Headers["Idempotency-Key"]) {
+                        [void]$upReq.Headers.TryAddWithoutValidation("Idempotency-Key", $req.Headers["Idempotency-Key"])
                     }
-
-                    $httpClient = New-Object System.Net.Http.HttpClient($handler)
-                    $httpClient.Timeout = [TimeSpan]::FromSeconds(160)
-                    $upReq = $null
-                    $upRes = $null
-                    $headersSent = $false
-                    try {
-                        $upUri = New-Object System.Uri($targetUri, $upstreamPath)
-                        $upReq = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($req.HttpMethod)), $upUri)
-                        if ($req.Headers["Authorization"]) {
-                            [void]$upReq.Headers.TryAddWithoutValidation("Authorization", $req.Headers["Authorization"])
+                    if ($req.HasEntityBody) {
+                        if ($req.ContentLength64 -gt $maxBodyBytes) {
+                            Send-Err $res 413 "payload_too_large" "Request body exceeds 1 MiB limit"
+                            return
                         }
-                        if ($req.Headers["Idempotency-Key"]) {
-                            [void]$upReq.Headers.TryAddWithoutValidation("Idempotency-Key", $req.Headers["Idempotency-Key"])
-                        }
-                        if ($req.HasEntityBody) {
-                            $ms = New-Object System.IO.MemoryStream
-                            try {
-                                $req.InputStream.CopyTo($ms)
-                                $content = New-Object System.Net.Http.ByteArrayContent($ms.ToArray())
+                        $ms = New-Object System.IO.MemoryStream
+                        try {
+                            $readBuf = New-Object byte[] 8192
+                            $totalRead = 0
+                            while ($true) {
+                                $n = $req.InputStream.Read($readBuf, 0, $readBuf.Length)
+                                if ($n -le 0) { break }
+                                $totalRead += $n
+                                if ($totalRead -gt $maxBodyBytes) {
+                                    Send-Err $res 413 "payload_too_large" "Request body exceeds 1 MiB limit"
+                                    return
+                                }
+                                $ms.Write($readBuf, 0, $n)
                             }
-                            finally {
-                                $ms.Dispose()
-                            }
-                            $ct = if ($req.ContentType) { $req.ContentType } else { "application/json" }
-                            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse($ct)
-                            $upReq.Content = $content
+                            $content = New-Object System.Net.Http.ByteArrayContent($ms.ToArray())
                         }
+                        finally {
+                            $ms.Dispose()
+                        }
+                        $ct = if ($req.ContentType) { $req.ContentType } else { "application/json" }
+                        $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse($ct)
+                        $upReq.Content = $content
+                    }
 
-                        $upRes = $httpClient.SendAsync($upReq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-                        $headersSent = $true
-                        $res.StatusCode = [int]$upRes.StatusCode
-                        if ($upRes.Content.Headers.ContentType) {
-                            $res.ContentType = $upRes.Content.Headers.ContentType.ToString()
-                        }
-                        $reqIdVals = $null
-                        if ($upRes.Headers.TryGetValues("X-Request-ID", [ref]$reqIdVals)) {
-                            $res.Headers.Add("X-Request-ID", ($reqIdVals -join ","))
-                        }
-                        $res.Headers.Add("Cache-Control", "no-store")
+                    $upRes = $httpClient.SendAsync($upReq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                    $headersSent = $true
+                    $statusInt = [int]$upRes.StatusCode
+                    $res.StatusCode = $statusInt
+                    if ($upRes.Content.Headers.ContentType) {
+                        $res.ContentType = $upRes.Content.Headers.ContentType.ToString()
+                    }
+                    $reqIdVals = $null
+                    if ($upRes.Headers.TryGetValues("X-Request-ID", [ref]$reqIdVals)) {
+                        $res.Headers["X-Request-ID"] = ($reqIdVals -join ",")
+                    }
+                    $res.Headers["Cache-Control"] = "no-store"
+                    Add-SecHdr $res
+
+                    $bodiless = ($statusInt -ge 100 -and $statusInt -lt 200) -or ($statusInt -eq 204) -or ($statusInt -eq 304) -or ($req.HttpMethod -eq "HEAD")
+                    if (-not $bodiless) {
                         $res.SendChunked = $true
-
                         $upStream = $upRes.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
                         try {
                             $buf = New-Object byte[] 2048
@@ -311,79 +413,110 @@ function Start-PowerShellFallbackProxy {
                         finally {
                             $upStream.Dispose()
                         }
-                        $res.Close()
                     }
-                    catch {
-                        if (-not $headersSent) {
-                            $exMsg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
-                            $errCode = "proxy_upstream_error"
-                            if ($exMsg -match "SSL|TLS|certificate|Authentication|RemoteCertificate") {
-                                $errCode = "tls_verification_failed"
-                            }
-                            $errJson = (@{
-                                error = @{
-                                    code    = $errCode
-                                    message = $exMsg
-                                }
-                            } | ConvertTo-Json -Compress)
-                            $errBytes = [System.Text.Encoding]::UTF8.GetBytes($errJson)
-                            $res.StatusCode = 502
-                            $res.ContentType = "application/json; charset=utf-8"
-                            $res.OutputStream.Write($errBytes, 0, $errBytes.Length)
-                            $res.Close()
-                        }
-                        else {
-                            try { $res.Abort() } catch {}
-                        }
-                    }
-                    finally {
-                        if ($upRes) { $upRes.Dispose() }
-                        if ($upReq) { $upReq.Dispose() }
-                        $httpClient.Dispose()
-                        $handler.Dispose()
-                    }
-                    continue
+                    $res.Close()
                 }
+                catch {
+                    if (-not $headersSent) {
+                        $exMsg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+                        $errCode = "proxy_upstream_error"
+                        if ($exMsg -match "SSL|TLS|certificate|Authentication|RemoteCertificate") {
+                            $errCode = "tls_verification_failed"
+                        }
+                        Send-Err $res 502 $errCode $exMsg
+                    }
+                    else {
+                        try { $res.Abort() } catch {}
+                    }
+                }
+                finally {
+                    if ($upRes) { $upRes.Dispose() }
+                    if ($upReq) { $upReq.Dispose() }
+                    $httpClient.Dispose()
+                    $handler.Dispose()
+                    if ($caObj) { $caObj.Dispose() }
+                }
+                return
+            }
 
-                # Static file serving strictly inside $ScriptDir
-                if (-not (Test-LocalRequest -Request $req -Response $res -RequireToken $false)) { continue }
-                $rel = if ($path -eq "/" -or $path -eq "") { "index.html" } else { $path.TrimStart('/') }
-                $allowedStatic = @("index.html", "app.js", "styles.css")
-                if ($allowedStatic -notcontains $rel) {
-                    $res.StatusCode = 404
-                    $res.Close()
-                    continue
-                }
-                $full = Join-Path $ScriptDir $rel
-                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-                    $res.StatusCode = 404
-                    $res.Close()
-                    continue
-                }
-                $ext = [System.IO.Path]::GetExtension($full).ToLowerInvariant()
-                $res.ContentType = if ($mimeMap.ContainsKey($ext)) { $mimeMap[$ext] } else { "application/octet-stream" }
-                $res.Headers.Add("Cache-Control", "no-store")
-                if ($rel -eq "index.html") {
-                    $html = [System.IO.File]::ReadAllText($full, [System.Text.Encoding]::UTF8)
-                    $metaTag = "  <meta name=`"cordova-proxy-token`" content=`"$sessionToken`">`n</head>"
-                    if ($html.Contains("</head>")) {
-                        $html = $html.Replace("</head>", $metaTag)
-                    }
-                    $fileBytes = [System.Text.Encoding]::UTF8.GetBytes($html)
-                }
-                else {
-                    $fileBytes = [System.IO.File]::ReadAllBytes($full)
-                }
-                $res.StatusCode = 200
-                $res.OutputStream.Write($fileBytes, 0, $fileBytes.Length)
+            if (-not (Check-Local $req $res $false)) { return }
+            if ($req.HttpMethod -ne "GET" -and $req.HttpMethod -ne "HEAD") {
+                $res.StatusCode = 405
+                Add-SecHdr $res
                 $res.Close()
+                return
             }
-            catch {
-                try { $res.Abort() } catch {}
+            $rel = if ($path -eq "/" -or $path -eq "") { "index.html" } else { $path.TrimStart('/') }
+            $allowedStatic = @("index.html", "app.js", "styles.css")
+            if ($allowedStatic -notcontains $rel) {
+                $res.StatusCode = 404
+                Add-SecHdr $res
+                $res.Close()
+                return
             }
+            $full = Join-Path $ScriptDir $rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                $res.StatusCode = 404
+                Add-SecHdr $res
+                $res.Close()
+                return
+            }
+            $ext = [System.IO.Path]::GetExtension($full).ToLowerInvariant()
+            $res.ContentType = if ($mimeMap.ContainsKey($ext)) { $mimeMap[$ext] } else { "application/octet-stream" }
+            $res.Headers["Cache-Control"] = "no-store"
+            Add-SecHdr $res
+            if ($rel -eq "index.html") {
+                $html = [System.IO.File]::ReadAllText($full, [System.Text.Encoding]::UTF8)
+                $metaTag = "  <meta name=`"cordova-proxy-token`" content=`"$sessionToken`">`n</head>"
+                if ($html.Contains("</head>")) {
+                    $html = $html.Replace("</head>", $metaTag)
+                }
+                $fileBytes = [System.Text.Encoding]::UTF8.GetBytes($html)
+            }
+            else {
+                $fileBytes = [System.IO.File]::ReadAllBytes($full)
+            }
+            $res.StatusCode = 200
+            $res.ContentLength64 = $fileBytes.Length
+            if ($req.HttpMethod -ne "HEAD") {
+                $res.OutputStream.Write($fileBytes, 0, $fileBytes.Length)
+            }
+            $res.Close()
+        }
+        catch {
+            try { $res.Abort() } catch {}
+        }
+    }
+
+    $caRawBytes = if ($null -ne $caCertObj) { $caCertObj.RawData } else { $null }
+    $caThumb = if ($null -ne $caCertObj) { $caCertObj.Thumbprint } else { "" }
+
+    try {
+        while ($listener.IsListening) {
+            # Reap completed worker runspaces
+            for ($j = $activeJobs.Count - 1; $j -ge 0; $j--) {
+                $item = $activeJobs[$j]
+                if ($item.Handle.IsCompleted) {
+                    try { $item.PowerShell.EndInvoke($item.Handle) | Out-Null } catch {}
+                    $item.PowerShell.Dispose()
+                    $activeJobs.RemoveAt($j)
+                }
+            }
+            $ctx = $listener.GetContext()
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $runspacePool
+            [void]$ps.AddScript($requestHandler).AddArgument($ctx).AddArgument($ScriptDir).AddArgument($CaPath).AddArgument($caRawBytes).AddArgument($caThumb).AddArgument($DefaultServer).AddArgument([bool]$AllowInsecureTlsFlag).AddArgument($sessionToken).AddArgument($sessionTokenBytes).AddArgument($allowedHosts).AddArgument($allowedOrigins).AddArgument($allowedEndpoints).AddArgument($mimeMap).AddArgument($maxBodyBytes).AddArgument($cspValue)
+            $handle = $ps.BeginInvoke()
+            $activeJobs.Add([pscustomobject]@{ PowerShell = $ps; Handle = $handle })
         }
     }
     finally {
+        foreach ($item in $activeJobs) {
+            try { $item.PowerShell.Stop() } catch {}
+            try { $item.PowerShell.Dispose() } catch {}
+        }
+        $runspacePool.Close()
+        $runspacePool.Dispose()
         $listener.Stop()
         $listener.Close()
         if ($caCertObj) { $caCertObj.Dispose() }

@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import secrets
+import select
 import ssl
 import sys
 import time
@@ -19,6 +20,13 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("CORDOVA_CLIENT_PORT", "4173") or "4173")
 DEFAULT_SERVER = os.environ.get("CORDOVA_DEFAULT_SERVER", "").strip().rstrip("/")
 DEV_INSECURE_TLS = False
+MAX_BODY_BYTES = 1024 * 1024
+SECURITY_HEADERS = (
+    ("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+)
 SESSION_TOKEN = secrets.token_hex(32)
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
@@ -70,14 +78,20 @@ class CordovaClientHandler(BaseHTTPRequestHandler):
         sys.stdout.write("[PROXY] " + (fmt % args) + "\n")
         sys.stdout.flush()
 
+    def _send_security_headers(self):
+        for k, v in SECURITY_HEADERS:
+            self.send_header(k, v)
+
     def send_json(self, status_code: int, obj: dict):
         data = json.dumps(obj).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _check_local_request(self, require_token: bool = False) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
@@ -98,6 +112,16 @@ class CordovaClientHandler(BaseHTTPRequestHandler):
                 self.send_json(403, {"error": {"code": "forbidden", "message": "Missing or invalid X-Cordova-Proxy-Token"}})
                 return False
         return True
+
+    def do_HEAD(self):
+        path = urlparse(self.path).path
+        if path.startswith("/proxy/"):
+            if not self._check_local_request(require_token=True):
+                return
+            return self.send_json(405, {"error": {"code": "method_not_allowed", "message": "HEAD not allowed on proxy endpoints"}})
+        if not self._check_local_request(require_token=False):
+            return
+        return self._serve_static(path, head_only=True)
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -129,7 +153,7 @@ class CordovaClientHandler(BaseHTTPRequestHandler):
             return
         self.send_error(405, "Method Not Allowed")
 
-    def _serve_static(self, path: str):
+    def _serve_static(self, path: str, head_only: bool = False):
         entry = STATIC_FILES.get(path)
         if not entry:
             self.send_error(404, "Not Found")
@@ -149,9 +173,11 @@ class CordovaClientHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if not head_only:
+            self.wfile.write(data)
 
     def _handle_proxy(self, method: str, upstream_path: str):
         if not self._check_local_request(require_token=True):
@@ -188,12 +214,17 @@ class CordovaClientHandler(BaseHTTPRequestHandler):
                 },
             )
 
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            return self.send_json(411, {"error": {"code": "length_required", "message": "Transfer-Encoding request body not supported"}})
+        raw_cl = (self.headers.get("Content-Length") or "0").strip()
         try:
-            content_len = int(self.headers.get("Content-Length", "0") or "0")
+            content_len = int(raw_cl) if raw_cl else 0
             if content_len < 0:
                 raise ValueError("negative content length")
-        except ValueError:
+        except (ValueError, TypeError):
             return self.send_json(400, {"error": {"code": "invalid_request", "message": "Invalid Content-Length"}})
+        if content_len > MAX_BODY_BYTES:
+            return self.send_json(413, {"error": {"code": "payload_too_large", "message": "Request body exceeds 1 MiB limit"}})
         body = self.rfile.read(content_len) if content_len > 0 else None
 
         headers = {"Host": parsed.netloc, "Accept": self.headers.get("Accept", "*/*")}
@@ -236,17 +267,32 @@ class CordovaClientHandler(BaseHTTPRequestHandler):
             if retry_after:
                 self.send_header("Retry-After", retry_after)
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
+            self._send_security_headers()
 
-            while True:
-                chunk = resp.read1(1024) if hasattr(resp, "read1") else resp.read(1024)
-                if not chunk:
-                    break
-                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+            bodiless = (100 <= resp.status < 200) or resp.status in (204, 304) or method == "HEAD"
+            if bodiless:
+                self.end_headers()
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                client_sock = self.connection
+                while True:
+                    # Monitor client socket for disconnect/EOF so upstream KV slot is freed immediately.
+                    try:
+                        readable, _, _ = select.select([client_sock], [], [], 0)
+                        if readable:
+                            peek = client_sock.recv(1, getattr(__import__("socket"), "MSG_PEEK", 0))
+                            if not peek:
+                                break
+                    except OSError:
+                        break
+                    chunk = resp.read1(1024) if hasattr(resp, "read1") else resp.read(1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
             elapsed = int((time.time() - started) * 1000)
             self.log_message("%s %s%s -> %s (%d ms)", method, target_base, upstream_path, resp.status, elapsed)
         except ssl.SSLError as exc:

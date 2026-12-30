@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +56,7 @@ func GenerateCanary(rngBytes []byte) Canary {
 		a, b, c, nonce,
 	)
 	return Canary{
-		ID:             hex.EncodeToString(rngBytes[12:16]),
+		ID:             uuid.NewString(),
 		Version:        "canary-v1",
 		A:              a,
 		B:              b,
@@ -231,12 +232,15 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 		credit = 1
 	}
 
+	verificationBudgetMu.Lock()
 	rem, err = s.RemainingBudget(ctx)
 	if err != nil || rem < credit {
+		verificationBudgetMu.Unlock()
 		return false, true, err
 	}
 
 	applied, err := ledger.ExecPayShadow(ctx, s.Store, "canary:"+c.ID, ownerID, "canary:"+c.ID, credit, now)
+	verificationBudgetMu.Unlock()
 	if err != nil {
 		return false, true, err
 	}
@@ -290,6 +294,7 @@ func (s *CanaryScheduler) RunOnce(ctx context.Context) {
 	if len(list) == 0 {
 		return
 	}
+	sort.Slice(list, func(i, j int) bool { return list[i].nodeID < list[j].nodeID })
 	s.mu.Lock()
 	idx := s.cursor % len(list)
 	s.cursor++

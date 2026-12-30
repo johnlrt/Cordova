@@ -29,10 +29,19 @@ if [ ! -f "$SIG_FILE" ]; then
 fi
 
 PUBKEY_PEM="${PUBKEY_ARG:-${RELEASE_PUBKEY_PEM:-}}"
+BUNDLE_FILE="$REL_DIR/SHA256SUMS.bundle"
 if [ -n "${COSIGN_PUBKEY:-}" ] && command -v cosign >/dev/null 2>&1; then
-  cosign verify-blob --key "$COSIGN_PUBKEY" --signature "$SIG_FILE" "$CHECKSUMS" >/dev/null
+  if [ -f "$BUNDLE_FILE" ]; then
+    cosign verify-blob --key "$COSIGN_PUBKEY" --bundle "$BUNDLE_FILE" "$CHECKSUMS" >/dev/null
+  else
+    cosign verify-blob --key "$COSIGN_PUBKEY" --insecure-ignore-tlog --signature "$SIG_FILE" "$CHECKSUMS" >/dev/null
+  fi
 elif [ -n "$PUBKEY_PEM" ] && [ -f "$PUBKEY_PEM" ] && command -v openssl >/dev/null 2>&1; then
-  openssl dgst -sha256 -verify "$PUBKEY_PEM" -signature "$SIG_FILE" "$CHECKSUMS" >/dev/null
+  if openssl pkey -pubin -in "$PUBKEY_PEM" -text -noout 2>/dev/null | grep -qi 'ed25519'; then
+    openssl pkeyutl -verify -rawin -pubin -inkey "$PUBKEY_PEM" -sigfile "$SIG_FILE" -in "$CHECKSUMS" >/dev/null
+  else
+    openssl dgst -sha256 -verify "$PUBKEY_PEM" -signature "$SIG_FILE" "$CHECKSUMS" >/dev/null
+  fi
 else
   echo "FAIL: valid signature verification key/tool required (COSIGN_PUBKEY+cosign or RELEASE_PUBKEY_PEM/arg+openssl)" >&2
   exit 1

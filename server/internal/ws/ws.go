@@ -151,8 +151,9 @@ func (a *activeAttempt) matchesLeaseAndLastChunk(leaseID string, lastChunk *int)
 		if a.nextChunk == 0 || *lastChunk != a.nextChunk-1 {
 			return false
 		}
+		return true
 	}
-	return true
+	return a.nextChunk == 0
 }
 
 func (a *activeAttempt) send(ev InferenceEvent) bool {
@@ -214,6 +215,7 @@ type nodeConn struct {
 	ownerID        string
 	sessionID      string
 	conn           *websocket.Conn
+	connDeadline   time.Time
 	sendMu         sync.Mutex
 	outSeq         uint32
 	inSeq          uint32
@@ -974,6 +976,14 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 		nc.close(websocket.StatusPolicyViolation, "unsupported protocol version or invalid hwid_hash")
 		return
 	}
+	if nv := strings.TrimSpace(helloPayload.NodeVersion); nv == "" || len(nv) > 64 {
+		nc.close(websocket.StatusPolicyViolation, "invalid node_version")
+		return
+	}
+	if helloPayload.Hardware.ReportedFreeVRAMBytes > helloPayload.Hardware.ReportedTotalVRAMBytes {
+		nc.close(websocket.StatusPolicyViolation, "invalid hardware vram bounds")
+		return
+	}
 	nc.inSeq = 1
 
 	now := h.store.Now()
@@ -982,11 +992,18 @@ func (h *Hub) ServeNodeWS(w http.ResponseWriter, r *http.Request) {
 	// Verify node state and send welcome BEFORE registering nc in h.nodes so Router cannot
 	// dispatch inference.start ahead of the welcome frame and welcome failure leaves no ghost session.
 	preNodes, _ := store.GetNodesByIDs(r.Context(), h.store, []string{nc.nodeID})
-	if preRec, ok := preNodes[nc.nodeID]; ok && (preRec.Status == "quarantined" || preRec.RevokedAt != nil) {
-		nc.close(websocket.StatusPolicyViolation, "node quarantined")
-		return
+	if preRec, ok := preNodes[nc.nodeID]; ok {
+		if preRec.Status == "quarantined" || preRec.RevokedAt != nil {
+			nc.close(websocket.StatusPolicyViolation, "node quarantined")
+			return
+		}
+		if preRec.HWIDHash != "" && helloPayload.HWIDHash != preRec.HWIDHash {
+			nc.close(websocket.StatusPolicyViolation, "hwid_hash mismatch")
+			return
+		}
 	}
 	connDeadline := now.Add(h.maxConnAge())
+	nc.connDeadline = connDeadline
 	welcomePayload := map[string]any{
 		"session_id":            sessionID,
 		"heartbeat_interval_ms": contracts.HeartbeatIntervalMS,
@@ -1188,9 +1205,13 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 			},
 		})
 		wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		sessionExp := nc.connDeadline
+		if sessionExp.IsZero() {
+			sessionExp = now.Add(h.maxConnAge())
+		}
 		_ = nc.sendEnvelope(wCtx, "heartbeat.ack", msg.RequestID, map[string]any{
 			"server_time":        now.Format(time.RFC3339),
-			"session_expires_at": now.Add(24 * time.Hour).Format(time.RFC3339),
+			"session_expires_at": sessionExp.Format(time.RFC3339),
 		}, nil)
 		wCancel()
 		if !benchFresh && recStatus != "quarantined" && recStatus != "revoked" && recStatus != "draining" {
@@ -1346,6 +1367,32 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 	}
 }
 
+// escapeOriginPattern escapes glob metacharacters so literal hosts like IPv6 [::1]:8443 match accurately.
+func escapeOriginPattern(host string) string {
+	var b strings.Builder
+	b.Grow(len(host) + 4)
+	for i := 0; i < len(host); i++ {
+		switch host[i] {
+		case '\\', '*', '?', '[', ']':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(host[i])
+	}
+	return b.String()
+}
+
+func (nc *nodeConn) pruneStaleBenchmarks(now time.Time, maxAge time.Duration) {
+	if nc == nil || maxAge <= 0 {
+		return
+	}
+	nc.benchmarks.Range(func(k, v any) bool {
+		if b, ok := v.(*activeBenchmark); ok && b != nil && now.Sub(b.startedAt) > maxAge {
+			nc.benchmarks.Delete(k)
+		}
+		return true
+	})
+}
+
 // ServeLiveWS fails closed when called without an authenticated dashboard session.
 func (h *Hub) ServeLiveWS(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "authentication required", http.StatusUnauthorized)
@@ -1375,7 +1422,7 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
-		OriginPatterns:  []string{originHost},
+		OriginPatterns:  []string{escapeOriginPattern(originHost)},
 	})
 	if err != nil {
 		return

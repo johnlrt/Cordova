@@ -429,13 +429,7 @@ gen_kafka_stores() {
         chmod 0600 "$truststore"
         log "CREATE PKCS#12 truststore via cached Kafka image keytool (0600): $truststore"
       else
-        openssl pkcs12 -export -nokeys \
-          -in "$(native_path "$KAFKA_TLS_DIR/ca.crt")" \
-          -name cordova-kafka-ca \
-          -out "$(native_path "$truststore")" \
-          -passout "file:$(native_path "$ts_pass_file")"
-        chmod 0600 "$truststore"
-        log "WARN: created $truststore via OpenSSL fallback (keytool/cached Kafka image unavailable; regenerate with keytool on Linux staging host for guaranteed JVM truststore compatibility)"
+        die "keytool (or cached $KAFKA_IMAGE containing keytool) is required to build JVM-compatible $truststore"
       fi
     fi
   else

@@ -213,7 +213,7 @@ function Test-ServerCertHasIPs {
             if (-not $sanText) { return $false }
             if ($sanText -notmatch "localhost") { return $false }
             foreach ($ip in $RequiredIPs) {
-                if ($ip -and ($sanText -notmatch [regex]::Escape($ip))) {
+                if ($ip -and ($sanText -notmatch ("(?<![0-9.])" + [regex]::Escape($ip) + "(?![0-9.])"))) {
                     return $false
                 }
             }
@@ -226,6 +226,16 @@ function Test-ServerCertHasIPs {
     catch {
         return $false
     }
+}
+
+function Set-RestrictedFileAcl {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try {
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        & icacls.exe $Path /inheritance:r /grant:r "${currentUser}:(F)" "SYSTEM:(F)" "BUILTIN\Administrators:(F)" *> $null
+    }
+    catch {}
 }
 
 function Ensure-LanTlsCerts {
@@ -302,6 +312,7 @@ function Ensure-LanTlsCerts {
                     & $opensslExe req -x509 -newkey rsa:2048 -nodes -days 3650 `
                         -config $caExtPath -keyout $CaKeyPath -out $CaCrtPath *> $null
                     if ($LASTEXITCODE -ne 0) { throw "Не удалось создать локальный CA (ca.crt)" }
+                    Set-RestrictedFileAcl -Path $CaKeyPath
                     Write-Ok "Создан локальный Dev CA: $CaCrtPath"
                 }
 
@@ -313,6 +324,7 @@ function Ensure-LanTlsCerts {
                 & $opensslExe x509 -req -in $csrPath -CA $CaCrtPath -CAkey $CaKeyPath -CAcreateserial `
                     -out $SrvCrtPath -days 365 -sha256 -extfile $srvExtPath *> $null
                 if ($LASTEXITCODE -ne 0) { throw "Не удалось подписать server.crt локальным CA" }
+                Set-RestrictedFileAcl -Path $SrvKeyPath
                 Write-Ok "Подписан server.crt с SAN: $sanLine"
             }
             finally {
@@ -393,6 +405,7 @@ function Ensure-LanDevEnv {
             ""
         )
         [System.IO.File]::WriteAllText($DevEnvPath, ($lines -join "`n"), $utf8NoBom)
+        Set-RestrictedFileAcl -Path $DevEnvPath
         Write-Ok "Создан файл dev-секретов: .local/dev.env (PUBLIC_ORIGIN пустой для LAN + localhost)"
         return
     }
@@ -403,9 +416,11 @@ function Ensure-LanDevEnv {
     if ($raw -match "(?m)^PUBLIC_ORIGIN=\S+") {
         $updated = [regex]::Replace($raw, "(?m)^PUBLIC_ORIGIN=.*$", "PUBLIC_ORIGIN=")
         [System.IO.File]::WriteAllText($DevEnvPath, $updated, $utf8NoBom)
+        Set-RestrictedFileAcl -Path $DevEnvPath
         Write-Ok "Обновлён .local/dev.env: PUBLIC_ORIGIN очищен для работы и по LAN IP, и по localhost (секреты сохранены)"
     }
     else {
+        Set-RestrictedFileAcl -Path $DevEnvPath
         Write-Ok "Используется существующий .local/dev.env (секреты сохранены)"
     }
 }

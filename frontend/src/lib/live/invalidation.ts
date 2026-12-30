@@ -5,9 +5,11 @@ export class InvalidationTracker {
 	private seenOrder: string[] = [];
 	private revisions = new Map<string, number>();
 	private readonly maxSeen: number;
+	private readonly maxRevisions: number;
 
-	constructor(maxSeen = 4096) {
+	constructor(maxSeen = 4096, maxRevisions = 4096) {
 		this.maxSeen = maxSeen;
+		this.maxRevisions = maxRevisions;
 	}
 
 	shouldAccept(ev: WsLiveEventPayload): boolean {
@@ -25,7 +27,14 @@ export class InvalidationTracker {
 		if (ev.revision <= prevRev) {
 			return false;
 		}
+		if (this.revisions.has(key)) {
+			this.revisions.delete(key);
+		}
 		this.revisions.set(key, ev.revision);
+		if (this.revisions.size > this.maxRevisions) {
+			const oldestKey = this.revisions.keys().next().value;
+			if (oldestKey !== undefined) this.revisions.delete(oldestKey);
+		}
 		return true;
 	}
 

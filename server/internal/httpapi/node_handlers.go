@@ -181,6 +181,7 @@ func (s *Server) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) 
 		CreatedAt:      now,
 	}
 	if err := s.Store.WithLock(func(tx *store.Tx) error {
+		pruneExpiredEnrollmentsLocked(tx, now)
 		tx.Enrollments[id] = enr
 		tx.UserCodeIndex[userCode] = id
 		tx.DeviceCodeIdx[enr.DeviceCodeHash] = id
@@ -200,17 +201,76 @@ func (s *Server) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
-	ses, ok := s.requireSessionCSRF(w, r)
-	if !ok {
+func pruneExpiredEnrollmentsLocked(tx *store.Tx, now time.Time) {
+	for eid, enr := range tx.Enrollments {
+		if enr == nil {
+			delete(tx.Enrollments, eid)
+			continue
+		}
+		expiredPending := enr.ApprovedBy == nil && now.After(enr.ExpiresAt)
+		expiredToken := enr.TokenReadUntil != nil && now.After(*enr.TokenReadUntil)
+		if expiredPending || expiredToken {
+			delete(tx.UserCodeIndex, enr.UserCode)
+			delete(tx.DeviceCodeIdx, enr.DeviceCodeHash)
+			delete(tx.Enrollments, eid)
+		}
+	}
+}
+
+func (s *Server) approveEnrollmentByCode(w http.ResponseWriter, r *http.Request, ses *store.Session, rawUserCode, rawName string, wantDTO bool) {
+	uc := strings.ToUpper(strings.TrimSpace(rawUserCode))
+	if uc == "" {
+		writeErr(w, r, contracts.ErrCodeInvalidRequest, "user_code is required", types.ErrPtr("user_code"))
 		return
 	}
-	var req struct {
-		UserCode string `json:"user_code"`
-		Name     string `json:"name"`
+	now := s.Store.Now()
+	// Pre-validate user_code before consuming daily approval quota (GOC-L2).
+	var preStatus string
+	if err := s.Store.WithReadLock(func(tx *store.Tx) error {
+		eid, exists := tx.UserCodeIndex[uc]
+		if !exists {
+			preStatus = "not_found"
+			return nil
+		}
+		enr := tx.Enrollments[eid]
+		if enr == nil {
+			preStatus = "not_found"
+			return nil
+		}
+		if now.After(enr.ExpiresAt) {
+			preStatus = "expired"
+			return nil
+		}
+		if enr.ApprovedBy != nil {
+			preStatus = "conflict"
+			return nil
+		}
+		preStatus = "ok"
+		return nil
+	}); err != nil {
+		writeErr(w, r, contracts.ErrCodeStorageUnavailable, "storage error", nil)
+		return
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeDecodeErr(w, r, err)
+	switch preStatus {
+	case "not_found":
+		writeErr(w, r, contracts.ErrCodeNotFound, "invalid or expired user_code", nil)
+		return
+	case "expired":
+		if !wantDTO {
+			writeJSON(w, http.StatusGone, types.APIError{
+				Error: types.APIErrorBody{
+					Message: "user_code expired",
+					Type:    contracts.ErrTypeInvalidRequest,
+					Code:    contracts.ErrCodeNotFound,
+				},
+				RequestID: w.Header().Get("X-Request-ID"),
+			})
+			return
+		}
+		writeErr(w, r, contracts.ErrCodeNotFound, "invalid or expired user_code", nil)
+		return
+	case "conflict":
+		writeErr(w, r, contracts.ErrCodeConflict, "enrollment already linked", nil)
 		return
 	}
 	if s.Limits != nil {
@@ -220,8 +280,6 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	uc := strings.ToUpper(strings.TrimSpace(req.UserCode))
-	now := s.Store.Now()
 	nodeSecret, err := auth.RandomHex(32)
 	if err != nil {
 		writeErr(w, r, "server_error", "internal error", nil)
@@ -235,6 +293,7 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 	nodeID := uuid.NewString()
 	var dto types.Node
 	err = s.Store.WithLock(func(tx *store.Tx) error {
+		pruneExpiredEnrollmentsLocked(tx, now)
 		eid, exists := tx.UserCodeIndex[uc]
 		if !exists {
 			return store.ErrNotFound
@@ -246,7 +305,7 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 		if enr.ApprovedBy != nil {
 			return store.ErrConflict
 		}
-		name := strings.TrimSpace(req.Name)
+		name := strings.TrimSpace(rawName)
 		if name == "" {
 			name = enr.DeviceName
 		}
@@ -293,18 +352,72 @@ func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Hub.NotifyAccount(ses.AccountID, "nodes", nodeID)
+	if !wantDTO {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	writeJSON(w, http.StatusCreated, dto)
 }
 
+func (s *Server) handleApproveEnrollment(w http.ResponseWriter, r *http.Request) {
+	ses, ok := s.requireSessionCSRF(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		UserCode string `json:"user_code"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeDecodeErr(w, r, err)
+		return
+	}
+	s.approveEnrollmentByCode(w, r, ses, req.UserCode, "", false)
+}
+
+func (s *Server) handleLinkNode(w http.ResponseWriter, r *http.Request) {
+	ses, ok := s.requireSessionCSRF(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		UserCode string `json:"user_code"`
+		Name     string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeDecodeErr(w, r, err)
+		return
+	}
+	s.approveEnrollmentByCode(w, r, ses, req.UserCode, req.Name, true)
+}
+
 func (s *Server) handlePollEnrollmentToken(w http.ResponseWriter, r *http.Request) {
+	var bearerCode string
+	if ah := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(ah, "Bearer ") {
+		bearerCode = strings.TrimSpace(strings.TrimPrefix(ah, "Bearer "))
+	}
 	var req struct {
 		DeviceCode string `json:"device_code"`
 	}
-	if err := decodeJSON(r, &req); err != nil || req.DeviceCode == "" {
+	if r.Body != nil {
+		if err := decodeJSON(r, &req); err != nil && bearerCode == "" {
+			writeErr(w, r, contracts.ErrCodeInvalidRequest, "device_code required", nil)
+			return
+		}
+	}
+	bodyCode := strings.TrimSpace(req.DeviceCode)
+	if bearerCode != "" && bodyCode != "" && bearerCode != bodyCode {
+		writeErr(w, r, contracts.ErrCodeUnauthenticated, "device_code mismatch", nil)
+		return
+	}
+	deviceCode := bearerCode
+	if deviceCode == "" {
+		deviceCode = bodyCode
+	}
+	if deviceCode == "" {
 		writeErr(w, r, contracts.ErrCodeInvalidRequest, "device_code required", nil)
 		return
 	}
-	dch := auth.SHA256Hex(req.DeviceCode)
+	dch := auth.SHA256Hex(deviceCode)
 	if s.Limits != nil {
 		srcHash := limits.EphemeralSourceHash(r, s.Auth.Pepper)
 		if err := s.Limits.CheckEnrollmentTokenRate(r.Context(), srcHash, dch); err != nil {
@@ -369,6 +482,16 @@ func (s *Server) handlePollEnrollmentToken(w http.ResponseWriter, r *http.Reques
 			writeErr(w, r, "server_error", "failed to unwrap node secret", nil)
 			return
 		}
+		_ = s.Store.WithLock(func(tx *store.Tx) error {
+			if eid, ok := tx.DeviceCodeIdx[dch]; ok {
+				if enr := tx.Enrollments[eid]; enr != nil {
+					enr.NodeSecretEnc = nil
+					delete(tx.UserCodeIndex, enr.UserCode)
+				}
+				delete(tx.DeviceCodeIdx, dch)
+			}
+			return nil
+		})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"node_id":       nodeID,
 			"node_secret":   nodeSecret,
