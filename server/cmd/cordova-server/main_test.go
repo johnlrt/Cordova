@@ -20,12 +20,12 @@ import (
 
 func TestConfigureTokenizerModes(t *testing.T) {
 	// 1. Default dev/mock mode (no TOKENIZER_URL, no pins): SimpleEstimator, non-billable
-	tok, count, err := configureTokenizer("", "", defaultCatalogVersion, "")
+	tok, pins, err := configureTokenizer("", "", defaultCatalogVersion, "")
 	if err != nil {
 		t.Fatalf("default mode failed: %v", err)
 	}
-	if count != 0 {
-		t.Fatalf("expected 0 pins, got %d", count)
+	if len(pins) != 0 {
+		t.Fatalf("expected 0 pins, got %d", len(pins))
 	}
 	prep, err := tokenizer.PrepareInput(tok, "cordova-chat-small-v1", []tokenizer.ChatMessage{{Role: "user", Content: "hi"}})
 	if err != nil || prep.Verified {
@@ -65,12 +65,12 @@ func TestConfigureTokenizerModes(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	tok, count, err = configureTokenizer(ts.URL, "sec", defaultCatalogVersion, pinsPath)
+	tok, pins, err = configureTokenizer(ts.URL, "sec", defaultCatalogVersion, pinsPath)
 	if err != nil {
 		t.Fatalf("valid pins config failed: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("expected 1 pin, got %d", count)
+	if len(pins) != 1 {
+		t.Fatalf("expected 1 pin, got %d", len(pins))
 	}
 
 	respTok, respTpl = tokHash, tplHash
@@ -87,15 +87,23 @@ func TestConfigureTokenizerModes(t *testing.T) {
 }
 
 func TestValidateStartupConfigFailClosed(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validPubHex := hex.EncodeToString(pub)
 	validProd := startupConfig{
-		DevMode:         false,
-		InsecureCookies: false,
-		MoneroNetwork:   "mainnet",
-		PublicOrigin:    "https://cordova.example.invalid",
-		RedisAddr:       "redis:6379",
-		TokenizerURL:    "http://tokenizer:8090",
-		TokenizerSecret: "tokenizer-secret",
-		CatalogVersion:  defaultCatalogVersion,
+		DevMode:                false,
+		InsecureCookies:        false,
+		MoneroNetwork:          "mainnet",
+		PublicOrigin:           "https://cordova.example.invalid",
+		RedisAddr:              "redis:6379",
+		TokenizerURL:           "http://tokenizer:8090",
+		TokenizerSecret:        "tokenizer-secret",
+		TokenizerModelPinsFile: "/etc/cordova/model-pins.json",
+		CatalogVersion:         defaultCatalogVersion,
+		CatalogManifestsFile:   "/etc/cordova/catalog-manifests.json",
+		CatalogPubKeyHex:       validPubHex,
 	}
 	if err := validateStartupConfig(validProd); err != nil {
 		t.Fatalf("expected valid prod config to pass, got %v", err)
@@ -112,7 +120,12 @@ func TestValidateStartupConfigFailClosed(t *testing.T) {
 		{"missing_redis", func(c *startupConfig) { c.RedisAddr = "" }},
 		{"missing_tokenizer_url", func(c *startupConfig) { c.TokenizerURL = "" }},
 		{"missing_tokenizer_secret", func(c *startupConfig) { c.TokenizerSecret = "" }},
+		{"missing_tokenizer_pins_file", func(c *startupConfig) { c.TokenizerModelPinsFile = "" }},
+		{"missing_catalog_manifests_file", func(c *startupConfig) { c.CatalogManifestsFile = "" }},
+		{"missing_catalog_pubkey_hex", func(c *startupConfig) { c.CatalogPubKeyHex = "" }},
+		{"invalid_catalog_pubkey_hex", func(c *startupConfig) { c.CatalogPubKeyHex = "not-valid-hex" }},
 		{"missing_public_origin", func(c *startupConfig) { c.PublicOrigin = "" }},
+		{"http_public_origin_forbidden", func(c *startupConfig) { c.PublicOrigin = "http://cordova.example.invalid" }},
 	}
 	for _, tc := range cases {
 		cfg := validProd
@@ -130,6 +143,30 @@ func TestValidateStartupConfigFailClosed(t *testing.T) {
 	}
 	if err := validateStartupConfig(devStagenet); err != nil {
 		t.Fatalf("expected valid dev stagenet config, got %v", err)
+	}
+}
+
+func TestMergeModelPinsFromTokenizerAndManifests(t *testing.T) {
+	tokHashA := strings.Repeat("a", 64)
+	tplHashA := strings.Repeat("b", 64)
+	tokHashB := strings.Repeat("c", 64)
+	tplHashB := strings.Repeat("d", 64)
+	tokPins := map[string]tokenizer.ModelPin{
+		"model-a": {TokenizerSHA256: tokHashA, TemplateSHA256: tplHashA},
+	}
+	manifests := []contracts.CatalogManifest{
+		{
+			Model:           contracts.ModelDefinition{ID: "model-b"},
+			TokenizerSHA256: contracts.Hash(tokHashB),
+			TemplateSHA256:  contracts.Hash(tplHashB),
+		},
+	}
+	merged := mergeModelPins(tokPins, manifests)
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 merged pins, got %d", len(merged))
+	}
+	if merged["model-a"].TokenizerSHA256 != tokHashA || merged["model-b"].TokenizerSHA256 != tokHashB {
+		t.Fatalf("unexpected merged pins: %+v", merged)
 	}
 }
 

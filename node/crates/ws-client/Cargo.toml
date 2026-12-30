@@ -3,6 +3,9 @@ name = "cordova-node-ws-client"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-helpers = []
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

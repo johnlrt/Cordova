@@ -210,18 +210,41 @@ func (a *activeAttempt) finish(ev InferenceEvent) {
 }
 
 type nodeConn struct {
-	nodeID      string
-	ownerID     string
-	sessionID   string
-	conn        *websocket.Conn
-	sendMu      sync.Mutex
-	outSeq      uint32
-	inSeq       uint32
-	attempts    sync.Map // attemptID -> *activeAttempt
-	pendingRPCs sync.Map // rpcID / "cmd:"+commandID -> chan Envelope
-	benchmarks  sync.Map // benchmarkID -> *activeBenchmark
-	closed      chan struct{}
-	closeOnce   sync.Once
+	nodeID         string
+	ownerID        string
+	sessionID      string
+	conn           *websocket.Conn
+	sendMu         sync.Mutex
+	outSeq         uint32
+	inSeq          uint32
+	attempts       sync.Map // attemptID -> *activeAttempt
+	pendingRPCs    sync.Map // rpcID / "cmd:"+commandID -> chan Envelope
+	benchmarks     sync.Map // benchmarkID -> *activeBenchmark
+	verifiedModels sync.Map // modelID -> bool (verified via model.ready in current session)
+	closed         chan struct{}
+	closeOnce      sync.Once
+}
+
+func (nc *nodeConn) isModelVerified(modelID string) bool {
+	if nc == nil || modelID == "" {
+		return false
+	}
+	v, ok := nc.verifiedModels.Load(modelID)
+	return ok && v.(bool)
+}
+
+func (nc *nodeConn) markModelVerified(modelID string) {
+	if nc == nil || modelID == "" {
+		return
+	}
+	nc.verifiedModels.Store(modelID, true)
+}
+
+func (nc *nodeConn) clearModelVerified(modelID string) {
+	if nc == nil || modelID == "" {
+		return
+	}
+	nc.verifiedModels.Delete(modelID)
 }
 
 func (nc *nodeConn) close(code websocket.StatusCode, reason string) {
@@ -268,6 +291,12 @@ func (nc *nodeConn) sendEnvelope(ctx context.Context, msgType string, reqID *str
 	return nc.conn.Write(ctx, websocket.MessageText, b)
 }
 
+const (
+	MaxLiveConnsPerAccount = 8
+	liveNotifyBufferSize   = 64
+	maxLiveReplayCount     = 500
+)
+
 type liveClient struct {
 	accountID string
 	sessionID string
@@ -276,7 +305,42 @@ type liveClient struct {
 	outSeq    uint32
 	topicsMu  sync.RWMutex
 	topics    map[string]bool
+	notifyCh  chan liveEventWire
+	done      chan struct{}
 	closeOnce sync.Once
+}
+
+func (lc *liveClient) enqueueEvent(wire liveEventWire) {
+	if lc.notifyCh == nil {
+		return
+	}
+	select {
+	case lc.notifyCh <- wire:
+	default:
+		// Non-blocking drop when slow client's bounded buffer is full.
+	}
+}
+
+func (lc *liveClient) runNotifier(ctx context.Context) {
+	if lc.notifyCh == nil || lc.done == nil {
+		return
+	}
+	for {
+		select {
+		case <-lc.done:
+			return
+		case <-ctx.Done():
+			return
+		case wire := <-lc.notifyCh:
+			wCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := lc.sendEnvelope(wCtx, "live.event", nil, wire, nil)
+			wCancel()
+			if err != nil {
+				lc.close(websocket.StatusNormalClosure, "write failed")
+				return
+			}
+		}
+	}
 }
 
 func (lc *liveClient) hasTopic(t string) bool {
@@ -297,6 +361,9 @@ func (lc *liveClient) setTopics(ts []string) {
 
 func (lc *liveClient) close(code websocket.StatusCode, reason string) {
 	lc.closeOnce.Do(func() {
+		if lc.done != nil {
+			close(lc.done)
+		}
 		_ = lc.conn.Close(code, reason)
 	})
 }
@@ -472,7 +539,30 @@ func (h *Hub) isCatalogModel(modelID string) bool {
 	return false
 }
 
+func (h *Hub) IsModelVerifiedInSession(nodeID, sessionID, modelID string) bool {
+	h.nodesMu.RLock()
+	nc := h.nodes[nodeID]
+	h.nodesMu.RUnlock()
+	if nc == nil || (sessionID != "" && nc.sessionID != sessionID) {
+		return false
+	}
+	return nc.isModelVerified(modelID)
+}
+
+func isValidNodeModelState(state string) bool {
+	switch state {
+	case "absent", "downloading", "on_disk", "loading", "loaded", "failed":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *Hub) sanitizeHeartbeatModels(existing []types.NodeModel, reported []types.NodeModel) []types.NodeModel {
+	return h.sanitizeHeartbeatModelsForSession(nil, existing, reported)
+}
+
+func (h *Hub) sanitizeHeartbeatModelsForSession(nc *nodeConn, existing []types.NodeModel, reported []types.NodeModel) []types.NodeModel {
 	byID := make(map[string]types.NodeModel, len(existing))
 	for _, m := range existing {
 		byID[m.ModelID] = m
@@ -480,11 +570,15 @@ func (h *Hub) sanitizeHeartbeatModels(existing []types.NodeModel, reported []typ
 	sanitized := make([]types.NodeModel, 0, len(reported))
 	seen := make(map[string]bool, len(reported))
 	for _, m := range reported {
-		if !h.isCatalogModel(m.ModelID) || seen[m.ModelID] {
+		if !h.isCatalogModel(m.ModelID) || seen[m.ModelID] || !isValidNodeModelState(m.State) {
 			continue
 		}
 		seen[m.ModelID] = true
 		prev, had := byID[m.ModelID]
+		// Forbid transitioning or claiming "loaded" via heartbeat unless verified by model.ready in this session.
+		if m.State == "loaded" && (nc == nil || !nc.isModelVerified(m.ModelID)) {
+			m.State = "on_disk"
+		}
 		// Never trust heartbeat to inflate MaxSlots above server-calibrated bound or forge ActiveSlots/VerifiedCapacityBytes.
 		maxSlots := 1
 		if had && prev.MaxSlots > 0 {
@@ -797,9 +891,7 @@ func (h *Hub) NotifyAccount(accountID, topic, resourceID string) {
 	wire := toLiveEventWire(*matched)
 	for _, c := range list {
 		if c.hasTopic(matched.Topic) {
-			wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = c.sendEnvelope(wCtx, "live.event", nil, wire, nil)
-			wCancel()
+			c.enqueueEvent(wire)
 		}
 	}
 }
@@ -1060,7 +1152,7 @@ func (h *Hub) handleNodeMessage(nc *nodeConn, msg *Envelope) {
 			prevModelsLen = len(rec.Models)
 			rec.LastSeenAt = &now
 			rec.Hardware = &hwCopy
-			sanitizedModels = h.sanitizeHeartbeatModels(rec.Models, p.Models)
+			sanitizedModels = h.sanitizeHeartbeatModelsForSession(nc, rec.Models, p.Models)
 			rec.Models = sanitizedModels
 			maxS := 0
 			actS := 0
@@ -1274,6 +1366,13 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
+	h.liveMu.RLock()
+	atCap := len(h.liveClients[expectedAccountID]) >= MaxLiveConnsPerAccount
+	h.liveMu.RUnlock()
+	if atCap {
+		http.Error(w, "too many live connections", http.StatusTooManyRequests)
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
 		OriginPatterns:  []string{originHost},
@@ -1284,8 +1383,10 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 	conn.SetReadLimit(MaxFrameBytes)
 
 	lc := &liveClient{
-		conn:   conn,
-		topics: make(map[string]bool),
+		conn:     conn,
+		topics:   make(map[string]bool),
+		notifyCh: make(chan liveEventWire, liveNotifyBufferSize),
+		done:     make(chan struct{}),
 	}
 
 	// C4: wait up to 5s for the first live.auth frame carrying a valid 30s single-use ticket.
@@ -1379,11 +1480,23 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 	}
 
 	h.liveMu.Lock()
+	if len(h.liveClients[accountID]) >= MaxLiveConnsPerAccount {
+		h.liveMu.Unlock()
+		_ = lc.sendEnvelope(context.Background(), "error", authEnv.RequestID, map[string]any{
+			"operation_type": "live.auth",
+			"attempt_id":     nil,
+			"lease_id":       nil,
+			"command_id":     nil,
+		}, &EnvelopeError{Code: contracts.ErrCodeRateLimited, Message: "too many live connections for account", Retryable: true})
+		lc.close(websocket.StatusCode(4008), "too many live connections")
+		return
+	}
 	if h.liveClients[accountID] == nil {
 		h.liveClients[accountID] = make(map[*liveClient]struct{})
 	}
 	h.liveClients[accountID][lc] = struct{}{}
 	h.liveMu.Unlock()
+	go lc.runNotifier(r.Context())
 
 	defer func() {
 		h.liveMu.Lock()
@@ -1484,16 +1597,16 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 				var replay []store.LiveEvent
 				found := false
 				if rs, ok := h.store.(*store.RedisStore); ok && rs != nil {
-					msgs, err := rs.Client().XRange(r.Context(), rs.KeyPrefix()+"live:"+accountID, "-", "+").Result()
+					msgs, err := rs.Client().XRevRangeN(r.Context(), rs.KeyPrefix()+"live:"+accountID, "+", "-", maxLiveReplayCount).Result()
 					if err == nil && len(msgs) > 0 {
-						for i, msg := range msgs {
-							ev, valid := liveEventFromStream(msg)
+						for i := len(msgs) - 1; i >= 0; i-- {
+							ev, valid := liveEventFromStream(msgs[i])
 							if !valid || ev.EventID != *p.LastEventID {
 								continue
 							}
 							found = true
-							for _, nextMsg := range msgs[i+1:] {
-								nextEv, validNext := liveEventFromStream(nextMsg)
+							for j := i - 1; j >= 0; j-- {
+								nextEv, validNext := liveEventFromStream(msgs[j])
 								_, wantTopic := seenTopics[nextEv.Topic]
 								if validNext && wantTopic {
 									replay = append(replay, nextEv)
@@ -1502,8 +1615,7 @@ func (h *Hub) ServeLiveWSWithSession(w http.ResponseWriter, r *http.Request, exp
 							break
 						}
 					}
-				}
-				if !found {
+				} else {
 					_ = h.store.WithReadLock(func(tx *store.Tx) error {
 						evs := tx.LiveEvents[accountID]
 						for i, ev := range evs {

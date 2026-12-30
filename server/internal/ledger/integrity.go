@@ -19,6 +19,37 @@ type ledgerVerifyCheckpoint struct {
 
 const ledgerVerifyBatchSize int64 = 500
 
+// LuaLedgerSnapshotScript atomically captures (ledger-head, last stream ID) before VerifyLedgerIntegrity
+// iterates the stream so concurrent appends do not trigger a false ErrCorruptLedger.
+// KEYS: [1]=headKey, [2]=ledgerKey
+var LuaLedgerSnapshotScript = redis.NewScript(`
+local head = redis.call("GET", KEYS[1])
+if not head or head == "" then head = "` + genesisHash + `" end
+local tail = redis.call("XREVRANGE", KEYS[2], "+", "-", "COUNT", 1)
+local lastID = ""
+if tail and #tail > 0 then
+  lastID = tail[1][1]
+end
+return {head, lastID}
+`)
+
+func readRedisLedgerSnapshot(ctx context.Context, rs *store.RedisStore, headKey, ledgerKey string) (head string, lastID string, err error) {
+	res, err := LuaLedgerSnapshotScript.Run(ctx, rs.Client(), []string{headKey, ledgerKey}).Result()
+	if err != nil {
+		return "", "", err
+	}
+	arr, ok := res.([]any)
+	if !ok || len(arr) != 2 {
+		return "", "", fmt.Errorf("%w: unexpected ledger snapshot response", ErrCorruptLedger)
+	}
+	head, _ = arr[0].(string)
+	lastID, _ = arr[1].(string)
+	if head == "" {
+		head = genesisHash
+	}
+	return head, lastID, nil
+}
+
 // VerifyLedgerIntegrity checks (1) genesis-to-head hash chain continuity plus recomputed canonical SHA-256 entry_hash
 // and zero-sum balanced postings per entry, (2) non-negative canonical money strings across all account balances &
 // platform equity, and (3) exact accounting conservation (liabilities + equity == cash_hot + network_fee_expense).
@@ -82,9 +113,14 @@ func VerifyLedgerIntegrity(ctx context.Context, st store.Store) error {
 		return err
 	}
 
+	snapHead, snapLastID, err := readRedisLedgerSnapshot(ctx, rs, headKey, ledgerKey)
+	if err != nil {
+		return err
+	}
+
 	checkedCount := 0
-	for {
-		entries, err := rs.Client().XRangeN(ctx, ledgerKey, startID, "+", ledgerVerifyBatchSize).Result()
+	for snapLastID != "" {
+		entries, err := rs.Client().XRangeN(ctx, ledgerKey, startID, snapLastID, ledgerVerifyBatchSize).Result()
 		if err != nil && !errors.Is(err, redis.Nil) {
 			return err
 		}
@@ -144,18 +180,14 @@ func VerifyLedgerIntegrity(ctx context.Context, st store.Store) error {
 			verifiedID = msg.ID
 			checkedCount++
 		}
-		if int64(len(entries)) < ledgerVerifyBatchSize {
+		if entries[len(entries)-1].ID == snapLastID || int64(len(entries)) < ledgerVerifyBatchSize {
 			break
 		}
 		startID = "(" + entries[len(entries)-1].ID
 	}
 
-	curHead, err := getRedisHead(ctx, rs, headKey)
-	if err != nil {
-		return err
-	}
-	if curHead != expectedPrev {
-		return fmt.Errorf("%w: ledger-head %s mismatches final stream entry %s", ErrCorruptLedger, curHead, expectedPrev)
+	if snapHead != expectedPrev {
+		return fmt.Errorf("%w: ledger-head %s mismatches snapshot stream entry %s", ErrCorruptLedger, snapHead, expectedPrev)
 	}
 
 	l, c, balanced, err := ExecReconcile(ctx, rs)

@@ -3,8 +3,24 @@ on:
   workflow_dispatch:
     inputs:
       image_digest:
-        description: 'Immutable server image digest (sha256:...)'
+        description: 'Default immutable server image digest (sha256:...)'
         required: true
+      tokenizer_image_digest:
+        description: 'Optional tokenizer image digest (sha256:...); defaults to image_digest'
+        required: false
+        default: ''
+      frontend_image_digest:
+        description: 'Optional frontend image digest (sha256:...); defaults to image_digest'
+        required: false
+        default: ''
+      nginx_image_digest:
+        description: 'Optional nginx image digest (sha256:...); defaults to image_digest'
+        required: false
+        default: ''
+      backup_image_digest:
+        description: 'Optional backup image digest (sha256:...); defaults to image_digest'
+        required: false
+        default: ''
       environment:
         type: choice
         options: [staging, production-pilot]
@@ -30,11 +46,20 @@ jobs:
           node-version: '24.12.0'
       - run: cd frontend && npm ci && npx playwright install --with-deps chromium firefox webkit
       - run: bash scripts/config-check.sh && bash scripts/network-check.sh
-      - name: Verify immutable sha256 deployment target
+      - name: Verify immutable sha256 deployment targets
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
+          TOKENIZER_DIGEST: ${{ inputs.tokenizer_image_digest }}
+          FRONTEND_DIGEST: ${{ inputs.frontend_image_digest }}
+          NGINX_DIGEST: ${{ inputs.nginx_image_digest }}
+          BACKUP_DIGEST: ${{ inputs.backup_image_digest }}
         run: |
-          echo "$IMAGE_DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$'
+          for d in "$IMAGE_DIGEST" "$TOKENIZER_DIGEST" "$FRONTEND_DIGEST" "$NGINX_DIGEST" "$BACKUP_DIGEST"; do
+            if [ -n "$d" ] && ! printf '%s' "$d" | grep -qE '^sha256:[0-9a-f]{64}$'; then
+              echo "FAIL: invalid digest format: $d" >&2
+              exit 1
+            fi
+          done
       - name: Execute release qualification gate
         run: make release-gate
 
@@ -52,17 +77,31 @@ jobs:
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/cordova' }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
+          TOKENIZER_DIGEST: ${{ inputs.tokenizer_image_digest || inputs.image_digest }}
+          FRONTEND_DIGEST: ${{ inputs.frontend_image_digest || inputs.image_digest }}
+          NGINX_DIGEST: ${{ inputs.nginx_image_digest || inputs.image_digest }}
+          BACKUP_DIGEST: ${{ inputs.backup_image_digest || inputs.image_digest }}
           TARGET_ENV: ${{ inputs.environment }}
         run: |
           if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
             echo "FAIL: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, and DEPLOY_KNOWN_HOSTS are required for deployment" >&2
             exit 1
           fi
-          if ! echo "$IMAGE_DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$'; then
-            echo "FAIL: IMAGE_DIGEST must match sha256:<64 hex>" >&2
+          if ! printf '%s' "$DEPLOY_DIR" | grep -qE '^/[a-zA-Z0-9._/-]+$' || printf '%s' "$DEPLOY_DIR" | grep -qE '(^|/)\.\.(/|$)'; then
+            echo "FAIL: DEPLOY_DIR must be an absolute path containing only [a-zA-Z0-9._/-] with no '..' segments" >&2
             exit 1
           fi
-          IMAGE_SHA256="${IMAGE_DIGEST#sha256:}"
+          for d in "$IMAGE_DIGEST" "$TOKENIZER_DIGEST" "$FRONTEND_DIGEST" "$NGINX_DIGEST" "$BACKUP_DIGEST"; do
+            if ! printf '%s' "$d" | grep -qE '^sha256:[0-9a-f]{64}$'; then
+              echo "FAIL: digest must match sha256:<64 hex> (got: $d)" >&2
+              exit 1
+            fi
+          done
+          SERVER_SHA256="${IMAGE_DIGEST#sha256:}"
+          TOKENIZER_SHA256="${TOKENIZER_DIGEST#sha256:}"
+          FRONTEND_SHA256="${FRONTEND_DIGEST#sha256:}"
+          NGINX_SHA256="${NGINX_DIGEST#sha256:}"
+          BACKUP_SHA256="${BACKUP_DIGEST#sha256:}"
           SSH_KEY_FILE="$(mktemp)"
           KNOWN_HOSTS_FILE="$(mktemp)"
           trap 'rm -f "$SSH_KEY_FILE" "$KNOWN_HOSTS_FILE"' EXIT
@@ -70,18 +109,78 @@ jobs:
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$SSH_KEY_FILE"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
           ssh -i "$SSH_KEY_FILE" -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" -o StrictHostKeyChecking=yes "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "set -euo pipefail; cd '$DEPLOY_DIR'; \
-             PREV_DIGEST=\$(cat .current-image-digest 2>/dev/null || true); \
-             bash infra/backup/snapshot.sh /var/backups/cordova; \
-             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments stop -t 60 payments; \
-             export CORDOVA_IMAGE_DIGEST='$IMAGE_DIGEST' CORDOVA_IMAGE_SHA256='$IMAGE_SHA256'; \
-             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops pull server tokenizer payments event-publisher ranker projections frontend nginx backup; \
-             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml run --rm server /app/cordova-migrate; \
-             if ! docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build; then \
-               echo 'Deploy failed; executing code-only rollback (never rolling back data volumes)...' >&2; \
-               if [ -n \"\$PREV_DIGEST\" ]; then CORDOVA_IMAGE_DIGEST=\"\$PREV_DIGEST\" CORDOVA_IMAGE_SHA256=\"\${PREV_DIGEST#sha256:}\" docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build; fi; \
-               exit 1; \
-             fi; \
-             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml exec -T server wget -qO- http://127.0.0.1:8080/healthz >/dev/null; \
-             docker compose -f infra/compose.yaml -f infra/compose.prod.yaml exec -T server wget -qO- http://127.0.0.1:8080/readyz >/dev/null; \
-             printf '%s\n' '$IMAGE_DIGEST' > .current-image-digest"
+            "bash -s" -- "$DEPLOY_DIR" "$SERVER_SHA256" "$TOKENIZER_SHA256" "$FRONTEND_SHA256" "$NGINX_SHA256" "$BACKUP_SHA256" <<'REMOTE'
+          set -euo pipefail
+          DEPLOY_DIR="$1"
+          NEW_SERVER_SHA256="$2"
+          NEW_TOKENIZER_SHA256="$3"
+          NEW_FRONTEND_SHA256="$4"
+          NEW_NGINX_SHA256="$5"
+          NEW_BACKUP_SHA256="$6"
+          cd "$DEPLOY_DIR"
+          if [ -f .env ]; then
+            set -a
+            # shellcheck disable=SC1091
+            source .env
+            set +a
+          fi
+          PREV_ENV_FILE=".current-image-digests"
+          PREV_SERVER="${NEW_SERVER_SHA256}"
+          PREV_TOKENIZER="${NEW_TOKENIZER_SHA256}"
+          PREV_FRONTEND="${NEW_FRONTEND_SHA256}"
+          PREV_NGINX="${NEW_NGINX_SHA256}"
+          PREV_BACKUP="${NEW_BACKUP_SHA256}"
+          HAS_PREV=0
+          if [ -f "$PREV_ENV_FILE" ]; then
+            # shellcheck disable=SC1090
+            source "$PREV_ENV_FILE"
+            PREV_SERVER="${CORDOVA_SERVER_SHA256:-$PREV_SERVER}"
+            PREV_TOKENIZER="${CORDOVA_TOKENIZER_SHA256:-$PREV_TOKENIZER}"
+            PREV_FRONTEND="${CORDOVA_FRONTEND_SHA256:-$PREV_FRONTEND}"
+            PREV_NGINX="${CORDOVA_NGINX_SHA256:-$PREV_NGINX}"
+            PREV_BACKUP="${CORDOVA_BACKUP_SHA256:-$PREV_BACKUP}"
+            HAS_PREV=1
+          fi
+          PAYMENTS_STOPPED=0
+          rollback() {
+            local rc=$?
+            set +e
+            if [ "$HAS_PREV" -eq 1 ]; then
+              echo "Deploy failed (rc=$rc); executing code-only rollback (including payments)..." >&2
+              CORDOVA_IMAGE_SHA256="$PREV_SERVER" \
+              CORDOVA_SERVER_SHA256="$PREV_SERVER" \
+              CORDOVA_TOKENIZER_SHA256="$PREV_TOKENIZER" \
+              CORDOVA_FRONTEND_SHA256="$PREV_FRONTEND" \
+              CORDOVA_NGINX_SHA256="$PREV_NGINX" \
+              CORDOVA_BACKUP_SHA256="$PREV_BACKUP" \
+                docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build
+            elif [ "$PAYMENTS_STOPPED" -eq 1 ]; then
+              echo "Deploy failed (rc=$rc); restarting previously stopped payments service..." >&2
+              docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments start payments
+            fi
+            exit "$rc"
+          }
+          trap rollback ERR
+          BACKUP_INTERVAL_SECONDS=0 bash infra/backup/snapshot.sh /var/backups/cordova
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments stop -t 60 payments
+          PAYMENTS_STOPPED=1
+          export CORDOVA_IMAGE_SHA256="$NEW_SERVER_SHA256"
+          export CORDOVA_SERVER_SHA256="$NEW_SERVER_SHA256"
+          export CORDOVA_TOKENIZER_SHA256="$NEW_TOKENIZER_SHA256"
+          export CORDOVA_FRONTEND_SHA256="$NEW_FRONTEND_SHA256"
+          export CORDOVA_NGINX_SHA256="$NEW_NGINX_SHA256"
+          export CORDOVA_BACKUP_SHA256="$NEW_BACKUP_SHA256"
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops pull server tokenizer payments event-publisher ranker projections frontend nginx backup
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml run --rm server /app/cordova-migrate
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml --profile payments --profile ops up -d --no-build
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml exec -T server wget -qO- http://127.0.0.1:8080/healthz >/dev/null
+          docker compose -f infra/compose.yaml -f infra/compose.prod.yaml exec -T server wget -qO- http://127.0.0.1:8080/readyz >/dev/null
+          trap - ERR
+          cat > "$PREV_ENV_FILE" <<EOF
+          CORDOVA_SERVER_SHA256=${NEW_SERVER_SHA256}
+          CORDOVA_TOKENIZER_SHA256=${NEW_TOKENIZER_SHA256}
+          CORDOVA_FRONTEND_SHA256=${NEW_FRONTEND_SHA256}
+          CORDOVA_NGINX_SHA256=${NEW_NGINX_SHA256}
+          CORDOVA_BACKUP_SHA256=${NEW_BACKUP_SHA256}
+          EOF
+          REMOTE

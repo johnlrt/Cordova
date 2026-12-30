@@ -916,7 +916,7 @@ func (r *Router) RouteAndClaim(ctx context.Context, req RouteRequest) (*ClaimedR
 				tier4Absent = append(tier4Absent, c)
 				continue
 			}
-			if stResp.State == "loaded" {
+			if stResp.State == "loaded" && r.hub.IsModelVerifiedInSession(c.nodeID, c.sessionID, req.ModelID) {
 				maxS := c.calibratedMaxSlots
 				if maxS <= 0 {
 					maxS = 1

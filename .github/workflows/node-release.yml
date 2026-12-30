@@ -3,6 +3,12 @@ on:
   push:
     tags: ['node-v*']
   workflow_dispatch:
+    inputs:
+      allow_partial:
+        description: 'Allow unsigned partial matrix build (workflow_dispatch only; never signs incomplete tagged releases)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +22,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
             os: linux
+            arch: x86_64
             ext: tar.gz
             bin: cordova-node
             llama_bin: llama-server
@@ -23,6 +30,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             os: linux
+            arch: aarch64
             ext: tar.gz
             bin: cordova-node
             llama_bin: llama-server
@@ -30,6 +38,7 @@ jobs:
           - target: x86_64-pc-windows-msvc
             runner: windows-2022
             os: windows
+            arch: x86_64
             ext: zip
             bin: cordova-node.exe
             llama_bin: llama-server.exe
@@ -37,6 +46,7 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-14
             os: macos
+            arch: x86_64
             ext: tar.gz
             bin: cordova-node
             llama_bin: llama-server
@@ -44,6 +54,7 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-14
             os: macos
+            arch: aarch64
             ext: tar.gz
             bin: cordova-node
             llama_bin: llama-server
@@ -66,31 +77,55 @@ jobs:
           git -C llama-src fetch --depth=1 origin "$LLAMA_COMMIT"
           git -C llama-src checkout --detach "$LLAMA_COMMIT"
           test "$(git -C llama-src rev-parse HEAD)" = "$LLAMA_COMMIT"
-          CMAKE_ARGS=(
-            -S llama-src
-            -B llama-build
-            -DCMAKE_BUILD_TYPE=Release
-            -DLLAMA_BUILD_SERVER=ON
-            -DLLAMA_BUILD_TESTS=OFF
-            -DLLAMA_BUILD_EXAMPLES=OFF
-            -DLLAMA_CURL=OFF
-            -DGGML_NATIVE=OFF
-            -DBUILD_SHARED_LIBS=OFF
-          )
-          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
-            CMAKE_ARGS+=(-DCMAKE_OSX_ARCHITECTURES=x86_64)
-          elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            CMAKE_ARGS+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON)
-          fi
-          cmake "${CMAKE_ARGS[@]}"
-          cmake --build llama-build --target llama-server --config Release -j 4
           mkdir -p llama-staged
-          BIN_FOUND="$(find llama-build/bin -type f -name "${{ matrix.llama_bin }}" | head -n 1)"
-          test -n "$BIN_FOUND"
-          cp "$BIN_FOUND" "llama-staged/${{ matrix.llama_bin }}"
-          if [ "${{ matrix.os }}" = "windows" ]; then
-            BIN_DIR="$(dirname "$BIN_FOUND")"
-            find "$BIN_DIR" -maxdepth 1 -type f -name '*.dll' -exec cp {} llama-staged/ \;
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            # Build llama-server inside pinned Alpine musl container so libc matches x86_64-unknown-linux-musl
+            docker run --rm \
+              -v "$PWD/llama-src:/src:ro" \
+              -v "$PWD/llama-staged:/out:rw" \
+              alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
+              sh -eu -c '
+                apk add --no-cache build-base cmake linux-headers samurai
+                cmake -S /src -B /build -G Ninja \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_EXE_LINKER_FLAGS="-static" \
+                  -DLLAMA_BUILD_SERVER=ON \
+                  -DLLAMA_BUILD_TESTS=OFF \
+                  -DLLAMA_BUILD_EXAMPLES=OFF \
+                  -DLLAMA_CURL=OFF \
+                  -DGGML_NATIVE=OFF \
+                  -DBUILD_SHARED_LIBS=OFF
+                cmake --build /build --target llama-server -j 4
+                BIN_FOUND="$(find /build/bin -type f -name llama-server | head -n 1)"
+                test -n "$BIN_FOUND"
+                cp "$BIN_FOUND" /out/llama-server
+              '
+          else
+            CMAKE_ARGS=(
+              -S llama-src
+              -B llama-build
+              -DCMAKE_BUILD_TYPE=Release
+              -DLLAMA_BUILD_SERVER=ON
+              -DLLAMA_BUILD_TESTS=OFF
+              -DLLAMA_BUILD_EXAMPLES=OFF
+              -DLLAMA_CURL=OFF
+              -DGGML_NATIVE=OFF
+              -DBUILD_SHARED_LIBS=OFF
+            )
+            if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+              CMAKE_ARGS+=(-DCMAKE_OSX_ARCHITECTURES=x86_64)
+            elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+              CMAKE_ARGS+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON)
+            fi
+            cmake "${CMAKE_ARGS[@]}"
+            cmake --build llama-build --target llama-server --config Release -j 4
+            BIN_FOUND="$(find llama-build/bin -type f -name "${{ matrix.llama_bin }}" | head -n 1)"
+            test -n "$BIN_FOUND"
+            cp "$BIN_FOUND" "llama-staged/${{ matrix.llama_bin }}"
+            if [ "${{ matrix.os }}" = "windows" ]; then
+              BIN_DIR="$(dirname "$BIN_FOUND")"
+              find "$BIN_DIR" -maxdepth 1 -type f -name '*.dll' -exec cp {} llama-staged/ \;
+            fi
           fi
       - name: Build cordova-node release binary + smoke test
         shell: bash
@@ -102,7 +137,7 @@ jobs:
           else
             cargo test --locked --target "${{ matrix.target }}" --no-run -p cordova-node-protocol -p cordova-node-credentials -p cordova-node-proxy
           fi
-      - name: Package target archive
+      - name: Generate SBOM and package target archive
         shell: bash
         run: |
           STAGE="stage-${{ matrix.target }}"
@@ -111,6 +146,36 @@ jobs:
           cp -R llama-staged/. "$STAGE/"
           cp infra/release/verify-artifact.sh infra/release/verify-artifact.ps1 infra/release/node-matrix.json contracts/versions.lock.json "$STAGE/"
           cp README.md docs/node-setup.md "$STAGE/"
+          SBOM_NAME="cordova-node-${{ matrix.target }}.sbom.json"
+          python3 - "$STAGE" "dist/$SBOM_NAME" "${{ matrix.target }}" "${{ github.sha }}" <<'PY'
+          import datetime, hashlib, json, os, sys
+          stage, out_path, target, git_sha = sys.argv[1:5]
+          components = []
+          for root, _, files in os.walk(stage):
+              for fn in sorted(files):
+                  p = os.path.join(root, fn)
+                  rel = os.path.relpath(p, stage).replace("\\", "/")
+                  with open(p, "rb") as f:
+                      digest = hashlib.sha256(f.read()).hexdigest()
+                  components.append({
+                      "type": "file",
+                      "name": rel,
+                      "version": git_sha[:12],
+                      "hashes": [{"alg": "SHA-256", "content": digest}],
+                  })
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "component": {"type": "application", "name": f"cordova-node-{target}", "version": git_sha},
+              },
+              "components": components,
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(sbom, f, indent=2)
+          PY
           ARCHIVE="cordova-node-${{ matrix.target }}.${{ matrix.ext }}"
           if [ "${{ matrix.ext }}" = "zip" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '$STAGE/*' -DestinationPath 'dist/$ARCHIVE' -Force"
@@ -120,11 +185,13 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: node-dist-${{ matrix.target }}
-          path: dist/cordova-node-${{ matrix.target }}.${{ matrix.ext }}
+          path: |
+            dist/cordova-node-${{ matrix.target }}.${{ matrix.ext }}
+            dist/cordova-node-${{ matrix.target }}.sbom.json
 
   package-and-sign:
     needs: [build-and-smoke]
-    if: always() && (needs.build-and-smoke.result == 'success' || needs.build-and-smoke.result == 'cancelled')
+    if: always() && (needs.build-and-smoke.result == 'success' || (inputs.allow_partial == true && !startsWith(github.ref, 'refs/tags/node-v')))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -135,19 +202,92 @@ jobs:
           pattern: node-dist-*
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS, sign and verify
+      - name: Generate manifest.json, SHA256SUMS, sign and verify
         id: sign
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/node-v') }}
+          ALLOW_PARTIAL: ${{ inputs.allow_partial == true }}
+          BUILD_RESULT: ${{ needs.build-and-smoke.result }}
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
         run: |
           shopt -s nullglob
-          archives=(dist/cordova-node-*)
+          archives=(dist/cordova-node-*.tar.gz dist/cordova-node-*.zip)
           if [ "${#archives[@]}" -eq 0 ]; then
-            echo "FAIL: no cordova-node-* artifacts downloaded" >&2
+            echo "FAIL: no cordova-node-* archives downloaded" >&2
             exit 1
           fi
-          (cd dist && sha256sum cordova-node-* > SHA256SUMS)
+          if [ "$BUILD_RESULT" != "success" ] && [ "$ALLOW_PARTIAL" != "true" ]; then
+            echo "FAIL: build-and-smoke result is $BUILD_RESULT; refusing to sign incomplete release" >&2
+            exit 1
+          fi
+          KEY_FP="unsigned-dev-artifact"
+          KEY_TMP=""
+          if [ -n "$RELEASE_SIGNING_KEY" ] && [ "$BUILD_RESULT" = "success" ]; then
+            KEY_TMP="$(mktemp)"
+            trap 'rm -f "$KEY_TMP"' EXIT
+            chmod 600 "$KEY_TMP"
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY_TMP"
+            openssl pkey -in "$KEY_TMP" -pubout -out dist/RELEASE_PUBKEY.pem
+            KEY_FP="$(openssl pkey -pubin -in dist/RELEASE_PUBKEY.pem -outform DER | sha256sum | awk '{print $1}')"
+          fi
+          python3 - "$REF_NAME" "$GIT_SHA" "$KEY_FP" "$BUILD_RESULT" <<'PY'
+          import datetime, hashlib, json, os, re, sys
+          ref_name, git_sha, key_fp, build_result = sys.argv[1:5]
+          with open("contracts/versions.lock.json", encoding="utf-8") as f:
+              llama_commit = json.load(f)["inference_runtime"]["commit"]
+          with open("infra/release/node-matrix.json", encoding="utf-8") as f:
+              matrix = json.load(f)["targets"]
+          ver = ref_name.removeprefix("node-")
+          if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$", ver):
+              ver = "v0.0.0-dev"
+          targets_out = []
+          for entry in matrix:
+              t = entry["target"]
+              ext = entry.get("archive_ext", "zip" if entry["os"] == "windows" else "tar.gz")
+              archive_name = f"cordova-node-{t}.{ext}"
+              archive_path = os.path.join("dist", archive_name)
+              if not os.path.exists(archive_path):
+                  continue
+              with open(archive_path, "rb") as f:
+                  digest = hashlib.sha256(f.read()).hexdigest()
+              sbom_name = f"cordova-node-{t}.sbom.json"
+              item = {
+                  "target": t,
+                  "os": entry["os"],
+                  "arch": entry["arch"],
+                  "archive_name": archive_name,
+                  "archive_sha256": digest,
+                  "archive_size_bytes": os.path.getsize(archive_path),
+                  "node_binary": "cordova-node.exe" if entry["os"] == "windows" else "cordova-node",
+                  "llama_binary": "llama-server.exe" if entry["os"] == "windows" else "llama-server",
+                  "smoke_verified": bool(entry.get("native_test", True) and build_result == "success"),
+              }
+              if os.path.exists(os.path.join("dist", sbom_name)):
+                  item["sbom_name"] = sbom_name
+              targets_out.append(item)
+          if build_result == "success" and len(targets_out) < 5:
+              raise SystemExit(f"FAIL: expected all 5 matrix targets in manifest.json, got {len(targets_out)}")
+          manifest = {
+              "schema_version": 1,
+              "version": ver,
+              "git_sha": git_sha,
+              "llama_cpp_commit": llama_commit,
+              "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "signing_key_fingerprint": key_fp,
+              "targets": targets_out,
+          }
+          with open("dist/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          PY
+          (cd dist && sha256sum cordova-node-* manifest.json > SHA256SUMS)
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "WARNING: partial build allowed via workflow_dispatch; NOT signing"
+            touch dist/UNSIGNED_DEV_ARTIFACT
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "$RELEASE_SIGNING_KEY" ]; then
             if [ "$IS_TAG" = "true" ]; then
               echo "FAIL: RELEASE_SIGNING_KEY is required for tagged node-v* releases" >&2
@@ -158,13 +298,8 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          KEY_TMP="$(mktemp)"
-          trap 'rm -f "$KEY_TMP"' EXIT
-          chmod 600 "$KEY_TMP"
-          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY_TMP"
-          openssl pkey -in "$KEY_TMP" -pubout -out dist/RELEASE_PUBKEY.pem
           openssl dgst -sha256 -sign "$KEY_TMP" -out dist/SHA256SUMS.sig dist/SHA256SUMS
-          for archive in dist/cordova-node-*; do
+          for archive in "${archives[@]}"; do
             bash infra/release/verify-artifact.sh dist "$archive" dist/RELEASE_PUBKEY.pem
           done
           echo "signed=true" >> "$GITHUB_OUTPUT"

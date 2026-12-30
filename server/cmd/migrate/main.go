@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/johnlrt/deliciouscow/server/cmd/internal/redisenv"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
 )
@@ -21,7 +22,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("read REDIS_PASSWORD: %v", err)
 	}
-	requireReplica := os.Getenv("REDIS_REQUIRE_REPLICA") == "1"
+	requireReplica := redisenv.RequireReplicaFromEnv()
 	rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, requireReplica, nil)
 	if err != nil {
 		log.Fatalf("connect redis: %v", err)

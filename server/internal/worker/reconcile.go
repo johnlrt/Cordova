@@ -274,33 +274,43 @@ func ReconcileWalletAndLedger(ctx context.Context, st store.Store, rpc wallet.RP
 	inFlight := cfg.UncreditedInFlightPiconero
 	if inFlight == 0 && rpc != nil {
 		tr, trErr := rpc.GetTransfers(ctx, 0)
+		if trErr != nil {
+			rep.FailureReason = "wallet_get_transfers_error"
+			return rep, fmt.Errorf("reconcile get_transfers: %w", trErr)
+		}
+		if tr == nil {
+			rep.FailureReason = "wallet_get_transfers_error"
+			return rep, errors.New("reconcile get_transfers: nil response")
+		}
 		cur, cErr := store.GetWalletCursor(ctx, st)
-		if trErr == nil && cErr == nil && tr != nil {
-			obsByKey := make(map[string]types.Money)
-			for _, in := range tr.In {
-				if in.DoubleSpend || in.Amount == 0 {
-					continue
-				}
-				if in.Amount > uint64(ledger.MaxMoney) {
-					rep.FailureReason = "uncredited_inflight_overflow"
-					return rep, ledger.ErrOverflow
-				}
-				key := in.TxID + ":" + in.Address
-				sum, sErr := addMoneyChecked(obsByKey[key], types.Money(in.Amount))
-				if sErr != nil {
-					rep.FailureReason = "uncredited_inflight_overflow"
-					return rep, sErr
-				}
-				obsByKey[key] = sum
+		if cErr != nil {
+			rep.FailureReason = "wallet_cursor_read_error"
+			return rep, fmt.Errorf("reconcile get_wallet_cursor: %w", cErr)
+		}
+		obsByKey := make(map[string]types.Money)
+		for _, in := range tr.In {
+			if in.DoubleSpend || in.Amount == 0 {
+				continue
 			}
-			for key, obs := range obsByKey {
-				credited := cur.CumulativeCredits[key]
-				if obs > credited {
-					inFlight, err = addMoneyChecked(inFlight, obs-credited)
-					if err != nil {
-						rep.FailureReason = "uncredited_inflight_overflow"
-						return rep, err
-					}
+			if in.Amount > uint64(ledger.MaxMoney) {
+				rep.FailureReason = "uncredited_inflight_overflow"
+				return rep, ledger.ErrOverflow
+			}
+			key := in.TxID + ":" + in.Address
+			sum, sErr := addMoneyChecked(obsByKey[key], types.Money(in.Amount))
+			if sErr != nil {
+				rep.FailureReason = "uncredited_inflight_overflow"
+				return rep, sErr
+			}
+			obsByKey[key] = sum
+		}
+		for key, obs := range obsByKey {
+			credited := cur.CumulativeCredits[key]
+			if obs > credited {
+				inFlight, err = addMoneyChecked(inFlight, obs-credited)
+				if err != nil {
+					rep.FailureReason = "uncredited_inflight_overflow"
+					return rep, err
 				}
 			}
 		}

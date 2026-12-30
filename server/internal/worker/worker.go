@@ -213,6 +213,11 @@ func RunWithConfig(ctx context.Context, st store.Store, wal wallet.Wallet, inter
 				}
 				now := st.Now()
 				if cfg.StrictC8 && (lastReconcile.IsZero() || now.Sub(lastReconcile) >= reconcileInterval) {
+					if ctrl, cErr := store.GetControl(ctx, st, "payouts"); cErr == nil && !store.IsControlClosed(ctrl) {
+						if rErr := resumePreparedPayouts(ctx, st, rpc, cfg, now.UTC()); rErr != nil {
+							log.Printf("pre-reconcile resumePreparedPayouts error: %v", rErr)
+						}
+					}
 					rep, recErr := ReconcileWalletAndLedger(ctx, st, rpc, cfg.Reconcile)
 					if recErr != nil {
 						log.Printf("reconciliation failed (control:payouts closed): %v", recErr)
@@ -308,7 +313,7 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 	var hasOpenPayout = map[string]bool{}
 	var frozenAccs = map[string]bool{}
 
-	_ = st.WithReadLock(func(tx *store.Tx) error {
+	if err := st.WithReadLock(func(tx *store.Tx) error {
 		for _, p := range tx.Payouts {
 			if p.Status == "queued" || p.Status == "prepared" || p.Status == "unknown" {
 				hasOpenPayout[p.AccountID] = true
@@ -342,7 +347,9 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 			})
 		}
 		return nil
-	})
+	}); err != nil {
+		return fmt.Errorf("process payouts load state: %w", err)
+	}
 	sort.Slice(eligible, func(i, j int) bool { return eligible[i].accountID < eligible[j].accountID })
 
 	var cands []batchCand
@@ -350,6 +357,7 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 
 	// Resume any previously queued (un-prepared) payouts first, or cancel if now frozen/held.
 	for _, qp := range queuedPayouts {
+		reserveOpID := "payout:" + qp.ID + ":reserve"
 		held := frozenAccs[qp.AccountID]
 		for _, nid := range accountNodeIDs[qp.AccountID] {
 			if h, err := store.GetHold(ctx, st, nid); err == nil && h != nil && h.Active {
@@ -358,23 +366,33 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 			}
 		}
 		if held {
-			if _, err := ledger.ExecCancelPayoutReserve(ctx, st, "payout:"+qp.ID+":cancel-held", qp.AccountID, qp.ID, qp.AmountPiconero, now); err == nil {
-				_ = st.WithLock(func(tx *store.Tx) error {
-					for i := range tx.Payouts {
-						if tx.Payouts[i].ID == qp.ID && tx.Payouts[i].Status == "queued" {
-							tx.Payouts[i].Status = "cancelled"
-							tx.Payouts[i].UpdatedAt = now
-						}
-					}
-					for _, lot := range tx.EarningLots {
-						if lot.OwnerAccountID == qp.AccountID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
-							lot.Status = "available"
-							lot.PayoutID = ""
-						}
-					}
-					return nil
-				})
+			reserved, opErr := store.HasOperation(ctx, st, reserveOpID)
+			if opErr != nil {
+				return opErr
 			}
+			if reserved {
+				if _, err := ledger.ExecCancelPayoutReserve(ctx, st, "payout:"+qp.ID+":cancel-held", qp.AccountID, qp.ID, qp.AmountPiconero, now); err != nil {
+					if errors.Is(err, store.ErrStorageDurability) {
+						return err
+					}
+					continue
+				}
+			}
+			_ = st.WithLock(func(tx *store.Tx) error {
+				for i := range tx.Payouts {
+					if tx.Payouts[i].ID == qp.ID && tx.Payouts[i].Status == "queued" {
+						tx.Payouts[i].Status = "cancelled"
+						tx.Payouts[i].UpdatedAt = now
+					}
+				}
+				for _, lot := range tx.EarningLots {
+					if lot.OwnerAccountID == qp.AccountID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
+						lot.Status = "available"
+						lot.PayoutID = ""
+					}
+				}
+				return nil
+			})
 			continue
 		}
 		addr := ""
@@ -382,6 +400,28 @@ func ProcessPayoutsWithConfig(ctx context.Context, st store.Store, rpc wallet.RP
 			addr = qp.Destinations[0].Address
 		}
 		if addr == "" || qp.AmountPiconero <= 0 {
+			continue
+		}
+		// Idempotently ensure the queued payout is reserved in the ledger before adding to cands (GOL-C1).
+		if _, err := ledger.ExecReservePayout(ctx, st, reserveOpID, qp.AccountID, qp.ID, qp.AmountPiconero, now); err != nil {
+			if errors.Is(err, store.ErrStorageDurability) {
+				return err
+			}
+			_ = st.WithLock(func(tx *store.Tx) error {
+				for i := range tx.Payouts {
+					if tx.Payouts[i].ID == qp.ID && tx.Payouts[i].Status == "queued" {
+						tx.Payouts[i].Status = "cancelled"
+						tx.Payouts[i].UpdatedAt = now
+					}
+				}
+				for _, lot := range tx.EarningLots {
+					if lot.OwnerAccountID == qp.AccountID && lot.Status == "payout_reserved" && lot.PayoutID == qp.ID {
+						lot.Status = "available"
+						lot.PayoutID = ""
+					}
+				}
+				return nil
+			})
 			continue
 		}
 		nextTotal, sumErr := addMoneyChecked(totalBatchAmount, qp.AmountPiconero)
@@ -706,6 +746,29 @@ func relayPreparedList(
 		return fmt.Errorf("%w: interrupted before relay (%s)", ErrPayoutsCircuitClosed, ctrl)
 	}
 
+	// Verify ledger CashHot covers batch principal + fees BEFORE relaying any transaction (GOL-H2).
+	var batchNeeded types.Money
+	for i, c := range cands {
+		var err error
+		batchNeeded, err = addMoneyChecked(batchNeeded, c.amount)
+		if err != nil {
+			return err
+		}
+		if i < len(fees) && fees[i] > 0 {
+			batchNeeded, err = addMoneyChecked(batchNeeded, fees[i])
+			if err != nil {
+				return err
+			}
+		}
+	}
+	pb, pbErr := ledger.GetPlatformBalances(ctx, st)
+	if pbErr != nil {
+		return pbErr
+	}
+	if pb.CashHot < batchNeeded {
+		return fmt.Errorf("%w: cash_hot=%d needed=%d", ErrInsufficientHotLiquidity, pb.CashHot, batchNeeded)
+	}
+
 	txids := make([]string, 0, len(plainMetaList))
 	for i, meta := range plainMetaList {
 		// Split partial-relay crash recovery: skip metadata entries whose tx hash already reached chain/mempool.
@@ -785,10 +848,12 @@ func relayPreparedList(
 
 func resumePreparedPayouts(ctx context.Context, st store.Store, rpc wallet.RPCClient, cfg Config, now time.Time) error {
 	var allPayouts []store.PayoutRecord
-	_ = st.WithReadLock(func(tx *store.Tx) error {
+	if err := st.WithReadLock(func(tx *store.Tx) error {
 		allPayouts = append(allPayouts, tx.Payouts...)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
 
 	// Group prepared payouts that share the same batch txids (or process singletons independently).
 	processed := map[string]bool{}
@@ -843,14 +908,16 @@ func advanceBroadcastPayouts(ctx context.Context, st store.Store, rpc wallet.RPC
 		return nil
 	}
 	var broadcastList []store.PayoutRecord
-	_ = st.WithReadLock(func(tx *store.Tx) error {
+	if err := st.WithReadLock(func(tx *store.Tx) error {
 		for _, p := range tx.Payouts {
 			if p.Status == "broadcast" && len(p.TxIDs) > 0 {
 				broadcastList = append(broadcastList, p)
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
 	if len(broadcastList) == 0 {
 		return nil
 	}
@@ -902,7 +969,7 @@ func MaturePendingEarnings(st store.Store) {
 	var lotsToMature []*store.EarningLot
 	frozenAccounts := map[string]bool{}
 
-	_ = st.WithReadLock(func(tx *store.Tx) error {
+	if err := st.WithReadLock(func(tx *store.Tx) error {
 		for accID, acc := range tx.Accounts {
 			if acc.Frozen {
 				frozenAccounts[accID] = true
@@ -915,7 +982,10 @@ func MaturePendingEarnings(st store.Store) {
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		log.Printf("MaturePendingEarnings read error: %v", err)
+		return
+	}
 
 	sort.Slice(lotsToMature, func(i, j int) bool { return lotsToMature[i].ID < lotsToMature[j].ID })
 
@@ -997,14 +1067,16 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 	reqConfs := uint64(reqConfsInt)
 
 	addrToAcc := make(map[string]string)
-	_ = st.WithReadLock(func(tx *store.Tx) error {
+	if err := st.WithReadLock(func(tx *store.Tx) error {
 		for accID, acc := range tx.Accounts {
 			if acc.DepositAddress != "" {
 				addrToAcc[acc.DepositAddress] = accID
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return fmt.Errorf("monero scan load accounts: %w", err)
+	}
 
 	// Aggregate confirmed cumulative receipts per (txid, address), handling multi-output subaddresses
 	// and multiple users receiving outputs in the same Monero transaction cleanly.
@@ -1013,14 +1085,14 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 	seenInWindow := make(map[string]bool)
 
 	for _, tr := range transfersRes.In {
-		key := tr.TxID + ":" + tr.Address
-		seenInWindow[key] = true
 		if tr.Height > chainHeight {
 			chainHeight = tr.Height
 		}
 		if _, ok := addrToAcc[tr.Address]; !ok {
 			continue
 		}
+		key := tr.TxID + ":" + tr.Address
+		seenInWindow[key] = true
 		if tr.Locked || tr.DoubleSpend || tr.Confirmations < reqConfs || tr.Amount == 0 {
 			continue
 		}
@@ -1051,9 +1123,15 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 	// Mark pool / failed / unconfirmed appearances as seen in window (without ever crediting them!)
 	// so reorged transactions moving back into mempool are detected for reversal.
 	for _, tr := range transfersRes.Pool {
+		if _, ok := addrToAcc[tr.Address]; !ok {
+			continue
+		}
 		seenInWindow[tr.TxID+":"+tr.Address] = true
 	}
 	for _, tr := range transfersRes.Failed {
+		if _, ok := addrToAcc[tr.Address]; !ok {
+			continue
+		}
 		seenInWindow[tr.TxID+":"+tr.Address] = true
 	}
 
@@ -1091,6 +1169,9 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		cursor.CreditGeneration[key] = gen
 		if observedHeight[key] > 0 {
 			cursor.TxHeights[key] = observedHeight[key]
+		}
+		if err := store.SaveWalletCursor(ctx, st, cursor); err != nil {
+			return err
 		}
 		if applied {
 			_ = st.WithLock(func(tx *store.Tx) error {
@@ -1138,7 +1219,7 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		accID := addrToAcc[addr]
 		if accID == "" {
 			// Fallback lookup from DepositRecords if account changed
-			_ = st.WithReadLock(func(tx *store.Tx) error {
+			if err := st.WithReadLock(func(tx *store.Tx) error {
 				for _, d := range tx.Deposits {
 					if d.TxID == txid {
 						accID = d.AccountID
@@ -1146,7 +1227,9 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 					}
 				}
 				return nil
-			})
+			}); err != nil {
+				return fmt.Errorf("monero scan deposit lookup: %w", err)
+			}
 		}
 		if accID == "" {
 			continue
@@ -1169,6 +1252,9 @@ func ScanMoneroDepositsWithConfig(ctx context.Context, st store.Store, rpc walle
 		}
 		cursor.CumulativeCredits[key] = obsAmt
 		cursor.CreditGeneration[key] = gen
+		if err := store.SaveWalletCursor(ctx, st, cursor); err != nil {
+			return err
+		}
 		if applied && deficit > 0 {
 			_ = store.SetControl(ctx, st, "payouts", "closed:reorg_deficit")
 		}

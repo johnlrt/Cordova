@@ -333,27 +333,31 @@ fn auto_detect_llama_bin(base_dir: &Path) -> Option<PathBuf> {
 
 fn find_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
-    let mut fallback: Option<PathBuf> = None;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let name = p
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        let a_name = a
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
-            .to_lowercase();
-        if name.ends_with(".gguf") {
-            if name.contains("deepseek") {
-                return Some(p);
-            }
-            if fallback.is_none() {
-                fallback = Some(p);
-            }
-        }
-    }
-    fallback
+            .to_ascii_lowercase();
+        let b_name = b
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        a_name.cmp(&b_name)
+    });
+    candidates.into_iter().next()
 }
 
 fn parse_ollama_list(output: &str) -> Vec<String> {
@@ -1078,6 +1082,7 @@ mod tests {
                 temperature: 0.7,
                 top_p: 1.0,
                 stop: vec![],
+                seed: None,
             },
             tx,
         )
@@ -1271,9 +1276,24 @@ mod tests {
         let no_cmd = Cli::try_parse_from(["cordova-node"]).unwrap();
         assert!(no_cmd.command.is_none());
         assert_eq!(
-            clean_path_input(r#"  "C:\Models\deepseek-r1.gguf"  "#),
-            PathBuf::from(r#"C:\Models\deepseek-r1.gguf"#)
+            clean_path_input(r#"  "C:\Models\sample-model.gguf"  "#),
+            PathBuf::from(r#"C:\Models\sample-model.gguf"#)
         );
+    }
+
+    #[test]
+    fn test_find_gguf_in_dir_has_no_model_bias() {
+        let dir = std::env::temp_dir().join(format!("cordova-gguf-scan-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let alpha = dir.join("alpha-model.gguf");
+        let deepseek = dir.join("deepseek-r1.gguf");
+        let other = dir.join("README.txt");
+        std::fs::write(&deepseek, b"stub").unwrap();
+        std::fs::write(&alpha, b"stub").unwrap();
+        std::fs::write(&other, b"not a model").unwrap();
+
+        assert_eq!(find_gguf_in_dir(&dir), Some(alpha));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

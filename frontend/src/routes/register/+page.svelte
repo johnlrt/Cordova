@@ -92,7 +92,7 @@
 
 	<form class="col" onsubmit={submit}>
 		<label>
-			Username (3–64 characters: letters, digits, <code>.</code>, <code>_</code>, <code>-</code>)
+			<span>Username (3–64 characters: letters, digits, <code>.</code>, <code>_</code>, <code>-</code>)</span>
 			<input bind:value={username} minlength="3" maxlength="64" required autocomplete="username" />
 		</label>
 		<label>

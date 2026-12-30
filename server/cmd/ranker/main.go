@@ -9,10 +9,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/johnlrt/deliciouscow/server/cmd/internal/redisenv"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/ranking"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func main() {
@@ -27,7 +29,7 @@ func main() {
 	}
 	var st store.Store
 	if redisAddr != "" {
-		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
+		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, redisenv.RequireReplicaFromEnv(), nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}
@@ -93,32 +95,45 @@ func main() {
 		}
 		defer cons.Close()
 
+		var errBackoff time.Duration
 		for {
 			if ctx.Err() != nil {
 				return
 			}
-			recs, err := cons.Poll(ctx)
+			batches, err := cons.PollPartitions(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
 				log.Printf("ranker poll error: %v", err)
 				cons.AllowRebalance()
-				time.Sleep(500 * time.Millisecond)
+				errBackoff = events.NextBackoff(errBackoff)
+				if !events.SleepContext(ctx, errBackoff) {
+					return
+				}
 				continue
 			}
-			for _, rec := range recs {
-				if _, _, hErr := proc.HandleRawEvent(ctx, rec.Topic, rec.Partition, rec.Offset, rec.Value); hErr != nil {
-					cleanTopic := strings.NewReplacer("\r", "", "\n", "").Replace(rec.Topic)
-					log.Printf("ranker handle error (offset NOT committed, seeking %s[%d]@%d): %v", cleanTopic, rec.Partition, rec.Offset, hErr) // #nosec G706 -- sanitized topic name and numeric offset
-					cons.SeekToRecord(rec)
-					break
-				}
-				if cErr := cons.Commit(ctx, rec); cErr != nil {
-					log.Printf("ranker commit error: %v", cErr)
-				}
-			}
+			batchErr := events.ProcessPartitionBatches(ctx, batches,
+				func(ctx context.Context, rec *kgo.Record) error {
+					_, _, hErr := proc.HandleRawEvent(ctx, rec.Topic, rec.Partition, rec.Offset, rec.Value)
+					if hErr != nil {
+						cleanTopic := strings.NewReplacer("\r", "", "\n", "").Replace(rec.Topic)
+						log.Printf("ranker handle error (offset NOT committed, seeking %s[%d]@%d): %v", cleanTopic, rec.Partition, rec.Offset, hErr) // #nosec G706 -- sanitized topic name and numeric offset
+					}
+					return hErr
+				},
+				cons.SeekToRecord,
+				cons.Commit,
+			)
 			cons.AllowRebalance()
+			if batchErr != nil {
+				errBackoff = events.NextBackoff(errBackoff)
+				if !events.SleepContext(ctx, errBackoff) {
+					return
+				}
+			} else {
+				errBackoff = 0
+			}
 		}
 	}
 

@@ -3,6 +3,7 @@ package observability
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -169,12 +170,17 @@ func (m *Metrics) RefreshFromStore(ctx context.Context, st store.Store) {
 		m.PayoutsPrepared.Store(prepared)
 		m.PayoutsUnknown.Store(unknown)
 
+		backupAgeFound := false
 		if tsStr, err := rs.Client().Get(rCtx, rs.KeyPrefix()+"backup:last_ok_unix").Result(); err == nil {
 			if ts, pErr := strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64); pErr == nil && ts > 0 {
 				if age := st.Now().Unix() - ts; age >= 0 {
 					m.BackupAgeSeconds.Store(age)
+					backupAgeFound = true
 				}
 			}
+		}
+		if !backupAgeFound {
+			m.BackupAgeSeconds.Store(math.MaxInt64)
 		}
 	} else {
 		var onlineNodes, activeLeases, queued, prepared, unknown, ledgerCount int64
@@ -243,7 +249,11 @@ func (m *Metrics) Handler() http.Handler {
 		appendPromLine(&sb, "gauge", "cordova_payouts_prepared", m.PayoutsPrepared.Load())
 		appendPromLine(&sb, "gauge", "cordova_payouts_unknown", m.PayoutsUnknown.Load())
 		appendPromLine(&sb, "gauge", "cordova_reconciliation_diff_piconero", m.ReconciliationDiffPiconero.Load())
-		appendPromLine(&sb, "gauge", "cordova_backup_age_seconds", m.BackupAgeSeconds.Load())
+		if m.BackupAgeSeconds.Load() == math.MaxInt64 {
+			sb.WriteString("# TYPE cordova_backup_age_seconds gauge\ncordova_backup_age_seconds +Inf\n")
+		} else {
+			appendPromLine(&sb, "gauge", "cordova_backup_age_seconds", m.BackupAgeSeconds.Load())
+		}
 		sb.WriteString("# TYPE cordova_circuit_closed gauge\n")
 		sb.WriteString("cordova_circuit_closed{circuit=\"billing\"} ")
 		sb.WriteString(strconv.FormatInt(m.CircuitBillingClosed.Load(), 10))

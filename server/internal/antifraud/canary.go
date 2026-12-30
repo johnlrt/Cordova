@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/ledger"
 	"github.com/johnlrt/deliciouscow/server/internal/observability"
@@ -170,12 +171,14 @@ func (s *CanaryScheduler) CheckNode(ctx context.Context, nodeID string, model ty
 		out = ""
 	}()
 
-	leaseID := "canary-lease-" + c.ID
+	leaseID := uuid.NewString()
+	requestID := uuid.NewString()
+	attemptID := uuid.NewString()
 	if s.Router != nil {
 		claim, rErr := s.Router.ClaimNodeLease(ctx, nodeID, router.RouteRequest{
 			ModelID:   model.ID,
-			RequestID: "canary:" + c.ID,
-			AttemptID: "canary-1",
+			RequestID: requestID,
+			AttemptID: attemptID,
 			LeaseID:   leaseID,
 		})
 		if rErr != nil || claim == nil {

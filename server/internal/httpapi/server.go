@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,7 +32,12 @@ import (
 	"github.com/johnlrt/deliciouscow/server/internal/ws"
 )
 
-var errBodyTooLarge = errors.New("request body exceeds 1 MiB")
+var (
+	errBodyTooLarge         = errors.New("request body exceeds 1 MiB")
+	errUnsupportedMediaType = errors.New("Content-Type must be application/json")
+	errKeyRevoked           = errors.New("api key revoked")
+	errRequestTimeout       = errors.New("request exceeded deadline")
+)
 
 type Server struct {
 	Store                  store.Store
@@ -51,7 +57,7 @@ type Server struct {
 	ShadowSampler          *antifraud.ShadowSampler
 	Ready                  atomic.Bool
 	cancelMu               sync.Mutex
-	keyCancels             map[string]map[string]context.CancelFunc
+	keyCancels             map[string]map[string]context.CancelCauseFunc
 	mux                    *http.ServeMux
 }
 
@@ -83,7 +89,7 @@ func NewServer(st store.Store, authCfg *auth.Config, tok tokenizer.Tokenizer, wa
 		DevMode:      devMode,
 		StaticDir:    staticDir,
 		Metrics:      &observability.Metrics{},
-		keyCancels:   make(map[string]map[string]context.CancelFunc),
+		keyCancels:   make(map[string]map[string]context.CancelCauseFunc),
 		mux:          http.NewServeMux(),
 	}
 	s.Ready.Store(true)
@@ -95,11 +101,11 @@ func (s *Server) SetReady(v bool) {
 	s.Ready.Store(v)
 }
 
-func (s *Server) registerRequestCancel(keyID, reqID string, cancel context.CancelFunc) {
+func (s *Server) registerRequestCancel(keyID, reqID string, cancel context.CancelCauseFunc) {
 	s.cancelMu.Lock()
 	defer s.cancelMu.Unlock()
 	if s.keyCancels[keyID] == nil {
-		s.keyCancels[keyID] = make(map[string]context.CancelFunc)
+		s.keyCancels[keyID] = make(map[string]context.CancelCauseFunc)
 	}
 	s.keyCancels[keyID][reqID] = cancel
 }
@@ -117,7 +123,7 @@ func (s *Server) unregisterRequestCancel(keyID, reqID string) {
 
 func (s *Server) cancelKeyRequests(keyID string) {
 	s.cancelMu.Lock()
-	var cancels []context.CancelFunc
+	var cancels []context.CancelCauseFunc
 	if m := s.keyCancels[keyID]; m != nil {
 		for _, fn := range m {
 			cancels = append(cancels, fn)
@@ -125,7 +131,7 @@ func (s *Server) cancelKeyRequests(keyID string) {
 	}
 	s.cancelMu.Unlock()
 	for _, fn := range cancels {
-		fn()
+		fn(errKeyRevoked)
 	}
 }
 
@@ -478,6 +484,11 @@ func readLimitBody(r *http.Request, maxBytes int) ([]byte, error) {
 }
 
 func decodeJSON(r *http.Request, dst any) error {
+	ct := r.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return errUnsupportedMediaType
+	}
 	b, err := readLimitBody(r, contracts.MaxBodyBytes)
 	if err != nil {
 		return err
@@ -486,6 +497,22 @@ func decodeJSON(r *http.Request, dst any) error {
 }
 
 func writeDecodeErr(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errUnsupportedMediaType) {
+		reqID := w.Header().Get("X-Request-ID")
+		if reqID == "" {
+			reqID = uuid.NewString()
+		}
+		writeJSON(w, http.StatusUnsupportedMediaType, types.APIError{
+			Error: types.APIErrorBody{
+				Message: "Content-Type must be application/json",
+				Type:    contracts.ErrTypeInvalidRequest,
+				Param:   nil,
+				Code:    contracts.ErrCodeInvalidRequest,
+			},
+			RequestID: reqID,
+		})
+		return
+	}
 	if errors.Is(err, errBodyTooLarge) {
 		reqID := w.Header().Get("X-Request-ID")
 		if reqID == "" {

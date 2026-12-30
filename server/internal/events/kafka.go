@@ -200,6 +200,8 @@ type FranzConfig struct {
 	SASLUser     string
 	SASLPassword string
 	TLSCAFile    string
+	TLSCertFile  string
+	TLSKeyFile   string
 }
 
 func franzOptsFromConfig(cfg FranzConfig) ([]kgo.Opt, error) {
@@ -213,16 +215,33 @@ func franzOptsFromConfig(cfg FranzConfig) ([]kgo.Opt, error) {
 		pass := cfg.SASLPassword
 		opts = append(opts, kgo.SASL(scram.Auth{User: user, Pass: pass}.AsSha256Mechanism()))
 	}
-	if caFile := strings.TrimSpace(cfg.TLSCAFile); caFile != "" {
-		pem, err := os.ReadFile(filepath.Clean(caFile)) // #nosec G304 G703 -- operator-configured KAFKA_TLS_CA path
-		if err != nil {
-			return nil, fmt.Errorf("read KAFKA_TLS_CA: %w", err)
+	caFile := strings.TrimSpace(cfg.TLSCAFile)
+	certFile := strings.TrimSpace(cfg.TLSCertFile)
+	keyFile := strings.TrimSpace(cfg.TLSKeyFile)
+	if (certFile == "") != (keyFile == "") {
+		return nil, errors.New("KAFKA_TLS_CERT and KAFKA_TLS_KEY must both be set")
+	}
+	if caFile != "" || certFile != "" {
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if caFile != "" {
+			pem, err := os.ReadFile(filepath.Clean(caFile)) // #nosec G304 G703 -- operator-configured KAFKA_TLS_CA path
+			if err != nil {
+				return nil, fmt.Errorf("read KAFKA_TLS_CA: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pem) {
+				return nil, errors.New("parse KAFKA_TLS_CA failed")
+			}
+			tlsCfg.RootCAs = pool
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, errors.New("parse KAFKA_TLS_CA failed")
+		if certFile != "" {
+			cert, err := tls.LoadX509KeyPair(filepath.Clean(certFile), filepath.Clean(keyFile)) // #nosec G304 G703 -- operator-configured KAFKA_TLS_CERT/KAFKA_TLS_KEY paths
+			if err != nil {
+				return nil, fmt.Errorf("load KAFKA_TLS_CERT/KAFKA_TLS_KEY: %w", err)
+			}
+			tlsCfg.Certificates = []tls.Certificate{cert}
 		}
-		opts = append(opts, kgo.DialTLSConfig(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}))
+		opts = append(opts, kgo.DialTLSConfig(tlsCfg))
 	}
 	return opts, nil
 }
@@ -232,7 +251,7 @@ type FranzBus struct {
 	client *kgo.Client
 }
 
-// FranzConfigFromEnv builds FranzConfig from KAFKA_SASL_USER, KAFKA_SASL_PASSWORD/_FILE, and KAFKA_TLS_CA.
+// FranzConfigFromEnv builds FranzConfig from KAFKA_SASL_USER, KAFKA_SASL_PASSWORD/_FILE, KAFKA_TLS_CA, KAFKA_TLS_CERT, and KAFKA_TLS_KEY.
 func FranzConfigFromEnv(brokers []string) (FranzConfig, error) {
 	saslPass, err := auth.ReadSecretEnv("KAFKA_SASL_PASSWORD")
 	if err != nil {
@@ -243,6 +262,8 @@ func FranzConfigFromEnv(brokers []string) (FranzConfig, error) {
 		SASLUser:     strings.TrimSpace(os.Getenv("KAFKA_SASL_USER")),
 		SASLPassword: saslPass,
 		TLSCAFile:    strings.TrimSpace(os.Getenv("KAFKA_TLS_CA")),
+		TLSCertFile:  strings.TrimSpace(os.Getenv("KAFKA_TLS_CERT")),
+		TLSKeyFile:   strings.TrimSpace(os.Getenv("KAFKA_TLS_KEY")),
 	}, nil
 }
 
@@ -320,6 +341,13 @@ func NewConsumer(cfg FranzConfig, group, topic string) (*Consumer, error) {
 	return &Consumer{client: cl}, nil
 }
 
+// PartitionRecords holds records fetched from a single Kafka topic-partition in offset order.
+type PartitionRecords struct {
+	Topic     string
+	Partition int32
+	Records   []*kgo.Record
+}
+
 func (c *Consumer) Poll(ctx context.Context) ([]*kgo.Record, error) {
 	fetches := c.client.PollFetches(ctx)
 	if errs := fetches.Errors(); len(errs) > 0 {
@@ -331,6 +359,89 @@ func (c *Consumer) Poll(ctx context.Context) ([]*kgo.Record, error) {
 		out = append(out, r)
 	})
 	return out, nil
+}
+
+// PollPartitions returns fetched records grouped by (topic, partition) so callers can seek and commit
+// each partition independently without a failure in one partition dropping records from another.
+func (c *Consumer) PollPartitions(ctx context.Context) ([]PartitionRecords, error) {
+	fetches := c.client.PollFetches(ctx)
+	if errs := fetches.Errors(); len(errs) > 0 {
+		c.client.AllowRebalance()
+		return nil, fmt.Errorf("kafka poll error on %s[%d]: %w", errs[0].Topic, errs[0].Partition, errs[0].Err)
+	}
+	var out []PartitionRecords
+	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+		if len(p.Records) == 0 {
+			return
+		}
+		out = append(out, PartitionRecords{
+			Topic:     p.Topic,
+			Partition: p.Partition,
+			Records:   p.Records,
+		})
+	})
+	return out, nil
+}
+
+// ProcessPartitionBatches processes each partition strictly independently: on a handler error it seeks
+// only the failing partition back to the failing record, commits previously succeeded records in that
+// partition, and continues processing all other partitions. Returns the first error encountered.
+func ProcessPartitionBatches(
+	ctx context.Context,
+	batches []PartitionRecords,
+	handle func(ctx context.Context, rec *kgo.Record) error,
+	seek func(rec *kgo.Record),
+	commit func(ctx context.Context, recs ...*kgo.Record) error,
+) error {
+	var firstErr error
+	for _, batch := range batches {
+		for _, rec := range batch.Records {
+			if err := handle(ctx, rec); err != nil {
+				if seek != nil {
+					seek(rec)
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				break
+			}
+			if commit != nil {
+				if cErr := commit(ctx, rec); cErr != nil && firstErr == nil {
+					firstErr = cErr
+				}
+			}
+		}
+	}
+	return firstErr
+}
+
+// NextBackoff returns the next capped exponential backoff delay (min 200ms, max 30s).
+func NextBackoff(cur time.Duration) time.Duration {
+	const minDelay = 200 * time.Millisecond
+	const maxDelay = 30 * time.Second
+	if cur < minDelay {
+		return minDelay
+	}
+	next := cur * 2
+	if next > maxDelay {
+		return maxDelay
+	}
+	return next
+}
+
+// SleepContext waits for d or returns false if ctx is cancelled first.
+func SleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // SeekToRecord rewinds the in-memory cursor for rec's partition back to rec.Offset

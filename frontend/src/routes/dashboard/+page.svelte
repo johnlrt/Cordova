@@ -10,6 +10,8 @@
 	let balance = $state<Balance | null>(null);
 	let nodes = $state<Node[]>([]);
 	let usage = $state<UsageRow[]>([]);
+	let usageNextCursor = $state<string | null>(null);
+	let loadingMoreUsage = $state(false);
 	let loading = $state(true);
 	let err = $state('');
 
@@ -25,6 +27,7 @@
 			balance = b;
 			nodes = n.data;
 			usage = u.data;
+			usageNextCursor = u.next_cursor;
 			err = '';
 		} catch (x: unknown) {
 			if (!signal?.aborted && gen === sessionStore.generation) {
@@ -34,6 +37,27 @@
 			if (!signal?.aborted) {
 				loading = false;
 			}
+		}
+	}
+
+	async function loadMoreUsage() {
+		if (!usageNextCursor || loadingMoreUsage) return;
+		const gen = sessionStore.generation;
+		const cursor = usageNextCursor;
+		loadingMoreUsage = true;
+		err = '';
+		try {
+			const u = await api.listUsage({ cursor });
+			if (gen !== sessionStore.generation) return;
+			const seen = new Set(usage.map((row) => row.request_id));
+			usage = [...usage, ...u.data.filter((row) => !seen.has(row.request_id))];
+			usageNextCursor = u.next_cursor;
+		} catch (x: unknown) {
+			if (gen === sessionStore.generation) {
+				err = x instanceof Error ? x.message : 'Failed to load more requests.';
+			}
+		} finally {
+			loadingMoreUsage = false;
 		}
 	}
 
@@ -80,7 +104,9 @@
 	</div>
 	<div class="card">
 		<div class="mut">Recorded requests</div>
-		<div class="big" data-testid="overview-requests">{loading ? 'Loading…' : usage.length}</div>
+		<div class="big" data-testid="overview-requests">
+			{loading ? 'Loading…' : usageNextCursor ? `${usage.length}+` : usage.length}
+		</div>
 		<p class="mt-2"><a href="/dashboard/analytics">View analytics</a></p>
 	</div>
 </div>
@@ -95,7 +121,8 @@
 {#if usage.length > 0}
 	<div class="card">
 		<h2>Recent requests (UTC)</h2>
-		<div class="table-wrap">
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="table-wrap" role="region" aria-label="Recent requests table" tabindex="0">
 			<table>
 				<thead>
 					<tr>
@@ -107,7 +134,7 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#each usage.slice(0, 5) as row (row.request_id)}
+					{#each usage as row (row.request_id)}
 						<tr>
 							<td>{formatUTC(row.created_at)}</td>
 							<td><code>{row.model_id}</code></td>
@@ -119,5 +146,12 @@
 				</tbody>
 			</table>
 		</div>
+		{#if usageNextCursor}
+			<div class="row pagination-row">
+				<button type="button" class="sec" disabled={loadingMoreUsage} onclick={loadMoreUsage}>
+					{loadingMoreUsage ? 'Loading more…' : 'Load more requests'}
+				</button>
+			</div>
+		{/if}
 	</div>
 {/if}

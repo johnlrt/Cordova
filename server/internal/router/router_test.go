@@ -231,6 +231,21 @@ func seedAndConnectNode(
 		seq:       1,
 	}
 
+	// Verify any initially loaded models via model.ready in the current session before sending heartbeat.
+	for _, m := range models {
+		if m.State == "loaded" {
+			fn.SendFrame("model.ready", nil, map[string]any{
+				"model_id":                m.ModelID,
+				"command_id":              "init-" + m.ModelID,
+				"artifact_sha256":         strings.Repeat("a", 64),
+				"tokenizer_sha256":        strings.Repeat("b", 64),
+				"template_sha256":         strings.Repeat("c", 64),
+				"max_slots":               m.MaxSlots,
+				"verified_capacity_bytes": 1024,
+			}, nil)
+		}
+	}
+
 	// Send initial heartbeat announcing initial models & wait for heartbeat.ack so Router syncs models synchronously.
 	fn.SendFrame("heartbeat", nil, map[string]any{
 		"active_leases": []string{},
@@ -450,6 +465,58 @@ func TestTier3OnDiskQueryLoadAndRollbackOnTimeout(t *testing.T) {
 		t.Fatalf("expected Tier 3 nodeGood %s, got node=%s tier=%d", nodeGood.NodeID, c.NodeID, c.Tier)
 	}
 	_ = rtr.ReleaseLease(ctx, c.LeaseID)
+}
+
+func TestTier3RejectsUnverifiedLoadedQueryWithoutModelReady(t *testing.T) {
+	st, hub, rtr, ts, authCfg := setupRouterHarness(t, "", nil)
+	rtr.DeterministicTieBreak = true
+	rtr.LoadTimeout = 150 * time.Millisecond
+	modelID := "cordova-chat-small-v1"
+	now := st.Now()
+
+	var loadCalled atomic.Bool
+	node := seedAndConnectNode(t, st, authCfg, ts, uuid.NewString(), 90, 50, []types.NodeModel{
+		{ModelID: modelID, State: "on_disk", ActiveSlots: 0, MaxSlots: 2, UpdatedAt: now.UTC().Format(time.RFC3339)},
+	}, func(n *testFakeNode, env ws.Envelope) {
+		switch env.Type {
+		case "model.query":
+			// Claim "loaded" without having sent model.ready in this session!
+			n.SendFrame("model.state", env.RequestID, map[string]any{
+				"model_id":        modelID,
+				"state":           "loaded",
+				"artifact_sha256": nil,
+				"active_slots":    0,
+				"max_slots":       2,
+				"reason_code":     nil,
+			}, nil)
+		case "model.load":
+			loadCalled.Store(true)
+			cmdID, _ := jsonStringField(env.Payload, "command_id")
+			n.SendFrame("model.ready", env.RequestID, map[string]any{
+				"model_id":                modelID,
+				"command_id":              cmdID,
+				"artifact_sha256":         strings.Repeat("a", 64),
+				"tokenizer_sha256":        strings.Repeat("b", 64),
+				"template_sha256":         strings.Repeat("c", 64),
+				"max_slots":               2,
+				"verified_capacity_bytes": 1024,
+			}, nil)
+		}
+	})
+
+	if hub.IsModelVerifiedInSession(node.NodeID, "", modelID) {
+		t.Fatal("model must not be verified prior to model.ready")
+	}
+	c, err := rtr.RouteAndClaim(context.Background(), router.RouteRequest{ModelID: modelID, RequestID: uuid.NewString(), LeaseTTL: time.Minute})
+	if err == nil || c != nil {
+		t.Fatalf("expected unverified loaded model.query to be rejected (not claimed), got c=%+v err=%v", c, err)
+	}
+	if loadCalled.Load() {
+		t.Fatal("unverified loaded model.query must not bypass model.ready check")
+	}
+	if hub.IsModelVerifiedInSession(node.NodeID, "", modelID) {
+		t.Fatal("model must remain unverified after rejected model.state loaded")
+	}
 }
 
 func TestTier4BackgroundDownloadDedupAndTier5NoCapacityHTTP(t *testing.T) {

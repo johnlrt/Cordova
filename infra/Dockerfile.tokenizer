@@ -1,0 +1,43 @@
+FROM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS go-builder
+WORKDIR /app/server
+COPY contracts/generated/go /app/contracts/generated/go
+COPY server/go.* ./
+RUN go mod download
+COPY server/ ./
+RUN CGO_ENABLED=0 go build -o /cordova-tokenizer ./cmd/tokenizer
+
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS llama-builder
+ARG LLAMA_CPP_COMMIT=5dbb191752a217f1269217fbaa3cb71b811da5d8
+RUN apk add --no-cache \
+      build-base \
+      cmake \
+      git \
+      linux-headers \
+      samurai \
+ && git clone --filter=blob:none --no-checkout https://github.com/ggml-org/llama.cpp.git /src/llama.cpp \
+ && git -C /src/llama.cpp fetch --depth=1 origin "${LLAMA_CPP_COMMIT}" \
+ && git -C /src/llama.cpp checkout --detach "${LLAMA_CPP_COMMIT}" \
+ && test "$(git -C /src/llama.cpp rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}" \
+ && cmake -S /src/llama.cpp -B /build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DLLAMA_BUILD_SERVER=ON \
+      -DLLAMA_BUILD_TESTS=OFF \
+      -DLLAMA_BUILD_EXAMPLES=OFF \
+      -DLLAMA_CURL=OFF \
+      -DGGML_NATIVE=OFF \
+      -DBUILD_SHARED_LIBS=OFF \
+ && cmake --build /build --target llama-server -j "$(nproc)" \
+ && cp "$(find /build/bin -type f -name 'llama-server' | head -n 1)" /llama-server
+
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+RUN apk upgrade --no-cache \
+ && apk add --no-cache libstdc++ libgcc libgomp \
+ && adduser -D -u 10001 cordova \
+ && mkdir -p /models \
+ && chown 10001:10001 /models
+WORKDIR /app
+COPY --from=go-builder /cordova-tokenizer /app/cordova-tokenizer
+COPY --from=llama-builder /llama-server /usr/local/bin/llama-server
+USER 10001:10001
+EXPOSE 8090
+CMD ["/app/cordova-tokenizer"]

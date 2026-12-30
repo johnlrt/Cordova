@@ -14,6 +14,7 @@ use cordova_node_protocol::{
     OUTGOING_QUEUE_MAX_FRAMES,
 };
 use cordova_node_proxy::{build_http_client, connect_ws_stream_with_options};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use rand::Rng;
@@ -34,6 +35,7 @@ use uuid::Uuid;
 type HmacSha256 = Hmac<Sha256>;
 const MAX_WS_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 const MAX_SEEN_TERMINAL_ATTEMPTS: usize = 16_384;
 
@@ -347,6 +349,11 @@ pub fn effective_ca_cert_path(explicit: Option<&Path>) -> Option<std::path::Path
     cordova_node_proxy::effective_ca_cert_path(explicit)
 }
 
+/// Runs the node reconnect loop without a [`ModelManager`] (test/mock convenience wrapper).
+///
+/// Production callers (including the `cordova-node` CLI) MUST call
+/// [`run_node_loop_with_options`] with `Some(model_mgr)` so signed catalogs, artifact digests,
+/// and slot leases are enforced.
 pub async fn run_node_loop<B: InferenceBackend + 'static>(
     cfg: NodeConfig,
     backend: Arc<B>,
@@ -355,6 +362,9 @@ pub async fn run_node_loop<B: InferenceBackend + 'static>(
     run_node_loop_with_options(cfg, backend, None, ClientOptions::default(), shutdown).await
 }
 
+/// Runs the node reconnect loop with a custom CA bundle and no [`ModelManager`] (test convenience).
+///
+/// Production callers MUST use [`run_node_loop_with_options`] with `Some(model_mgr)`.
 pub async fn run_node_loop_with_ca<B: InferenceBackend + 'static>(
     cfg: NodeConfig,
     backend: Arc<B>,
@@ -368,6 +378,11 @@ pub async fn run_node_loop_with_ca<B: InferenceBackend + 'static>(
     run_node_loop_with_options(cfg, backend, None, opts, shutdown).await
 }
 
+/// Runs the node WebSocket reconnect loop.
+///
+/// Production callers MUST supply `model_mgr: Some(...)`. Passing `None` is only intended for
+/// unit/integration tests; in non-test builds without the `test-helpers` feature, `model.download`
+/// and `model.load` commands fail closed with `model.reject` when `model_mgr` is `None`.
 pub async fn run_node_loop_with_options<B: InferenceBackend + 'static>(
     cfg: NodeConfig,
     backend: Arc<B>,
@@ -441,10 +456,19 @@ struct QueuedFrame {
     bytes: usize,
 }
 
+fn is_priority_msg_type(msg_type: &str) -> bool {
+    matches!(
+        msg_type,
+        "heartbeat" | "goodbye" | "drain.ack" | "error" | "catalog.get"
+    )
+}
+
 #[derive(Default)]
 struct QueueInner {
-    items: VecDeque<QueuedFrame>,
-    total_bytes: usize,
+    control: VecDeque<QueuedFrame>,
+    control_bytes: usize,
+    data: VecDeque<QueuedFrame>,
+    data_bytes: usize,
     closed: bool,
 }
 
@@ -473,28 +497,50 @@ impl OutboundQueue {
             .map(|v| v.len())
             .unwrap_or(1024)
             .saturating_add(256);
+        if bytes > OUTGOING_QUEUE_MAX_BYTES {
+            bail!(
+                "outbound frame exceeds max queue bytes ({} > {})",
+                bytes,
+                OUTGOING_QUEUE_MAX_BYTES
+            );
+        }
+        let priority = is_priority_msg_type(&msg_type);
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
             {
                 let mut g = self.inner.lock().await;
                 if g.closed {
                     bail!("outbound queue closed");
                 }
-                if g.items.len() < OUTGOING_QUEUE_MAX_FRAMES
-                    && g.total_bytes.saturating_add(bytes) <= OUTGOING_QUEUE_MAX_BYTES
+                let (len, total_bytes) = if priority {
+                    (g.control.len(), g.control_bytes)
+                } else {
+                    (g.data.len(), g.data_bytes)
+                };
+                if len < OUTGOING_QUEUE_MAX_FRAMES
+                    && total_bytes.saturating_add(bytes) <= OUTGOING_QUEUE_MAX_BYTES
                 {
-                    g.total_bytes = g.total_bytes.saturating_add(bytes);
-                    g.items.push_back(QueuedFrame {
+                    let frame = QueuedFrame {
                         msg_type,
                         request_id,
                         payload,
                         error,
                         bytes,
-                    });
+                    };
+                    if priority {
+                        g.control_bytes = g.control_bytes.saturating_add(bytes);
+                        g.control.push_back(frame);
+                    } else {
+                        g.data_bytes = g.data_bytes.saturating_add(bytes);
+                        g.data.push_back(frame);
+                    }
                     self.notify.notify_waiters();
                     return Ok(());
                 }
+                notified.as_mut().enable();
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 
@@ -509,21 +555,38 @@ impl OutboundQueue {
             .map(|v| v.len())
             .unwrap_or(1024)
             .saturating_add(256);
+        if bytes > OUTGOING_QUEUE_MAX_BYTES {
+            return false;
+        }
+        let priority = is_priority_msg_type(&msg_type);
         let mut g = self.inner.lock().await;
-        if g.closed
-            || g.items.len() >= OUTGOING_QUEUE_MAX_FRAMES
-            || g.total_bytes.saturating_add(bytes) > OUTGOING_QUEUE_MAX_BYTES
+        if g.closed {
+            return false;
+        }
+        let (len, total_bytes) = if priority {
+            (g.control.len(), g.control_bytes)
+        } else {
+            (g.data.len(), g.data_bytes)
+        };
+        if len >= OUTGOING_QUEUE_MAX_FRAMES
+            || total_bytes.saturating_add(bytes) > OUTGOING_QUEUE_MAX_BYTES
         {
             return false;
         }
-        g.total_bytes = g.total_bytes.saturating_add(bytes);
-        g.items.push_back(QueuedFrame {
+        let frame = QueuedFrame {
             msg_type,
             request_id,
             payload,
             error,
             bytes,
-        });
+        };
+        if priority {
+            g.control_bytes = g.control_bytes.saturating_add(bytes);
+            g.control.push_back(frame);
+        } else {
+            g.data_bytes = g.data_bytes.saturating_add(bytes);
+            g.data.push_back(frame);
+        }
         self.notify.notify_waiters();
         true
     }
@@ -531,16 +594,23 @@ impl OutboundQueue {
     async fn pop(&self) -> Option<QueuedFrame> {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
             {
                 let mut g = self.inner.lock().await;
-                if let Some(item) = g.items.pop_front() {
-                    g.total_bytes = g.total_bytes.saturating_sub(item.bytes);
+                if let Some(item) = g.control.pop_front() {
+                    g.control_bytes = g.control_bytes.saturating_sub(item.bytes);
+                    self.notify.notify_waiters();
+                    return Some(item);
+                }
+                if let Some(item) = g.data.pop_front() {
+                    g.data_bytes = g.data_bytes.saturating_sub(item.bytes);
                     self.notify.notify_waiters();
                     return Some(item);
                 }
                 if g.closed {
                     return None;
                 }
+                notified.as_mut().enable();
             }
             notified.await;
         }
@@ -555,8 +625,11 @@ impl OutboundQueue {
     #[cfg(test)]
     async fn try_pop_for_test(&self) -> Option<QueuedFrame> {
         let mut g = self.inner.lock().await;
-        if let Some(item) = g.items.pop_front() {
-            g.total_bytes = g.total_bytes.saturating_sub(item.bytes);
+        if let Some(item) = g.control.pop_front() {
+            g.control_bytes = g.control_bytes.saturating_sub(item.bytes);
+            Some(item)
+        } else if let Some(item) = g.data.pop_front() {
+            g.data_bytes = g.data_bytes.saturating_sub(item.bytes);
             Some(item)
         } else {
             None
@@ -636,6 +709,31 @@ async fn cancel_all_tasks(
     handles
 }
 
+/// Awaits cancelled task handles IN PARALLEL under a single shared deadline.
+///
+/// Remaining handles are detached on timeout rather than aborted so any in-flight KV slot
+/// erasure / backend quarantine logic completes safely without mid-cleanup interruption.
+async fn await_handles_with_deadline(
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    timeout: Duration,
+    context: &str,
+) -> usize {
+    if handles.is_empty() {
+        return 0;
+    }
+    let mut pending: FuturesUnordered<_> = handles.into_iter().collect();
+    let wait_all = async { while pending.next().await.is_some() {} };
+    if tokio::time::timeout(timeout, wait_all).await.is_err() {
+        let remaining = pending.len();
+        eprintln!(
+            "warn: {} timed out after {:?} waiting for {} active task(s) to finish cancellation; leaving task(s) detached to finish slot cleanup/quarantine",
+            context, timeout, remaining
+        );
+        return remaining;
+    }
+    0
+}
+
 async fn drain_or_cancel_tasks(
     tasks_map: &Arc<Mutex<HashMap<String, ActiveTask>>>,
     max_wait: Duration,
@@ -653,9 +751,7 @@ async fn drain_or_cancel_tasks(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let handles = cancel_all_tasks(tasks_map).await;
-    for h in handles {
-        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
-    }
+    let _ = await_handles_with_deadline(handles, CANCEL_WAIT_TIMEOUT, "graceful drain").await;
 }
 
 fn compute_session_deadline(connection_expires_at: &str) -> tokio::time::Instant {
@@ -674,6 +770,9 @@ fn compute_session_deadline(connection_expires_at: &str) -> tokio::time::Instant
     tokio::time::Instant::now() + dur
 }
 
+/// Runs a single node WebSocket session without a [`ModelManager`] (test convenience wrapper).
+///
+/// Production callers MUST use [`run_one_session_with_options`] with `Some(model_mgr)`.
 pub async fn run_one_session<B: InferenceBackend + 'static>(
     http: &Client,
     cfg: &NodeConfig,
@@ -691,6 +790,11 @@ pub async fn run_one_session<B: InferenceBackend + 'static>(
     .await
 }
 
+/// Runs a single node WebSocket session.
+///
+/// Production callers MUST supply `model_mgr: Some(...)`. Passing `None` is only intended for
+/// unit/integration tests; without the `test-helpers` feature, `model.download` / `model.load`
+/// commands fail closed with `model.reject` instead of emitting synthetic zero hashes.
 pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
     http: &Client,
     cfg: &NodeConfig,
@@ -776,6 +880,8 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
     let draining = Arc::new(AtomicBool::new(false));
     let seen_terminal_attempts =
         Arc::new(Mutex::new(BoundedSeenSet::new(MAX_SEEN_TERMINAL_ATTEMPTS)));
+    let seen_terminal_benchmarks =
+        Arc::new(Mutex::new(BoundedSeenSet::new(MAX_SEEN_TERMINAL_ATTEMPTS)));
 
     let sid_clone = session_id.clone();
     let out_rx_q = out_tx.clone();
@@ -803,8 +909,20 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                 }
             }
         }
+        out_rx_q.close().await;
         let _ = sink.close().await;
     });
+
+    if model_mgr.is_some() {
+        let _ = out_tx
+            .try_send(
+                "catalog.get".to_string(),
+                None,
+                serde_json::json!({ "known_version": Value::Null }),
+                None,
+            )
+            .await;
+    }
 
     let mut hb = tokio::time::interval(hb_dur);
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -815,9 +933,12 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
             _ = &mut session_sleep => {
                 draining.store(true, Ordering::SeqCst);
                 let handles = cancel_all_tasks(&active_tasks).await;
-                for h in handles {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
-                }
+                let _ = await_handles_with_deadline(
+                    handles,
+                    CANCEL_WAIT_TIMEOUT,
+                    "session lifetime expiry",
+                )
+                .await;
                 let _ = out_tx.send("goodbye".to_string(), None, serde_json::json!({
                     "reason": "upgrade",
                     "active_leases": Vec::<String>::new(),
@@ -845,12 +966,29 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                     map.retain(|_, t| !t.handle.is_finished());
                     map.values().flat_map(|t| t.leases.clone()).collect()
                 };
+                let bk_quarantined = backend.is_quarantined();
                 let mut models = backend.models();
+                if bk_quarantined {
+                    for m in &mut models {
+                        m.state = NodeModelState::Failed;
+                        m.max_slots = 0;
+                    }
+                }
                 if let Some(mgr) = &model_mgr {
+                    for m in &models {
+                        if bk_quarantined || matches!(m.state, NodeModelState::Failed) {
+                            mgr.quarantine_model(&m.model_id).await;
+                        }
+                    }
                     let managed = mgr.list_node_models().await;
                     for mm in managed {
                         if let Some(existing) = models.iter_mut().find(|m| m.model_id == mm.model_id) {
-                            *existing = mm;
+                            if bk_quarantined || matches!(existing.state, NodeModelState::Failed) {
+                                existing.state = NodeModelState::Failed;
+                                existing.max_slots = 0;
+                            } else {
+                                *existing = mm;
+                            }
                         } else {
                             models.push(mm);
                         }
@@ -882,6 +1020,17 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                     Some(Err(tokio_tungstenite::tungstenite::Error::Protocol(
                         tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
                     ))) if draining.load(Ordering::SeqCst) => break,
+                    Some(Err(tokio_tungstenite::tungstenite::Error::Io(ref io_err)))
+                        if draining.load(Ordering::SeqCst)
+                            && matches!(
+                                io_err.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::UnexpectedEof
+                            ) =>
+                    {
+                        break
+                    }
                     Some(Err(e)) => {
                         session_err = Some(e.into());
                         break;
@@ -924,9 +1073,29 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 continue;
                             }
                         };
-                        let state = if let Some(mgr) = &model_mgr {
+                        let bk_model = backend
+                            .models()
+                            .into_iter()
+                            .find(|x| x.model_id == q.model_id);
+                        let bk_failed = backend.is_quarantined()
+                            || bk_model
+                                .as_ref()
+                                .is_some_and(|m| matches!(m.state, NodeModelState::Failed));
+                        let state = if bk_failed {
+                            if let Some(mgr) = &model_mgr {
+                                mgr.quarantine_model(&q.model_id).await;
+                            }
+                            serde_json::json!({
+                                "model_id": q.model_id,
+                                "state": "absent",
+                                "artifact_sha256": Value::Null,
+                                "active_slots": 0,
+                                "max_slots": 0,
+                                "reason_code": "quarantined",
+                            })
+                        } else if let Some(mgr) = &model_mgr {
                             serde_json::to_value(mgr.query_model_state(&q.model_id).await)?
-                        } else if let Some(m) = backend.models().into_iter().find(|x| x.model_id == q.model_id) {
+                        } else if let Some(m) = bk_model {
                             serde_json::json!({
                                 "model_id": q.model_id,
                                 "state": match m.state {
@@ -986,7 +1155,7 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 let req_p = req_id.clone();
                                 let _ = manifest; // already stored inside mgr state
                                 if !is_load_only {
-                                    if let Err(rej) = mgr
+                                    match mgr
                                         .handle_model_download_after_accept(&cmd.model_id, &cmd.catalog_version, &cmd.command_id, |prog| {
                                             let out_c = out_p.clone();
                                             let req_c = req_p.clone();
@@ -997,9 +1166,14 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         })
                                         .await
                                     {
-                                        let _ = out.send("model.reject".to_string(), req_id, serde_json::to_value(rej).unwrap_or_default(), None).await;
-                                        return;
+                                        Ok(ready) => {
+                                            let _ = out.send("model.ready".to_string(), req_id, serde_json::to_value(ready).unwrap_or_default(), None).await;
+                                        }
+                                        Err(rej) => {
+                                            let _ = out.send("model.reject".to_string(), req_id, serde_json::to_value(rej).unwrap_or_default(), None).await;
+                                        }
                                     }
+                                    return;
                                 }
                                 let bk_match = bk.models().into_iter().find(|m| m.model_id == cmd.model_id && matches!(m.state, NodeModelState::Loaded) && !bk.is_quarantined());
                                 let backend_loaded = bk_match.is_some();
@@ -1024,28 +1198,68 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 }
                             });
                             active_tasks.lock().await.insert(task_key, ActiveTask { cancel_tx: ct, handle, leases: vec![] });
-                        } else if let Some(m) = backend.models().into_iter().find(|x| x.model_id == cmd.model_id) {
-                            let _ = out_tx.send("model.accepted".to_string(), env.request_id.clone(), serde_json::json!({
-                                "model_id": cmd.model_id,
-                                "command_id": cmd.command_id,
-                                "operation": op_name,
-                            }), None).await;
-                            let _ = out_tx.send("model.ready".to_string(), env.request_id.clone(), serde_json::json!({
-                                "model_id": cmd.model_id,
-                                "command_id": cmd.command_id,
-                                "artifact_sha256": "0".repeat(64),
-                                "tokenizer_sha256": "0".repeat(64),
-                                "template_sha256": "0".repeat(64),
-                                "max_slots": m.max_slots.max(1),
-                                "verified_capacity_bytes": m.verified_capacity_bytes,
-                            }), None).await;
                         } else {
-                            let _ = out_tx.send("model.reject".to_string(), env.request_id.clone(), serde_json::json!({
-                                "model_id": cmd.model_id,
-                                "command_id": cmd.command_id,
-                                "code": "catalog_mismatch",
-                                "retryable": false,
-                            }), None).await;
+                            // Synthetic zero-hash model.ready fallback without ModelManager is
+                            // strictly gated to tests; production builds fail closed with model.reject.
+                            #[cfg(any(test, feature = "test-helpers"))]
+                            let handled = if let Some(m) =
+                                backend.models().into_iter().find(|x| x.model_id == cmd.model_id)
+                            {
+                                let _ = out_tx
+                                    .send(
+                                        "model.accepted".to_string(),
+                                        env.request_id.clone(),
+                                        serde_json::json!({
+                                            "model_id": cmd.model_id,
+                                            "command_id": cmd.command_id,
+                                            "operation": op_name,
+                                        }),
+                                        None,
+                                    )
+                                    .await;
+                                let _ = out_tx
+                                    .send(
+                                        "model.ready".to_string(),
+                                        env.request_id.clone(),
+                                        serde_json::json!({
+                                            "model_id": cmd.model_id,
+                                            "command_id": cmd.command_id,
+                                            "artifact_sha256": "0".repeat(64),
+                                            "tokenizer_sha256": "0".repeat(64),
+                                            "template_sha256": "0".repeat(64),
+                                            "max_slots": m.max_slots.max(1),
+                                            "verified_capacity_bytes": m.verified_capacity_bytes,
+                                        }),
+                                        None,
+                                    )
+                                    .await;
+                                true
+                            } else {
+                                false
+                            };
+                            #[cfg(not(any(test, feature = "test-helpers")))]
+                            let handled = {
+                                eprintln!(
+                                    "warn: rejecting {} for model {} because no ModelManager is configured",
+                                    op_type, cmd.model_id
+                                );
+                                false
+                            };
+                            if !handled {
+                                let _ = out_tx
+                                    .send(
+                                        "model.reject".to_string(),
+                                        env.request_id.clone(),
+                                        serde_json::json!({
+                                            "model_id": cmd.model_id,
+                                            "command_id": cmd.command_id,
+                                            "code": "catalog_mismatch",
+                                            "retryable": false,
+                                        }),
+                                        None,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     "inference.start" => {
@@ -1160,11 +1374,13 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
 
                         let out = out_tx.clone();
                         let bk = backend.clone();
+                        let mgr_for_task = model_mgr.clone();
                         let tasks_map = active_tasks.clone();
                         let seen_set = seen_terminal_attempts.clone();
                         let req_id = env.request_id.clone();
                         let attempt_key = attempt_id.clone();
                         let lease_for_map = lease_id.clone();
+                        let model_id_for_quar = start.model_id.clone();
 
                         let handle = tokio::spawn(async move {
                             let _lease_guard = lease_guard;
@@ -1179,10 +1395,12 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 temperature: start.parameters.temperature,
                                 top_p: start.parameters.top_p,
                                 stop: start.parameters.stop,
+                                seed: start.parameters.seed,
                             };
                             let (gen_cancel_tx, gen_cancel_rx) = tokio::sync::watch::channel(false);
+                            let bk_for_gen = bk.clone();
                             let gen_fut = tokio::spawn(async move {
-                                let _ = bk.generate_cancellable(gen_req, chunk_tx, gen_cancel_rx).await;
+                                let _ = bk_for_gen.generate_cancellable(gen_req, chunk_tx, gen_cancel_rx).await;
                             });
 
                             let mut chunk_idx: u32 = 0;
@@ -1265,6 +1483,11 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     }
                                 }
                             }
+                            if bk.is_quarantined() {
+                                if let Some(mgr) = &mgr_for_task {
+                                    mgr.quarantine_model(&model_id_for_quar).await;
+                                }
+                            }
                             seen_set.lock().await.insert(attempt_id.clone());
                             tasks_map.lock().await.remove(&attempt_id);
                         });
@@ -1292,6 +1515,8 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                         };
                         if !is_valid_uuid_v4(&bp.benchmark_id)
                             || bp.required_concurrency == 0
+                            || bp.max_tokens == 0
+                            || bp.max_tokens > 32_768
                             || bp.leases.len() != bp.required_concurrency as usize
                             || bp.leases.iter().enumerate().any(|(i, l)| l.slot_index as usize != i || !is_valid_uuid_v4(&l.lease_id))
                             || bp.input_token_ids.is_empty()
@@ -1307,11 +1532,33 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "no_capacity", "node is draining", true).await;
                             continue;
                         }
+                        if backend.is_quarantined() {
+                            if let Some(mgr) = &model_mgr {
+                                mgr.quarantine_model(&bp.model_id).await;
+                            }
+                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "model_not_found", "backend quarantined", false).await;
+                            continue;
+                        }
+                        let Some(bench_dur) = parse_lease_duration(Some(bp.deadline_at.as_str()), Some(env.sent_at.as_str())) else {
+                            send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "timeout", "benchmark deadline already expired", true).await;
+                            continue;
+                        };
+                        let bench_deadline = tokio::time::Instant::now() + bench_dur;
+                        let task_key = format!("bench:{}", bp.benchmark_id);
+                        {
+                            let mut map = active_tasks.lock().await;
+                            map.retain(|_, t| !t.handle.is_finished());
+                            let seen_b = seen_terminal_benchmarks.lock().await;
+                            if map.contains_key(&task_key) || seen_b.contains(&bp.benchmark_id) {
+                                send_c3_error(&out_tx, env.request_id.clone(), "benchmark.start", None, None, None, "replayed_message", "duplicate benchmark_id", false).await;
+                                continue;
+                            }
+                        }
                         let mut acquired = Vec::new();
                         if let Some(mgr) = &model_mgr {
                             for bm in backend.models() {
                                 if bm.model_id == bp.model_id {
-                                    mgr.register_backend_model(&bm.model_id, bm.max_slots.max(bp.required_concurrency)).await;
+                                    mgr.register_backend_model(&bm.model_id, bm.max_slots).await;
                                 }
                             }
                             let mut acquire_err = None;
@@ -1340,13 +1587,17 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                             model_id: bp.model_id.clone(),
                             leases: acquired.clone(),
                         };
-                        let task_key = format!("bench:{}", bp.benchmark_id);
                         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                        let cancel_tx_for_map = cancel_tx.clone();
                         let out = out_tx.clone();
                         let bk = backend.clone();
+                        let mgr_for_bench = model_mgr.clone();
                         let req_id = env.request_id.clone();
                         let tasks_map = active_tasks.clone();
+                        let seen_b_set = seen_terminal_benchmarks.clone();
                         let tk_clone = task_key.clone();
+                        let bench_model_id = bp.model_id.clone();
+                        let bench_id_done = bp.benchmark_id.clone();
 
                         let handle = tokio::spawn(async move {
                             let _lease_guard = lease_guard;
@@ -1360,6 +1611,8 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                 let toks = input_tokens.clone();
                                 let rid = req_id.clone();
                                 let c_rx = cancel_rx.clone();
+                                let slot_cancel_tx = cancel_tx.clone();
+                                let bench_seed = bp.seed;
                                 handles.push(tokio::spawn(async move {
                                     let (ctx, mut crx) = tokio::sync::mpsc::channel::<BackendChunk>(32);
                                     let req = InferenceRequest {
@@ -1371,37 +1624,62 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                         temperature: 0.0,
                                         top_p: 1.0,
                                         stop: vec![],
+                                        seed: Some(bench_seed),
                                     };
+                                    let (gen_cancel_tx, gen_cancel_rx) = tokio::sync::watch::channel(false);
+                                    let mut outer_cancel = c_rx;
                                     let gf = tokio::spawn(async move {
-                                        let _ = bk_s.generate_cancellable(req, ctx, c_rx).await;
+                                        let _ = bk_s.generate_cancellable(req, ctx, gen_cancel_rx).await;
                                     });
                                     let mut idx = 0u32;
                                     let mut out_bytes: usize = 0;
                                     let mut predicted_tokens: Option<u32> = None;
                                     let mut finish = "stop".to_string();
                                     let mut ok = false;
-                                    while let Some(c) = crx.recv().await {
-                                        match c {
-                                            BackendChunk::Delta(text) => {
-                                                out_bytes = out_bytes.saturating_add(text.len());
-                                                let _ = out_s.send("benchmark.delta".to_string(), rid.clone(), serde_json::json!({
-                                                    "benchmark_id": bid,
-                                                    "slot_index": l.slot_index,
-                                                    "lease_id": l.lease_id,
-                                                    "chunk_index": idx,
-                                                    "text": text,
-                                                }), None).await;
-                                                idx = idx.saturating_add(1);
-                                            }
-                                            BackendChunk::TokenCount(toks) => {
-                                                predicted_tokens = Some(toks);
-                                            }
-                                            BackendChunk::Done { finish_reason } => {
-                                                finish = finish_reason;
-                                                ok = true;
+                                    let dl_sleep = tokio::time::sleep_until(bench_deadline);
+                                    tokio::pin!(dl_sleep);
+                                    loop {
+                                        tokio::select! {
+                                            _ = &mut dl_sleep => {
+                                                let _ = gen_cancel_tx.send(true);
+                                                let _ = slot_cancel_tx.send(true);
                                                 break;
                                             }
-                                            BackendChunk::Error(_) => break,
+                                            _ = outer_cancel.changed() => {
+                                                if *outer_cancel.borrow() {
+                                                    let _ = gen_cancel_tx.send(true);
+                                                    break;
+                                                }
+                                            }
+                                            c = crx.recv() => {
+                                                match c {
+                                                    Some(BackendChunk::Delta(text)) => {
+                                                        if validate_delta_text(&text).is_err() {
+                                                            let _ = gen_cancel_tx.send(true);
+                                                            finish = "length".to_string();
+                                                            break;
+                                                        }
+                                                        out_bytes = out_bytes.saturating_add(text.len());
+                                                        let _ = out_s.send("benchmark.delta".to_string(), rid.clone(), serde_json::json!({
+                                                            "benchmark_id": bid,
+                                                            "slot_index": l.slot_index,
+                                                            "lease_id": l.lease_id,
+                                                            "chunk_index": idx,
+                                                            "text": text,
+                                                        }), None).await;
+                                                        idx = idx.saturating_add(1);
+                                                    }
+                                                    Some(BackendChunk::TokenCount(toks)) => {
+                                                        predicted_tokens = Some(toks);
+                                                    }
+                                                    Some(BackendChunk::Done { finish_reason }) => {
+                                                        finish = finish_reason;
+                                                        ok = true;
+                                                        break;
+                                                    }
+                                                    Some(BackendChunk::Error(_)) | None => break,
+                                                }
+                                            }
                                         }
                                     }
                                     let _ = gf.await;
@@ -1428,6 +1706,11 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     slot_results.push(sr);
                                 }
                             }
+                            if bk.is_quarantined() {
+                                if let Some(mgr) = &mgr_for_bench {
+                                    mgr.quarantine_model(&bench_model_id).await;
+                                }
+                            }
                             if !*cancel_rx.borrow() {
                                 let hw = local_hardware();
                                 let reported_peak = hw.reported_total_vram_bytes.saturating_sub(hw.reported_free_vram_bytes);
@@ -1438,9 +1721,10 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
                                     "completed_slots": completed_slots,
                                 }), None).await;
                             }
+                            seen_b_set.lock().await.insert(bench_id_done);
                             tasks_map.lock().await.remove(&tk_clone);
                         });
-                        active_tasks.lock().await.insert(task_key, ActiveTask { cancel_tx, handle, leases: acquired });
+                        active_tasks.lock().await.insert(task_key, ActiveTask { cancel_tx: cancel_tx_for_map, handle, leases: acquired });
                     }
                     "drain" => {
                         let d: DrainPayload = match decode_payload(&env.payload) {
@@ -1467,10 +1751,8 @@ pub async fn run_one_session_with_options<B: InferenceBackend + 'static>(
     }
 
     let handles = cancel_all_tasks(&active_tasks).await;
-    for h in handles {
-        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
-    }
     out_tx.close().await;
+    let _ = await_handles_with_deadline(handles, CANCEL_WAIT_TIMEOUT, "session disconnect").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     if let Some(err) = session_err {
         return Err(err);
@@ -1559,5 +1841,153 @@ mod tests {
         assert!(!seen.contains("att-2"));
         assert!(seen.contains("att-3"));
         assert!(seen.contains("att-4"));
+    }
+
+    #[tokio::test]
+    async fn await_handles_with_deadline_runs_in_parallel_and_preserves_detached_cleanup() {
+        // 1. Multiple concurrent tasks finish under a single shared deadline in parallel.
+        let started = Instant::now();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                })
+            })
+            .collect();
+        let remaining =
+            await_handles_with_deadline(handles, Duration::from_secs(1), "test parallel").await;
+        assert_eq!(remaining, 0);
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "expected parallel completion (<450ms), elapsed {:?}",
+            started.elapsed()
+        );
+
+        // 2. Stuck tasks share a single timeout deadline and remain detached (not aborted)
+        // so slot cleanup/quarantine can still finish after timeout.
+        let gate = Arc::new(Notify::new());
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut stuck = Vec::new();
+        for _ in 0..3 {
+            let g = gate.clone();
+            let c = completed.clone();
+            stuck.push(tokio::spawn(async move {
+                g.notified().await;
+                c.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let t0 = Instant::now();
+        let remaining =
+            await_handles_with_deadline(stuck, Duration::from_millis(120), "test timeout").await;
+        let elapsed = t0.elapsed();
+        assert_eq!(remaining, 3);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "expected single shared deadline (~120ms), elapsed {:?}",
+            elapsed
+        );
+        // Release detached tasks and verify they were not aborted.
+        gate.notify_waiters();
+        for _ in 0..50 {
+            if completed.load(Ordering::SeqCst) == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn outbound_queue_rejects_oversize_and_prioritizes_heartbeats() {
+        let q = OutboundQueue::new();
+        let huge = "x".repeat(OUTGOING_QUEUE_MAX_BYTES + 1);
+        let err = q
+            .send(
+                "inference.delta".into(),
+                None,
+                serde_json::json!({ "text": huge }),
+                None,
+            )
+            .await
+            .expect_err("oversize frame must fail immediately instead of looping");
+        assert!(err.to_string().contains("exceeds max queue bytes"));
+
+        // Saturate the data queue completely with inference.delta frames.
+        for i in 0..OUTGOING_QUEUE_MAX_FRAMES {
+            assert!(
+                q.try_send(
+                    "inference.delta".into(),
+                    None,
+                    serde_json::json!({ "chunk": i }),
+                    None,
+                )
+                .await
+            );
+        }
+        assert!(
+            !q.try_send(
+                "inference.delta".into(),
+                None,
+                serde_json::json!({ "chunk": 999 }),
+                None,
+            )
+            .await,
+            "data queue should be saturated"
+        );
+
+        // Heartbeat must still be accepted in priority lane and popped FIRST.
+        assert!(
+            q.try_send(
+                "heartbeat".into(),
+                None,
+                serde_json::json!({ "ok": true }),
+                None
+            )
+            .await,
+            "heartbeat must not be starved by saturated inference.delta queue"
+        );
+        let first = q.pop().await.expect("expected prioritized heartbeat");
+        assert_eq!(first.msg_type, "heartbeat");
+        let second = q.pop().await.expect("expected delta after heartbeat");
+        assert_eq!(second.msg_type, "inference.delta");
+    }
+
+    #[tokio::test]
+    async fn outbound_queue_send_pop_no_lost_wakeup() {
+        let q = OutboundQueue::new();
+        let total = 200usize;
+        let producer_q = q.clone();
+        let consumer_q = q.clone();
+
+        let producer = tokio::spawn(async move {
+            for i in 0..total {
+                producer_q
+                    .send(
+                        "inference.delta".into(),
+                        None,
+                        serde_json::json!({ "i": i }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            producer_q.close().await;
+        });
+
+        let consumer = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(_frame) = consumer_q.pop().await {
+                count += 1;
+            }
+            count
+        });
+
+        let (prod_res, cons_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            (producer.await, consumer.await)
+        })
+        .await
+        .expect("producer/consumer must not deadlock from lost wakeup");
+        prod_res.unwrap();
+        assert_eq!(cons_res.unwrap(), total);
     }
 }

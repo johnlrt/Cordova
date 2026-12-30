@@ -161,7 +161,8 @@
 		</label>
 	</div>
 
-	<div class="table-wrap">
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="table-wrap" role="region" aria-label="Community nodes table" tabindex="0">
 		<table>
 			<thead>
 				<tr>

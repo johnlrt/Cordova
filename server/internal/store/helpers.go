@@ -527,34 +527,110 @@ func GetNodesByIDs(ctx context.Context, st Store, ids []string) (map[string]*Nod
 	return out, err
 }
 
-// UpdateNodeHeartbeat mutates a single node:<id> record directly in Redis without WATCH(meta)/loadTx/WAITAOF.
+// UpdateNodeHeartbeatLua atomically updates volatile heartbeat fields (last_seen_at, hardware,
+// models, active_slots, max_slots, node_version, and status when not quarantined/revoked) in a
+// single Redis Lua round-trip without clobbering concurrent quarantine, revocation, or benchmark fields.
+// KEYS: [1]=nodeKey
+// ARGV: [1]=patchJSON
+var UpdateNodeHeartbeatLua = redis.NewScript(`
+local raw = redis.call('GET', KEYS[1])
+if not raw or raw == '' then
+  return 0
+end
+local rec = cjson.decode(raw)
+local patch = cjson.decode(ARGV[1])
+local isQuar = (rec['status'] == 'quarantined')
+local isRevoked = (rec['status'] == 'revoked') or (rec['revoked_at'] ~= nil and rec['revoked_at'] ~= cjson.null and rec['revoked_at'] ~= '')
+
+if patch['last_seen_at'] ~= nil and patch['last_seen_at'] ~= cjson.null then
+  rec['last_seen_at'] = patch['last_seen_at']
+end
+if patch['hardware'] ~= nil and patch['hardware'] ~= cjson.null then
+  rec['hardware'] = patch['hardware']
+end
+if patch['models'] ~= nil and patch['models'] ~= cjson.null then
+  rec['models'] = patch['models']
+end
+if patch['active_slots'] ~= nil and patch['active_slots'] ~= cjson.null then
+  rec['active_slots'] = patch['active_slots']
+end
+if patch['max_slots'] ~= nil and patch['max_slots'] ~= cjson.null then
+  rec['max_slots'] = patch['max_slots']
+end
+if patch['node_version'] ~= nil and patch['node_version'] ~= cjson.null and patch['node_version'] ~= '' then
+  rec['node_version'] = patch['node_version']
+end
+if not isQuar and not isRevoked and patch['status'] ~= nil and patch['status'] ~= cjson.null and patch['status'] ~= '' then
+  rec['status'] = patch['status']
+end
+redis.call('SET', KEYS[1], cjson.encode(rec))
+return 1
+`)
+
+// UpdateNodeHeartbeat atomically mutates heartbeat fields on a single node:<id> record via Lua in Redis
+// (without overwriting Status="quarantined"/"revoked", RevokedAt, or LastBenchmarkAt) and without WATCH(meta)/loadTx/WAITAOF.
 func UpdateNodeHeartbeat(ctx context.Context, st Store, nodeID string, mutate func(rec *NodeRecord)) error {
 	if nodeID == "" || mutate == nil {
 		return nil
 	}
 	if rs, ok := st.(*RedisStore); ok && rs != nil {
 		p := rs.KeyPrefix()
-		raw, err := rs.Client().Get(ctx, p+"node:"+nodeID).Bytes()
+		key := p + "node:" + nodeID
+		raw, err := rs.Client().Get(ctx, key).Bytes()
 		if errors.Is(err, redis.Nil) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		var rec NodeRecord
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		var base, next NodeRecord
+		if err := json.Unmarshal(raw, &base); err != nil {
 			return err
 		}
-		mutate(&rec)
-		b, err := json.Marshal(&rec)
+		next = base
+		mutate(&next)
+		patch := make(map[string]any)
+		if next.LastSeenAt != nil {
+			patch["last_seen_at"] = next.LastSeenAt.UTC().Format(time.RFC3339Nano)
+		}
+		if next.Hardware != nil {
+			patch["hardware"] = next.Hardware
+		}
+		if next.Models != nil {
+			patch["models"] = next.Models
+		}
+		if next.ActiveSlots != base.ActiveSlots {
+			patch["active_slots"] = next.ActiveSlots
+		}
+		if next.MaxSlots != base.MaxSlots {
+			patch["max_slots"] = next.MaxSlots
+		}
+		if next.NodeVersion != base.NodeVersion && next.NodeVersion != "" {
+			patch["node_version"] = next.NodeVersion
+		}
+		if next.Status != base.Status && next.Status != "" && base.Status != "quarantined" && base.Status != "revoked" && base.RevokedAt == nil {
+			patch["status"] = next.Status
+		}
+		if len(patch) == 0 {
+			return nil
+		}
+		pb, err := json.Marshal(patch)
 		if err != nil {
 			return err
 		}
-		return rs.Client().Set(ctx, p+"node:"+nodeID, b, 0).Err()
+		return UpdateNodeHeartbeatLua.Run(ctx, rs.Client(), []string{key}, string(pb)).Err()
 	}
 	return st.WithLock(func(tx *Tx) error {
 		if rec, ok := tx.Nodes[nodeID]; ok && rec != nil {
+			prevStatus := rec.Status
+			prevRevoked := rec.RevokedAt
+			prevBench := rec.LastBenchmarkAt
 			mutate(rec)
+			if prevStatus == "quarantined" || prevStatus == "revoked" || prevRevoked != nil {
+				rec.Status = prevStatus
+				rec.RevokedAt = prevRevoked
+			}
+			rec.LastBenchmarkAt = prevBench
 		}
 		return nil
 	})

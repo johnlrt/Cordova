@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>Cordova Client — Live Demo (PC #3)</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z"></path>
+            <path d="M12 12L20 7.5"></path>
+            <path d="M12 12V21"></path>
+            <path d="M12 12L4 7.5"></path>
+          </svg>
+        </div>
+        <div>
+          <h1>Cordova Client</h1>
+          <p class="brand-sub">OpenAI-совместимый стриминг поверх реального стека Cordova</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="proxyBadge" class="badge badge-muted">Проверка прокси…</span>
+        <button id="themeToggleBtn" type="button" class="btn btn-secondary" title="Переключить цветовую тему">
+          Тема: авто
+        </button>
+        <button id="openDashboardBtn" type="button" class="btn btn-secondary">
+          <span>Дашборд Cordova</span>
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 17L17 7"></path>
+            <path d="M8 7h9v9"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="fileProtocolBanner" class="banner banner-warn hidden">
+      <strong>Внимание:</strong> страница открыта напрямую через <code>file://</code>. Браузер заблокирует запросы к серверу Cordova из-за политики CORS и self-signed TLS.
+      Запустите <code>Start-Cordova-Client.bat</code> (или <code>./start-client.sh</code>) — встроенный локальный прокси на <code>http://127.0.0.1:4173</code> автоматически решает CORS и TLS.
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <section class="panel">
+          <h2>Подключение к серверу (ПК #1)</h2>
+
+          <label class="field">
+            <span>URL сервера Cordova</span>
+            <input
+              id="serverUrlInput"
+              type="url"
+              placeholder="https://192.168.43.10:8443"
+              autocomplete="off"
+              spellcheck="false"
+            >
+          </label>
+
+          <div class="row-actions">
+            <button id="checkHealthBtn" type="button" class="btn btn-small btn-secondary">Проверить /healthz</button>
+            <span id="healthStatus" class="status-inline"></span>
+          </div>
+
+          <label class="checkbox-row" id="insecureTlsRow">
+            <input id="insecureTlsCheckbox" type="checkbox">
+            <span>Принимать self-signed LAN TLS (demo, если <code>ca.crt</code> не скопирован)</span>
+          </label>
+        </section>
+
+        <section class="panel">
+          <h2>API-ключ и модель</h2>
+
+          <label class="field">
+            <span>API-ключ (<code>cvk_...</code>)</span>
+            <div class="secret-wrap">
+              <input
+                id="apiKeyInput"
+                type="password"
+                placeholder="cvk_..."
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button id="toggleKeyBtn" type="button" class="btn-icon" title="Показать или скрыть ключ" aria-label="Показать или скрыть ключ" aria-pressed="false">
+                <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+              </button>
+            </div>
+          </label>
+
+          <label class="checkbox-row">
+            <input id="rememberKeyCheckbox" type="checkbox">
+            <span>Запомнить ключ в localStorage этого браузера</span>
+          </label>
+
+          <label class="field">
+            <span>Модель (<code>GET /v1/models</code>)</span>
+            <div class="model-row">
+              <select id="modelSelect">
+                <option value="cordova-chat-small-v1">cordova-chat-small-v1 (нажмите «Обновить»)</option>
+              </select>
+              <button id="refreshModelsBtn" type="button" class="btn btn-small btn-primary">Обновить</button>
+            </div>
+          </label>
+
+          <div id="modelMeta" class="model-meta">Нажмите «Обновить», чтобы загрузить актуальный статус нод и цены.</div>
+
+          <div class="param-grid">
+            <label class="field">
+              <span>max_tokens</span>
+              <input id="maxTokensInput" type="number" min="16" max="4096" step="16" value="512">
+            </label>
+            <label class="field">
+              <span>temperature</span>
+              <input id="temperatureInput" type="number" min="0" max="2" step="0.1" value="0.7">
+            </label>
+          </div>
+        </section>
+
+        <section class="panel panel-guide">
+          <h2>Подготовка к демо</h2>
+          <ol class="guide-steps">
+            <li>
+              <strong>Баланс (Dev Deposit):</strong> откройте
+              <a id="linkBilling" href="#" target="_blank" rel="noopener noreferrer">/dashboard/billing</a>
+              и пополните тестовые кредиты (<code>POST /api/dev/deposit</code>).
+            </li>
+            <li>
+              <strong>API-ключ и лимит:</strong> в
+              <a id="linkKeys" href="#" target="_blank" rel="noopener noreferrer">/dashboard/keys</a>
+              создайте ключ с правами <code>chat:write</code>, <code>models:read</code> и дневным лимитом расходов.
+            </li>
+            <li>
+              <strong>Привязка GPU-ноды (ПК #2):</strong> в
+              <a id="linkNodes" href="#" target="_blank" rel="noopener noreferrer">/dashboard/nodes</a>
+              введите код привязки из окна <code>Start-Cordova-Node.bat</code>.
+            </li>
+          </ol>
+        </section>
+      </aside>
+
+      <main class="chat-area">
+        <section class="metrics-bar" aria-live="polite" aria-label="Телеметрия запроса">
+          <div class="metric">
+            <span class="metric-label">Статус</span>
+            <strong id="metricStatus" class="metric-val">Ожидание</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">TTFT</span>
+            <strong id="metricTtft" class="metric-val">—</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Токены (in / out)</span>
+            <strong id="metricTokens" class="metric-val">—</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Время / Скорость</span>
+            <strong id="metricSpeed" class="metric-val">—</strong>
+          </div>
+          <div class="metric metric-wide">
+            <span class="metric-label">X-Request-ID</span>
+            <code id="metricReqId" class="metric-code">—</code>
+          </div>
+        </section>
+
+        <div id="errorBanner" class="banner banner-error hidden" role="alert"></div>
+
+        <section class="quick-prompts">
+          <span class="quick-label">Быстрые промпты</span>
+          <div class="quick-list">
+            <button type="button" class="chip" data-prompt="Объясни за 4 коротких пункта, как работает децентрализованная сеть инференса LLM с оплатой по токенам и стиранием KV-кэша после каждого запроса.">
+              Архитектура и приватность
+            </button>
+            <button type="button" class="chip" data-prompt="Напиши краткую функцию на Python для подсчёта числа Фибоначчи с мемоизацией и 2 строками объяснения.">
+              Код на Python
+            </button>
+            <button type="button" class="chip" data-prompt="Составь короткий 3-шаговый план проверки надёжности распределённого биллинга перед релизом.">
+              План проверки биллинга
+            </button>
+            <button type="button" class="chip" data-prompt="Ответь одним предложением: готов ли локальный GPU-узел к работе в сети Cordova?">
+              Быстрый тест (1 фраза)
+            </button>
+          </div>
+        </section>
+
+        <section id="messagesContainer" class="messages" aria-live="polite">
+          <div class="empty-state">
+            <h3>Готово к запуску стриминга</h3>
+            <p>
+              Укажите URL сервера ПК #1, вставьте API-ключ <code>cvk_...</code>, нажмите <strong>Обновить</strong>
+              для проверки статуса модели и выберите быстрый промпт или введите запрос ниже.
+            </p>
+          </div>
+        </section>
+
+        <form id="chatForm" class="composer">
+          <textarea
+            id="promptInput"
+            rows="3"
+            placeholder="Введите запрос к модели"
+          ></textarea>
+          <div class="composer-actions">
+            <div class="composer-left">
+              <button id="clearChatBtn" type="button" class="btn btn-secondary">Очистить чат</button>
+              <span class="composer-hint"><kbd>Enter</kbd> отправить · <kbd>Shift+Enter</kbd> перенос</span>
+            </div>
+            <div class="composer-right">
+              <button id="stopBtn" type="button" class="btn btn-danger hidden">Остановить</button>
+              <button id="sendBtn" type="submit" class="btn btn-primary">Отправить (Stream)</button>
+            </div>
+          </div>
+        </form>
+      </main>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

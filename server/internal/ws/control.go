@@ -416,9 +416,24 @@ func (h *Hub) validateModelReady(p *ModelReadyResp) bool {
 	}
 	h.nodesMu.RLock()
 	pin, pinned := h.modelPins[p.ModelID]
+	var manifest *contracts.CatalogManifest
+	for i := range h.catalogManifests {
+		if h.catalogManifests[i].Model.ID == p.ModelID {
+			m := h.catalogManifests[i]
+			manifest = &m
+			break
+		}
+	}
 	h.nodesMu.RUnlock()
 	if pinned {
 		if p.TokenizerSHA256 != pin.TokenizerSHA256 || p.TemplateSHA256 != pin.TemplateSHA256 {
+			return false
+		}
+	}
+	if manifest != nil {
+		if p.ArtifactSHA256 != string(manifest.ArtifactSHA256) ||
+			p.TokenizerSHA256 != string(manifest.TokenizerSHA256) ||
+			p.TemplateSHA256 != string(manifest.TemplateSHA256) {
 			return false
 		}
 	}
@@ -445,6 +460,17 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 					Error:     &EnvelopeError{Code: contracts.ErrCodeInvalidRequest, Message: "invalid model.state"},
 				})
 				return true
+			}
+			if p.State == "loaded" && !nc.isModelVerified(p.ModelID) {
+				h.resolveControlRPC(nc, &Envelope{
+					RequestID: msg.RequestID,
+					Type:      "error",
+					Error:     &EnvelopeError{Code: contracts.ErrCodeInvalidRequest, Message: "model.state cannot transition to loaded without verified model.ready in current session"},
+				})
+				return true
+			}
+			if p.State == "on_disk" || p.State == "absent" {
+				nc.clearModelVerified(p.ModelID)
 			}
 			nowStr := h.store.Now().UTC().Format(time.RFC3339)
 			var updatedModels []types.NodeModel
@@ -492,6 +518,7 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 	case "model.ready":
 		var p ModelReadyResp
 		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err == nil && h.validateModelReady(&p) {
+			nc.markModelVerified(p.ModelID)
 			nowStr := h.store.Now().UTC().Format(time.RFC3339)
 			var updatedModels []types.NodeModel
 			var status string
@@ -553,6 +580,7 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 			Retryable bool    `json:"retryable"`
 		}
 		if err := contracts.DecodeStrictJSON(msg.Payload, MaxFrameBytes, &p); err == nil && p.ModelID != "" {
+			nc.clearModelVerified(p.ModelID)
 			nowStr := h.store.Now().UTC().Format(time.RFC3339)
 			var updatedModels []types.NodeModel
 			var status string

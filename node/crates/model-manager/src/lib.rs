@@ -406,12 +406,14 @@ pub struct ModelManager {
     pub ca_cert: Option<PathBuf>,
     pub proxy_url: Option<String>,
     inner: Arc<Mutex<ManagerState>>,
+    model_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 struct ManagerState {
     catalog_version: Option<String>,
     manifests: HashMap<String, CatalogManifest>,
     models: HashMap<String, ModelRecord>,
+    reserved_bytes: HashMap<String, u64>,
     seen_commands: BoundedSeenSet,
 }
 
@@ -489,9 +491,19 @@ impl ModelManager {
                 catalog_version: None,
                 manifests: HashMap::new(),
                 models: initial_models,
+                reserved_bytes: HashMap::new(),
                 seen_commands: BoundedSeenSet::new(MAX_SEEN_COMMANDS),
             })),
+            model_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    async fn model_lock(&self, model_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.model_locks.lock().await;
+        locks
+            .entry(model_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub async fn has_matching_catalog_manifest(
@@ -637,7 +649,8 @@ impl ModelManager {
                 NodeModelState::OnDisk => "on_disk",
                 _ => "absent",
             };
-            let reason = if r.quarantined {
+            let is_quarantined = r.quarantined || matches!(r.state, NodeModelState::Failed);
+            let reason = if is_quarantined {
                 Some("quarantined".to_string())
             } else if matches!(r.state, NodeModelState::Downloading) {
                 Some("downloading".to_string())
@@ -654,7 +667,7 @@ impl ModelManager {
                     .as_deref()
                     .and_then(|s| Hash::parse(s).ok()),
                 active_slots: r.active_leases.len() as u32,
-                max_slots: r.max_slots,
+                max_slots: if is_quarantined { 0 } else { r.max_slots },
                 reason_code: reason,
             };
         }
@@ -669,6 +682,7 @@ impl ModelManager {
     }
 
     /// Evicts ONLY idle (`active_leases.is_empty()`) models until at least `needed_bytes` fit within `max_disk_bytes`.
+    /// Accounts for in-flight download reservations in `reserved_bytes`.
     pub async fn ensure_disk_budget(&self, target_model: &str, needed_bytes: u64) -> Result<()> {
         if needed_bytes > self.max_disk_bytes {
             bail!(
@@ -678,14 +692,37 @@ impl ModelManager {
             );
         }
         let mut st = self.inner.lock().await;
+        Self::ensure_disk_budget_locked(&mut st, self.max_disk_bytes, target_model, needed_bytes)
+    }
+
+    fn ensure_disk_budget_locked(
+        st: &mut ManagerState,
+        max_disk_bytes: u64,
+        target_model: &str,
+        needed_bytes: u64,
+    ) -> Result<()> {
+        if needed_bytes > max_disk_bytes {
+            bail!(
+                "disk_full: artifact {} bytes exceeds max_disk_bytes {}",
+                needed_bytes,
+                max_disk_bytes
+            );
+        }
         loop {
-            let used: u64 = st
+            let on_disk: u64 = st
                 .models
                 .values()
                 .filter(|r| r.artifact_path.is_some())
                 .map(|r| r.size_bytes)
                 .sum();
-            if used.saturating_add(needed_bytes) <= self.max_disk_bytes {
+            let reserved: u64 = st
+                .reserved_bytes
+                .iter()
+                .filter(|(id, _)| id.as_str() != target_model)
+                .map(|(_, bytes)| *bytes)
+                .sum();
+            let used = on_disk.saturating_add(reserved);
+            if used.saturating_add(needed_bytes) <= max_disk_bytes {
                 return Ok(());
             }
             let evict_id = st
@@ -708,6 +745,19 @@ impl ModelManager {
                 rec.updated_at = Utc::now().to_rfc3339();
             }
         }
+    }
+
+    async fn reserve_disk_budget(&self, target_model: &str, needed_bytes: u64) -> Result<()> {
+        let mut st = self.inner.lock().await;
+        Self::ensure_disk_budget_locked(&mut st, self.max_disk_bytes, target_model, needed_bytes)?;
+        st.reserved_bytes
+            .insert(target_model.to_string(), needed_bytes);
+        Ok(())
+    }
+
+    async fn release_disk_reservation(&self, target_model: &str) {
+        let mut st = self.inner.lock().await;
+        st.reserved_bytes.remove(target_model);
     }
 
     pub async fn validate_and_begin_command(
@@ -818,8 +868,11 @@ impl ModelManager {
             m
         };
 
+        let model_lock = self.model_lock(model_id).await;
+        let _model_guard = model_lock.lock().await;
+
         if let Err(e) = self
-            .ensure_disk_budget(model_id, manifest.artifact_size_bytes)
+            .reserve_disk_budget(model_id, manifest.artifact_size_bytes)
             .await
         {
             let code = if e.to_string().contains("disk_full") {
@@ -835,6 +888,35 @@ impl ModelManager {
             });
         }
 
+        let (prev_state, prev_path) = {
+            let mut st = self.inner.lock().await;
+            let rec = st
+                .models
+                .entry(model_id.to_string())
+                .or_insert_with(|| ModelRecord {
+                    model_id: model_id.to_string(),
+                    state: NodeModelState::Absent,
+                    artifact_sha256: None,
+                    tokenizer_sha256: None,
+                    template_sha256: None,
+                    rollback_sha256: None,
+                    artifact_path: None,
+                    size_bytes: 0,
+                    active_leases: HashSet::new(),
+                    max_slots: 1,
+                    verified_capacity_bytes: manifest.min_memory_bytes,
+                    quarantined: false,
+                    updated_at: Utc::now().to_rfc3339(),
+                });
+            let prev_state = rec.state.clone();
+            let prev_path = rec.artifact_path.clone();
+            if !matches!(prev_state, NodeModelState::Loaded) {
+                rec.state = NodeModelState::Downloading;
+                rec.updated_at = Utc::now().to_rfc3339();
+            }
+            (prev_state, prev_path)
+        };
+
         let dest = match safe_artifact_path(
             &self.model_dir,
             model_id,
@@ -842,6 +924,14 @@ impl ModelManager {
         ) {
             Ok(p) => p,
             Err(_) => {
+                self.release_disk_reservation(model_id).await;
+                if !matches!(prev_state, NodeModelState::Loaded) {
+                    let mut st = self.inner.lock().await;
+                    if let Some(rec) = st.models.get_mut(model_id) {
+                        rec.state = prev_state;
+                        rec.updated_at = Utc::now().to_rfc3339();
+                    }
+                }
                 return Err(ModelRejectPayload {
                     model_id: model_id.to_string(),
                     command_id: Some(command_id.to_string()),
@@ -851,17 +941,34 @@ impl ModelManager {
             }
         };
 
-        if self
+        let dl_res = self
             .download_with_resume_and_verify(&manifest, &dest, command_id, &mut emit_progress)
-            .await
-            .is_err()
-        {
+            .await;
+        self.release_disk_reservation(model_id).await;
+        if dl_res.is_err() {
+            if !matches!(prev_state, NodeModelState::Loaded) {
+                let mut st = self.inner.lock().await;
+                if let Some(rec) = st.models.get_mut(model_id) {
+                    rec.state = if prev_path.is_some() {
+                        NodeModelState::OnDisk
+                    } else {
+                        prev_state
+                    };
+                    rec.updated_at = Utc::now().to_rfc3339();
+                }
+            }
             return Err(ModelRejectPayload {
                 model_id: model_id.to_string(),
                 command_id: Some(command_id.to_string()),
                 code: "download_failed".to_string(),
                 retryable: true,
             });
+        }
+
+        if let Some(old_path) = prev_path.as_ref() {
+            if old_path != &dest {
+                let _ = fs::remove_file(old_path);
+            }
         }
 
         let ready = {
@@ -890,7 +997,11 @@ impl ModelManager {
             rec.template_sha256 = Some(manifest.template_sha256.as_str().to_string());
             rec.artifact_path = Some(dest);
             rec.size_bytes = manifest.artifact_size_bytes;
-            rec.state = NodeModelState::OnDisk;
+            rec.state = if matches!(prev_state, NodeModelState::Loaded) {
+                NodeModelState::Loaded
+            } else {
+                NodeModelState::OnDisk
+            };
             rec.quarantined = false;
             rec.verified_capacity_bytes = manifest.min_memory_bytes;
             rec.updated_at = Utc::now().to_rfc3339();
@@ -1057,9 +1168,7 @@ impl ModelManager {
             } else {
                 build_http_client_pinned(self.ca_cert.as_deref(), self.proxy_url.as_deref(), None)?
             };
-            let mut req = client
-                .get(current_url.clone())
-                .timeout(Duration::from_secs(120));
+            let mut req = client.get(current_url.clone());
             if existing_len > 0 && existing_len < manifest.artifact_size_bytes {
                 req = req.header(reqwest::header::RANGE, format!("bytes={}-", existing_len));
             }
@@ -1617,6 +1726,128 @@ mod tests {
             .await
             .expect("evicted cmd-0 should be accepted again");
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_quarantine_model_sets_failed_and_zero_max_slots() {
+        let dir = unique_test_dir("cordova-mm-quar");
+        let mm = ModelManager::new(
+            dir.clone(),
+            DEFAULT_MAX_DISK_BYTES,
+            None,
+            DownloadPolicy::default(),
+            None,
+            None,
+        );
+        mm.register_backend_model("cordova-chat-small-v1", 4).await;
+        let q_before = mm.query_model_state("cordova-chat-small-v1").await;
+        assert_eq!(q_before.state, "loaded");
+        assert_eq!(q_before.max_slots, 4);
+
+        mm.quarantine_model("cordova-chat-small-v1").await;
+        let q_after = mm.query_model_state("cordova-chat-small-v1").await;
+        assert_eq!(q_after.state, "absent");
+        assert_eq!(q_after.max_slots, 0);
+        assert_eq!(q_after.reason_code.as_deref(), Some("quarantined"));
+
+        let listed = mm.list_node_models().await;
+        let rec = listed
+            .iter()
+            .find(|m| m.model_id == "cordova-chat-small-v1")
+            .unwrap();
+        assert_eq!(rec.state, NodeModelState::Failed);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_download_reserves_budget_preserves_loaded_and_deletes_superseded() {
+        let dir = unique_test_dir("cordova-mm-update");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload_v1 = b"old-gguf-bytes-0001".to_vec();
+        let payload_v2 = b"new-gguf-bytes-0002-longer".to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p2 = payload_v2.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let data = p2.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&data).await;
+                });
+            }
+        });
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = sk.verifying_key();
+        let url_v2 = format!("http://{addr}/model-v2.gguf");
+        let m_v2 = sample_manifest(&url_v2, &payload_v2, &sk);
+        let old_sha = hex::encode(Sha256::digest(&payload_v1));
+        let old_path = dir.join(format!("cordova-chat-small-v1-{old_sha}.gguf"));
+        fs::write(&old_path, &payload_v1).unwrap();
+
+        let mm = ModelManager::new(
+            dir.clone(),
+            payload_v1.len() as u64 + payload_v2.len() as u64 + 10,
+            Some(vk),
+            DownloadPolicy {
+                allowed_hosts: vec!["127.0.0.1".into()],
+                allow_loopback_http_for_tests: true,
+            },
+            None,
+            None,
+        );
+        // Simulate an active Loaded model with an active lease pointing at old_path.
+        mm.register_backend_model("cordova-chat-small-v1", 2).await;
+        {
+            let mut st = mm.inner.lock().await;
+            let rec = st.models.get_mut("cordova-chat-small-v1").unwrap();
+            rec.state = NodeModelState::Loaded;
+            rec.artifact_path = Some(old_path.clone());
+            rec.artifact_sha256 = Some(old_sha);
+            rec.size_bytes = payload_v1.len() as u64;
+        }
+        mm.acquire_lease("cordova-chat-small-v1", "lease-active-1")
+            .await
+            .unwrap();
+        // In-flight reservation for another model blocks over-committing disk budget
+        // without evicting the leased model.
+        mm.reserve_disk_budget("other-model", payload_v2.len() as u64 + 5)
+            .await
+            .unwrap();
+        assert!(mm
+            .ensure_disk_budget("third-model", payload_v2.len() as u64)
+            .await
+            .is_err());
+        mm.release_disk_reservation("other-model").await;
+
+        let cat_ver = "00000000-0000-4000-8000-000000000099";
+        mm.apply_catalog_snapshot(cat_ver, vec![m_v2])
+            .await
+            .unwrap();
+        let (_accepted, ready) = mm
+            .handle_model_download("cordova-chat-small-v1", cat_ver, "cmd-upd-1", |_| {})
+            .await
+            .expect("update download should succeed");
+        assert_eq!(ready.model_id, "cordova-chat-small-v1");
+        assert!(!old_path.exists(), "superseded .gguf file must be deleted");
+        assert_eq!(
+            mm.query_model_state("cordova-chat-small-v1").await.state,
+            "loaded",
+            "Loaded state must be preserved during update"
+        );
+
+        srv.abort();
         let _ = fs::remove_dir_all(dir);
     }
 }

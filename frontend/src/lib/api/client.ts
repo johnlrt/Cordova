@@ -20,6 +20,9 @@ import {
 	assertTOTPSetupResponse,
 	assertUsagePage,
 	assertUsageRow,
+	isHash,
+	isId,
+	isMoney,
 	type Analytics,
 	type APIKeyCreateRequest,
 	type APIKeyCreateResponse,
@@ -83,14 +86,14 @@ export function assertDevDepositResponse(v: unknown, ctx = 'DevDepositResponse')
 	for (const k of Object.keys(rec)) {
 		if (!allowed.has(k)) throw new TypeError(`${ctx}.${k}: unexpected field`);
 	}
-	if (typeof rec.deposit_id !== 'string' || rec.deposit_id.length === 0) {
-		throw new TypeError(`${ctx}.deposit_id: expected non-empty string`);
+	if (!isId(rec.deposit_id)) {
+		throw new TypeError(`${ctx}.deposit_id: expected UUIDv4`);
 	}
-	if (typeof rec.txid !== 'string' || rec.txid.length === 0) {
-		throw new TypeError(`${ctx}.txid: expected non-empty string`);
+	if (!isHash(rec.txid)) {
+		throw new TypeError(`${ctx}.txid: expected 64-char lowercase hex hash`);
 	}
-	if (typeof rec.available_piconero !== 'string' || !/^\d+$/.test(rec.available_piconero)) {
-		throw new TypeError(`${ctx}.available_piconero: expected unsigned integer string`);
+	if (!isMoney(rec.available_piconero)) {
+		throw new TypeError(`${ctx}.available_piconero: expected decimal money string`);
 	}
 	return rec as unknown as DevDepositResponse;
 }
@@ -395,6 +398,12 @@ function mockFetch<T>(path: string, validator?: (v: unknown) => T): Promise<T> {
 			payout_reserved_piconero: '0',
 			currency: 'XMR',
 			updated_at: now
+		};
+	} else if (path === '/api/dev/deposit') {
+		payload = {
+			deposit_id: '00000000-0000-4000-8000-000000000020',
+			txid: 'a'.repeat(64),
+			available_piconero: '250000000000'
 		};
 	} else if (path === '/v1/models') {
 		payload = {

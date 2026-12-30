@@ -9,6 +9,21 @@ set -euo pipefail
 # - Encrypts bundle with restic (if available + configured) or AES-256-CBC PBKDF2 fallback
 
 OUT_DIR="${1:-.local/backups}"
+
+# Optional scheduled daemon loop (used in production Compose; single-shot when unset/0).
+if [ -n "${BACKUP_INTERVAL_SECONDS:-}" ] && [ "${BACKUP_INTERVAL_SECONDS}" != "0" ]; then
+  if ! [[ "${BACKUP_INTERVAL_SECONDS}" =~ ^[0-9]+$ ]] || [ "${BACKUP_INTERVAL_SECONDS}" -lt 60 ]; then
+    echo "FAIL: BACKUP_INTERVAL_SECONDS must be 0 or an integer >= 60" >&2
+    exit 1
+  fi
+  trap 'exit 0' TERM INT
+  while true; do
+    BACKUP_INTERVAL_SECONDS=0 bash "$0" "$OUT_DIR" || echo "WARN: scheduled backup attempt failed at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2
+    sleep "${BACKUP_INTERVAL_SECONDS}" &
+    wait $! || true
+  done
+fi
+
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$OUT_DIR"
 
@@ -36,7 +51,27 @@ trap cleanup EXIT
 BUNDLE_DIR="$WORK_DIR/bundle-$TS"
 mkdir -p "$BUNDLE_DIR"
 
+record_backup_ok() {
+  if ! command -v redis-cli >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "${#REDIS_CLI_ARGS[@]}" -eq 0 ]; then
+    return 0
+  fi
+  local now_unix
+  now_unix="$(date -u +%s)"
+  if [ -n "${REDIS_SECRET:-}" ]; then
+    export REDISCLI_AUTH="$REDIS_SECRET"
+  fi
+  if ! redis-cli "${REDIS_CLI_ARGS[@]}" SET "${REDIS_PREFIX}backup:last_ok_unix" "$now_unix" >/dev/null; then
+    echo "WARN: failed to update ${REDIS_PREFIX}backup:last_ok_unix in Redis" >&2
+  fi
+  unset REDISCLI_AUTH
+}
+
 # 1. Consistent streaming RDB snapshot
+REDIS_SECRET=""
+REDIS_CLI_ARGS=()
 if command -v redis-cli >/dev/null 2>&1; then
   REDIS_SECRET="${REDIS_PASSWORD:-}"
   if [ -n "${REDIS_PASSWORD_FILE:-}" ] && [ -f "$REDIS_PASSWORD_FILE" ]; then
@@ -228,6 +263,7 @@ if [ -n "${RESTIC_REPOSITORY:-}" ] && { command -v restic >/dev/null 2>&1 || com
   fi
   run_restic_snapshot backup "$BACKUP_SRC" --tag "cordova-${TS}" >/dev/null
   run_restic_snapshot check >/dev/null
+  record_backup_ok
   echo "PASS: encrypted off-host snapshot stored via restic ($RESTIC_MODE, tag=cordova-${TS}, ledger_entries=${LEDGER_COUNT:-0}, head=${LEDGER_HEAD:-genesis})"
   exit 0
 fi
@@ -259,5 +295,6 @@ else
   (cd "$(dirname "$ENC_OUT")" && shasum -a 256 "$(basename "$ENC_OUT")" > "$(basename "$ENC_OUT").sha256")
 fi
 cp "$BUNDLE_DIR/manifest.json" "$OUT_DIR/cordova-snapshot-${TS}.manifest.json"
+record_backup_ok
 
 echo "PASS: encrypted coherent snapshot written to $ENC_OUT (manifest ledger_entries=${LEDGER_COUNT:-0} head=${LEDGER_HEAD:-genesis})"

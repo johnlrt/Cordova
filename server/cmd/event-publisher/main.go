@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/johnlrt/deliciouscow/server/cmd/internal/redisenv"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
@@ -29,7 +30,7 @@ func main() {
 	var rs *store.RedisStore
 	if redisAddr != "" {
 		var err error
-		rs, err = store.NewRedisStore(redisAddr, redisPassword, 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
+		rs, err = store.NewRedisStore(redisAddr, redisPassword, 0, redisenv.RequireReplicaFromEnv(), nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}

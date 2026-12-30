@@ -96,12 +96,18 @@ func QuarantineAndHoldNode(
 		_ = rtr.Leases().MarkNodeOffline(ctx, nodeID, "")
 	}
 
-	// Cancel unrelayed queued payouts atomically first so payout_reserved -> earnings_available
+	// Cancel unrelayed queued payouts atomically first so payout_reserved -> earnings_available (GOL-C1).
 	for _, qp := range cancelQueue {
-		opID := fmt.Sprintf("hold-cancel-payout:%s:%s", nodeID, qp.ID)
-		_, err := ledger.ExecCancelPayoutReserve(ctx, st, opID, ownerID, qp.ID, qp.Amount, now)
-		if err != nil {
-			return nil, err
+		reserved, opErr := store.HasOperation(ctx, st, "payout:"+qp.ID+":reserve")
+		if opErr != nil {
+			return nil, opErr
+		}
+		if reserved {
+			opID := fmt.Sprintf("hold-cancel-payout:%s:%s", nodeID, qp.ID)
+			_, err := ledger.ExecCancelPayoutReserve(ctx, st, opID, ownerID, qp.ID, qp.Amount, now)
+			if err != nil {
+				return nil, err
+			}
 		}
 		cancelledNow := false
 		if uErr := st.WithLock(func(tx *store.Tx) error {
@@ -128,8 +134,45 @@ func QuarantineAndHoldNode(
 		}
 	}
 
-	// Collect all unwithdrawn EarningLots for this node and transition available lots back to pending/held
+	// Derive a deterministic hold record & operation ID before moving funds (GOL-H5).
+	existingHold, err := store.GetHold(ctx, st, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	holdCreatedAt := now
+	if existingHold != nil && existingHold.Active && !existingHold.CreatedAt.IsZero() {
+		holdCreatedAt = existingHold.CreatedAt
+		if existingHold.HoldUntil.After(holdUntil) {
+			holdUntil = existingHold.HoldUntil
+			sum.HoldUntil = holdUntil
+		}
+	}
+	holdID := fmt.Sprintf("%s:%d", nodeID, holdCreatedAt.UTC().Unix())
+
+	holdRec := &store.HoldRecord{
+		NodeID:         nodeID,
+		OwnerAccountID: ownerID,
+		Active:         true,
+		Reason:         reason,
+		OperatorID:     operatorID,
+		HoldUntil:      holdUntil,
+		CreatedAt:      holdCreatedAt,
+	}
+	// Persist active HoldRecord BEFORE ledger debit so crashes or partial holds never lose hold visibility.
+	if err := store.SaveHold(ctx, st, holdRec); err != nil {
+		return nil, err
+	}
+
+	// Query current owner.earnings_available so lot transitions remain consistent with the actual held amount.
+	bal, err := ledger.GetBalance(ctx, st, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	curAvail, _ := types.ParseMoney(string(bal.EarningsAvailablePiconero))
+
+	// Transition available lots to "held" only up to curAvail, keeping lot states consistent with ledger.
 	if err := st.WithLock(func(tx *store.Tx) error {
+		remaining := curAvail
 		for _, lot := range tx.EarningLots {
 			if lot.NodeID != nodeID {
 				continue
@@ -143,9 +186,12 @@ func QuarantineAndHoldNode(
 			case "pending":
 				// stays pending with extended >=7d maturity
 			case "available":
-				lot.Status = "held"
-				availHoldAmt += lot.AmountPiconero
-				heldLotIDs = append(heldLotIDs, lot.ID)
+				if lot.AmountPiconero <= remaining {
+					lot.Status = "held"
+					availHoldAmt += lot.AmountPiconero
+					remaining -= lot.AmountPiconero
+					heldLotIDs = append(heldLotIDs, lot.ID)
+				}
 			}
 		}
 		return nil
@@ -154,36 +200,11 @@ func QuarantineAndHoldNode(
 	}
 
 	if availHoldAmt > 0 {
-		// Cap against actual current owner.earnings_available in case prior unrelated payouts consumed some
-		bal, err := ledger.GetBalance(ctx, st, ownerID)
-		if err != nil {
+		opID := fmt.Sprintf("hold:%s:apply", holdID)
+		if _, err := ledger.ExecHoldEarnings(ctx, st, opID, ownerID, nodeID, availHoldAmt, now); err != nil {
 			return nil, err
 		}
-		curAvail, _ := types.ParseMoney(string(bal.EarningsAvailablePiconero))
-		moveAmt := availHoldAmt
-		if curAvail < moveAmt {
-			moveAmt = curAvail
-		}
-		if moveAmt > 0 {
-			opID := fmt.Sprintf("hold-earnings:%s:%d", nodeID, now.UnixNano())
-			if _, err := ledger.ExecHoldEarnings(ctx, st, opID, ownerID, nodeID, moveAmt, now); err != nil {
-				return nil, err
-			}
-			sum.MovedBackToPending = moveAmt
-		}
-	}
-
-	holdRec := &store.HoldRecord{
-		NodeID:         nodeID,
-		OwnerAccountID: ownerID,
-		Active:         true,
-		Reason:         reason,
-		OperatorID:     operatorID,
-		HoldUntil:      holdUntil,
-		CreatedAt:      now,
-	}
-	if err := store.SaveHold(ctx, st, holdRec); err != nil {
-		return nil, err
+		sum.MovedBackToPending = availHoldAmt
 	}
 
 	_ = events.AppendOutbox(ctx, st, bus, events.StreamOutboxNode, events.TopicNodeEvents, nodeID, events.EventEnvelope{

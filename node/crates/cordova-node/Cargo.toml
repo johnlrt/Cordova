@@ -29,6 +29,7 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+cordova-node-inference = { path = "../inference", features = ["test-helpers"] }
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 uuid.workspace = true

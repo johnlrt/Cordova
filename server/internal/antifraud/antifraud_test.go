@@ -70,13 +70,36 @@ func dialTestWSNode(t *testing.T, ts *httptest.Server, authCfg *auth.Config, nod
 	if welcome.Type != "welcome" || welcome.SessionID == nil {
 		t.Fatalf("expected welcome, got %s", welcome.Type)
 	}
+	seq := uint32(2)
+	for _, m := range models {
+		if m.State != "loaded" {
+			continue
+		}
+		mrp, _ := json.Marshal(ws.ModelReadyResp{
+			ModelID:               m.ModelID,
+			CommandID:             uuid.NewString(),
+			ArtifactSHA256:        strings.Repeat("b", 64),
+			TokenizerSHA256:       strings.Repeat("c", 64),
+			TemplateSHA256:        strings.Repeat("d", 64),
+			MaxSlots:              m.MaxSlots,
+			VerifiedCapacityBytes: 8_000_000_000,
+		})
+		mrf, _ := json.Marshal(ws.Envelope{
+			V: 1, Type: "model.ready", MessageID: uuid.NewString(), SessionID: welcome.SessionID, Seq: seq,
+			SentAt: now.UTC().Format(time.RFC3339), Payload: mrp,
+		})
+		if err := conn.Write(ctx, websocket.MessageText, mrf); err != nil {
+			t.Fatalf("write model.ready: %v", err)
+		}
+		seq++
+	}
 	hbp, _ := json.Marshal(map[string]any{
 		"active_leases": []string{},
 		"hardware":      hw,
 		"models":        models,
 	})
 	hbf, _ := json.Marshal(ws.Envelope{
-		V: 1, Type: "heartbeat", MessageID: uuid.NewString(), SessionID: welcome.SessionID, Seq: 2,
+		V: 1, Type: "heartbeat", MessageID: uuid.NewString(), SessionID: welcome.SessionID, Seq: seq,
 		SentAt: now.UTC().Format(time.RFC3339), Payload: hbp,
 	})
 	if err := conn.Write(ctx, websocket.MessageText, hbf); err != nil {
@@ -308,6 +331,9 @@ func TestHoldReleaseReMaturityAndSiblingLotRestoration(t *testing.T) {
 		tx.Payouts = append(tx.Payouts, store.PayoutRecord{
 			ID: "pay-1", AccountID: "owner1", AmountPiconero: 10_000, Status: "queued",
 		})
+		tx.Tombstones["payout:pay-1:reserve"] = &store.OperationTombstone{
+			OperationID: "payout:pay-1:reserve", Kind: "payout_reserve", Success: true, Amount: 10_000, CreatedAt: now,
+		}
 		tx.EarningLots["lot-bad"] = &store.EarningLot{
 			ID: "lot-bad", SettlementID: "s1", NodeID: "n-bad", OwnerAccountID: "owner1",
 			AmountPiconero: 30_000, Status: "pending", MaturesAt: now.Add(-time.Hour), CreatedAt: now.Add(-25 * time.Hour),

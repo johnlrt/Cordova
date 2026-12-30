@@ -113,6 +113,10 @@ func (s *Server) createSessionLocked(tx *store.Tx, accountID string, now time.Ti
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if _, msg, ok := s.validateOrigin(r, false); !ok {
+		writeErr(w, r, contracts.ErrCodeCSRFFailed, msg, nil)
+		return
+	}
 	var req struct {
 		Username             string `json:"username"`
 		Password             string `json:"password"`
@@ -199,6 +203,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if _, msg, ok := s.validateOrigin(r, false); !ok {
+		writeErr(w, r, contracts.ErrCodeCSRFFailed, msg, nil)
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -364,6 +372,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
+	if _, msg, ok := s.validateOrigin(r, false); !ok {
+		writeErr(w, r, contracts.ErrCodeCSRFFailed, msg, nil)
+		return
+	}
 	var req struct {
 		Username     string `json:"username"`
 		RecoveryCode string `json:"recovery_code"`

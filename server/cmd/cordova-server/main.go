@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	contracts "github.com/johnlrt/deliciouscow/contracts/generated/go"
+	"github.com/johnlrt/deliciouscow/server/cmd/internal/redisenv"
 	"github.com/johnlrt/deliciouscow/server/internal/antifraud"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
@@ -69,7 +70,10 @@ type startupConfig struct {
 	RedisAddr              string
 	TokenizerURL           string
 	TokenizerSecret        string
+	TokenizerModelPinsFile string
 	CatalogVersion         string
+	CatalogManifestsFile   string
+	CatalogPubKeyHex       string
 }
 
 func validateStartupConfig(cfg startupConfig) error {
@@ -96,10 +100,22 @@ func validateStartupConfig(cfg startupConfig) error {
 		if strings.TrimSpace(cfg.TokenizerSecret) == "" {
 			return errors.New("TOKENIZER_SECRET is required when DEV_MODE=0")
 		}
+		if strings.TrimSpace(cfg.TokenizerModelPinsFile) == "" {
+			return errors.New("TOKENIZER_MODEL_PINS_FILE is required when DEV_MODE=0")
+		}
+		if strings.TrimSpace(cfg.CatalogManifestsFile) == "" {
+			return errors.New("CATALOG_MANIFESTS_FILE is required when DEV_MODE=0")
+		}
+		if strings.TrimSpace(cfg.CatalogPubKeyHex) == "" {
+			return errors.New("CATALOG_PUBKEY_HEX is required when DEV_MODE=0")
+		}
+		if _, err := ws.ParseCatalogPublicKeyHex(cfg.CatalogPubKeyHex); err != nil {
+			return fmt.Errorf("CATALOG_PUBKEY_HEX invalid when DEV_MODE=0: %w", err)
+		}
 		pub := strings.TrimSpace(cfg.PublicOrigin)
 		pu, err := url.Parse(pub)
-		if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https") {
-			return fmt.Errorf("PUBLIC_ORIGIN must be a valid http/https URL when DEV_MODE=0, got %q", cfg.PublicOrigin)
+		if err != nil || pu.Host == "" || !strings.EqualFold(pu.Scheme, "https") {
+			return fmt.Errorf("PUBLIC_ORIGIN must be a valid https:// URL when DEV_MODE=0, got %q", cfg.PublicOrigin)
 		}
 	}
 	return nil
@@ -242,6 +258,9 @@ func main() {
 	redisAddr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
 	tokURL := strings.TrimSpace(os.Getenv("TOKENIZER_URL"))
 	catalogVersion := getenv("CATALOG_VERSION", defaultCatalogVersion)
+	tokPinsFile := strings.TrimSpace(os.Getenv("TOKENIZER_MODEL_PINS_FILE"))
+	catalogManifestsFile := strings.TrimSpace(os.Getenv("CATALOG_MANIFESTS_FILE"))
+	catalogPubKeyHex := strings.TrimSpace(os.Getenv("CATALOG_PUBKEY_HEX"))
 	if err := validateStartupConfig(startupConfig{
 		DevMode:                devMode,
 		DevPassthroughMessages: devPassthrough,
@@ -251,14 +270,17 @@ func main() {
 		RedisAddr:              redisAddr,
 		TokenizerURL:           tokURL,
 		TokenizerSecret:        tokSecret,
+		TokenizerModelPinsFile: tokPinsFile,
 		CatalogVersion:         catalogVersion,
+		CatalogManifestsFile:   catalogManifestsFile,
+		CatalogPubKeyHex:       catalogPubKeyHex,
 	}); err != nil {
 		fatal("invalid startup configuration: %v", err)
 	}
 
 	var st store.Store
 	if redisAddr != "" {
-		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
+		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, redisenv.RequireReplicaFromEnv(), nil)
 		if err != nil {
 			log.Fatalf("redis store init: %v", err)
 		}
@@ -303,17 +325,17 @@ func main() {
 		wal = wallet.NewMockWallet(netName)
 	}
 
-	tok, pinnedModels, err := configureTokenizer(
+	tok, tokPins, err := configureTokenizer(
 		tokURL,
 		tokSecret,
 		catalogVersion,
-		os.Getenv("TOKENIZER_MODEL_PINS_FILE"),
+		tokPinsFile,
 	)
 	if err != nil {
 		fatal("tokenizer init: %v", err)
 	}
 	if tokURL != "" {
-		log.Printf("using trusted tokenizer helper (%s, pinned_models=%d)", strings.NewReplacer("\r", "", "\n", "").Replace(tokURL), pinnedModels) // #nosec G706 -- operator startup env config sanitized
+		log.Printf("using trusted tokenizer helper (%s, pinned_models=%d)", strings.NewReplacer("\r", "", "\n", "").Replace(tokURL), len(tokPins)) // #nosec G706 -- operator startup env config sanitized
 	} else {
 		log.Printf("using SimpleEstimator tokenizer (unverified, non-billable)")
 	}
@@ -332,18 +354,28 @@ func main() {
 	hub := ws.NewHub(st, authCfg, catalog, bus)
 	hub.SetCatalogVersion(catalogVersion)
 	catalogManifests, err := configureCatalogManifests(
-		os.Getenv("CATALOG_MANIFESTS_FILE"),
-		os.Getenv("CATALOG_PUBKEY_HEX"),
+		catalogManifestsFile,
+		catalogPubKeyHex,
 		catalogVersion,
 	)
 	if err != nil {
 		fatal("catalog manifests init: %v", err)
+	}
+	if !devMode && len(catalogManifests) == 0 {
+		fatal("CATALOG_MANIFESTS_FILE must contain at least one signed manifest when DEV_MODE=0")
 	}
 	if len(catalogManifests) > 0 {
 		if err := hub.SetCatalogManifests(catalogManifests); err != nil {
 			fatal("catalog manifests apply: %v", err)
 		}
 		log.Printf("loaded signed catalog manifests (%s): %d", strings.NewReplacer("\r", "", "\n", "").Replace(catalogVersion), len(catalogManifests)) // #nosec G706 -- operator startup env config sanitized
+	}
+	mergedPins := mergeModelPins(tokPins, catalogManifests)
+	if !devMode && len(mergedPins) == 0 {
+		fatal("at least one pinned model hash is required when DEV_MODE=0")
+	}
+	if len(mergedPins) > 0 {
+		hub.SetModelPins(mergedPins)
 	}
 	srv := httpapi.NewServer(st, authCfg, tok, wal, hub, catalog, devMode, staticDir)
 	benchTracker := antifraud.NewBenchmarkTracker(st, bus)
@@ -485,25 +517,44 @@ func main() {
 	_ = httpSrv.Shutdown(ctx)
 }
 
-func configureTokenizer(tokURL, tokSecret, catalogVersion, pinsPath string) (tokenizer.Tokenizer, int, error) {
+func mergeModelPins(tokPins map[string]tokenizer.ModelPin, manifests []contracts.CatalogManifest) map[string]tokenizer.ModelPin {
+	out := make(map[string]tokenizer.ModelPin, len(tokPins)+len(manifests))
+	for k, v := range tokPins {
+		out[k] = v
+	}
+	for _, m := range manifests {
+		if m.Model.ID == "" {
+			continue
+		}
+		if _, exists := out[m.Model.ID]; !exists {
+			out[m.Model.ID] = tokenizer.ModelPin{
+				TokenizerSHA256: string(m.TokenizerSHA256),
+				TemplateSHA256:  string(m.TemplateSHA256),
+			}
+		}
+	}
+	return out
+}
+
+func configureTokenizer(tokURL, tokSecret, catalogVersion, pinsPath string) (tokenizer.Tokenizer, map[string]tokenizer.ModelPin, error) {
 	if pinsPath != "" && tokURL == "" {
-		return nil, 0, fmt.Errorf("TOKENIZER_MODEL_PINS_FILE requires TOKENIZER_URL (SimpleEstimator cannot verify model pins)")
+		return nil, nil, fmt.Errorf("TOKENIZER_MODEL_PINS_FILE requires TOKENIZER_URL (SimpleEstimator cannot verify model pins)")
 	}
 	if tokURL == "" {
-		return tokenizer.SimpleEstimator{}, 0, nil
+		return tokenizer.SimpleEstimator{}, nil, nil
 	}
 	hc := tokenizer.NewHelperClient(tokURL, tokSecret, catalogVersion)
 	if pinsPath == "" {
-		return hc, 0, nil
+		return hc, nil, nil
 	}
 	pins, err := tokenizer.LoadModelPinsFile(pinsPath)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, err
 	}
 	if _, err := hc.WithModelPins(pins); err != nil {
-		return nil, 0, err
+		return nil, nil, err
 	}
-	return hc, len(pins), nil
+	return hc, pins, nil
 }
 
 func configureCatalogManifests(manifestsPath, pubKeyHex, catalogVersion string) ([]contracts.CatalogManifest, error) {

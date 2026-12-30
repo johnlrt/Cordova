@@ -3,7 +3,8 @@
 
 <div class="card">
 	<h2>Common HTTP &amp; API Errors</h2>
-	<div class="table-wrap">
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="table-wrap" role="region" aria-label="Common HTTP and API errors table" tabindex="0">
 		<table>
 			<thead>
 				<tr>
@@ -57,7 +58,7 @@
 	<h2>WebSocket, Proxy &amp; Payout Issues</h2>
 	<ul>
 		<li><strong>Dashboard live indicator shows reconnecting/polling:</strong> Ensure WebSocket upgrades to <code>/api/live</code> are permitted by your corporate firewall; 30-second REST polling keeps account data fresh automatically.</li>
-		<li><strong>Node proxy DNS failure:</strong> Ensure your proxy supports remote DNS resolution (`socks5h://host:port`). Plain `socks5://` is blocked to avoid DNS leaks.</li>
+		<li><strong>Node proxy DNS failure:</strong> Ensure your proxy supports remote DNS resolution (<code>socks5h://host:port</code>). Plain <code>socks5://</code> is blocked to avoid DNS leaks.</li>
 		<li><strong>Payout status is "Under reconciliation":</strong> The isolated payment writer is verifying wallet RPC broadcast state before advancing to <code>broadcast</code> or safely failing. Do not attempt duplicate configuration changes while a batch settles.</li>
 	</ul>
 </div>

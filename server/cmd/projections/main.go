@@ -11,10 +11,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/johnlrt/deliciouscow/server/cmd/internal/redisenv"
 	"github.com/johnlrt/deliciouscow/server/internal/auth"
 	"github.com/johnlrt/deliciouscow/server/internal/events"
 	"github.com/johnlrt/deliciouscow/server/internal/projections"
 	"github.com/johnlrt/deliciouscow/server/internal/store"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func main() {
@@ -29,7 +31,7 @@ func main() {
 	}
 	var st store.Store
 	if redisAddr != "" {
-		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, os.Getenv("REDIS_REQUIRE_REPLICA") == "1", nil)
+		rs, err := store.NewRedisStore(redisAddr, redisPassword, 0, redisenv.RequireReplicaFromEnv(), nil)
 		if err != nil {
 			log.Fatalf("redis init: %v", err)
 		}
@@ -87,31 +89,44 @@ func main() {
 					return
 				}
 				defer cons.Close()
+				var errBackoff time.Duration
 				for {
 					if ctx.Err() != nil {
 						return
 					}
-					recs, err := cons.Poll(ctx)
+					batches, err := cons.PollPartitions(ctx)
 					if err != nil {
 						if ctx.Err() != nil {
 							return
 						}
 						log.Printf("projections poll error (%s): %v", topic, err)
 						cons.AllowRebalance()
-						time.Sleep(500 * time.Millisecond)
+						errBackoff = events.NextBackoff(errBackoff)
+						if !events.SleepContext(ctx, errBackoff) {
+							return
+						}
 						continue
 					}
-					for _, rec := range recs {
-						if _, hErr := proj.HandleRawEvent(ctx, rec.Topic, rec.Partition, rec.Offset, rec.Value); hErr != nil {
-							log.Printf("projections handle error (%s[%d]@%d): %v", topic, rec.Partition, rec.Offset, hErr) // #nosec G706 -- static topic loop variable and numeric offset
-							cons.SeekToRecord(rec)
-							break
-						}
-						if cErr := cons.Commit(ctx, rec); cErr != nil {
-							log.Printf("projections commit error (%s): %v", topic, cErr)
-						}
-					}
+					batchErr := events.ProcessPartitionBatches(ctx, batches,
+						func(ctx context.Context, rec *kgo.Record) error {
+							_, hErr := proj.HandleRawEvent(ctx, rec.Topic, rec.Partition, rec.Offset, rec.Value)
+							if hErr != nil {
+								log.Printf("projections handle error (%s[%d]@%d): %v", topic, rec.Partition, rec.Offset, hErr) // #nosec G706 -- static topic loop variable and numeric offset
+							}
+							return hErr
+						},
+						cons.SeekToRecord,
+						cons.Commit,
+					)
 					cons.AllowRebalance()
+					if batchErr != nil {
+						errBackoff = events.NextBackoff(errBackoff)
+						if !events.SleepContext(ctx, errBackoff) {
+							return
+						}
+					} else {
+						errBackoff = 0
+					}
 				}
 			}()
 		}

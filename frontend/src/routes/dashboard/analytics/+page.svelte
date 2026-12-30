@@ -15,6 +15,7 @@
 	let models = $state<Model[]>([]);
 	let inspectedRequest = $state<UsageRow | null>(null);
 	let modelFilter = $state('');
+	let appliedModelFilter = $state<string | undefined>(undefined);
 	let bucket = $state<'day' | 'hour'>('day');
 	let daysBack = $state(7);
 	let loading = $state(true);
@@ -28,13 +29,14 @@
 			const [a, u, m] = await Promise.all([
 				api.getAnalytics({ bucket, model_id, from, to }, signal),
 				api.listUsage({ model_id }, signal),
-				api.listModels(signal).catch(() => ({ object: 'list' as const, data: [] as Model[] }))
+				api.listModels(signal).catch(() => null)
 			]);
 			if (signal?.aborted || gen !== sessionStore.generation) return;
 			analytics = a;
 			usage = u.data;
 			usageNextCursor = u.next_cursor;
-			if (m.data.length > 0) models = m.data;
+			appliedModelFilter = model_id;
+			if (m !== null) models = m.data;
 			err = '';
 		} catch (x: unknown) {
 			if (!signal?.aborted && gen === sessionStore.generation) {
@@ -51,7 +53,7 @@
 		if (!usageNextCursor || loadingMoreUsage) return;
 		const gen = sessionStore.generation;
 		const cursor = usageNextCursor;
-		const model_id = modelFilter.trim() || undefined;
+		const model_id = appliedModelFilter;
 		loadingMoreUsage = true;
 		err = '';
 		try {
@@ -169,22 +171,26 @@
 				preserveAspectRatio="none"
 				aria-hidden="true"
 			>
+				<line class="chart-grid-line" x1="0" y1="25" x2="100" y2="25" vector-effect="non-scaling-stroke" />
+				<line class="chart-grid-line" x1="0" y1="50" x2="100" y2="50" vector-effect="non-scaling-stroke" />
+				<line class="chart-grid-line" x1="0" y1="75" x2="100" y2="75" vector-effect="non-scaling-stroke" />
+				<line class="chart-grid-line" x1="0" y1="99.5" x2="100" y2="99.5" vector-effect="non-scaling-stroke" />
 				{#each analytics.buckets as b, i (b.start)}
-					{@const h = Math.max(2, (b.requests / maxReqs) * 100)}
+					{@const h = Math.max(2, (b.requests / maxReqs) * 94)}
 					<rect
-						class="bar-rect"
+						class={b.requests === maxReqs && b.requests > 0 ? 'bar-rect bar-rect-peak' : 'bar-rect'}
 						x={i * step}
 						y={100 - h}
 						width={barW}
 						height={h}
-						rx="0.5"
 					>
 						<title>{b.start}: {b.requests} req</title>
 					</rect>
 				{/each}
 			</svg>
 		{/if}
-		<div class="table-wrap">
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="table-wrap" role="region" aria-label="Request volume and latency table" tabindex="0">
 			<table aria-label="Hourly request volume and latency in UTC">
 				<thead>
 					<tr>
@@ -221,7 +227,8 @@
 
 <div class="card">
 	<h2>Recent Requests</h2>
-	<div class="table-wrap">
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="table-wrap" role="region" aria-label="Recent requests table" tabindex="0">
 		<table>
 			<thead>
 				<tr>

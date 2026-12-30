@@ -35,31 +35,47 @@ describe('API error taxonomy and safe routing', () => {
 		expect(err.retryAfterSeconds).toBe(5);
 	});
 
-	it('validates devDeposit response shape strictly', () => {
-		expect(
-			assertDevDepositResponse({
-				deposit_id: 'dep-1',
-				txid: 'abc123',
-				available_piconero: '100000000000'
-			})
-		).toEqual({
-			deposit_id: 'dep-1',
-			txid: 'abc123',
+	it('validates devDeposit response shape strictly using contract validators', () => {
+		const valid = {
+			deposit_id: '11111111-1111-4111-8111-111111111111',
+			txid: 'a'.repeat(64),
 			available_piconero: '100000000000'
-		});
+		};
+		expect(assertDevDepositResponse(valid)).toEqual(valid);
 		expect(() => assertDevDepositResponse(null)).toThrow();
 		expect(() =>
 			assertDevDepositResponse({
-				deposit_id: 'dep-1',
-				txid: 'abc123',
+				...valid,
+				deposit_id: 'dep-1'
+			})
+		).toThrow();
+		expect(() =>
+			assertDevDepositResponse({
+				...valid,
+				txid: 'abc123'
+			})
+		).toThrow();
+		expect(() =>
+			assertDevDepositResponse({
+				...valid,
 				available_piconero: '-5'
 			})
 		).toThrow();
 		expect(() =>
 			assertDevDepositResponse({
-				deposit_id: 'dep-1',
-				txid: 'abc123',
-				available_piconero: '10',
+				...valid,
+				available_piconero: '010'
+			})
+		).toThrow();
+		expect(() =>
+			assertDevDepositResponse({
+				...valid,
+				available_piconero: '9000000000000000001'
+			})
+		).toThrow();
+		expect(() =>
+			assertDevDepositResponse({
+				...valid,
 				extra: true
 			})
 		).toThrow();

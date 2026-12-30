@@ -880,6 +880,13 @@ func TestQueuedPayoutNotStrandedOnLowLiquidityAndResumes(t *testing.T) {
 			CreatedAt:      now.Add(-5 * time.Minute),
 			UpdatedAt:      now.Add(-5 * time.Minute),
 		})
+		tx.Tombstones["payout:queued-prior-1:reserve"] = &store.OperationTombstone{
+			OperationID: "payout:queued-prior-1:reserve",
+			Kind:        "payout_reserve",
+			Success:     true,
+			Amount:      50_000_000_000,
+			CreatedAt:   now.Add(-5 * time.Minute),
+		}
 		return nil
 	})
 

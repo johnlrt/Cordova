@@ -36,15 +36,15 @@
 		try {
 			const [keyRes, modelRes] = await Promise.all([
 				api.listKeys(signal),
-				api.listModels(signal).catch(() => ({ object: 'list' as const, data: [] as Model[] }))
+				api.listModels(signal).catch(() => null)
 			]);
 			if (signal?.aborted || gen !== sessionStore.generation) return;
 			keys = keyRes.data;
-			if (modelRes.data.length > 0) {
+			if (modelRes !== null) {
 				models = modelRes.data;
-				const nextSelected = { ...selectedModels };
+				const nextSelected: Record<string, boolean> = {};
 				for (const m of models) {
-					if (!(m.id in nextSelected)) nextSelected[m.id] = true;
+					nextSelected[m.id] = m.id in selectedModels ? selectedModels[m.id] : true;
 				}
 				selectedModels = nextSelected;
 			}
@@ -204,7 +204,8 @@
 
 <div class="card">
 	<h2>Active Keys</h2>
-	<div class="table-wrap">
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="table-wrap" role="region" aria-label="Active API keys table" tabindex="0">
 		<table>
 			<thead>
 				<tr>

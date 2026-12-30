@@ -61,6 +61,7 @@ fn sample_request() -> InferenceRequest {
         temperature: 0.7,
         top_p: 1.0,
         stop: vec![],
+        seed: None,
     }
 }
 

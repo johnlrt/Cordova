@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -814,5 +815,235 @@ func TestCatalogSnapshotEmitsSignedCatalogManifest(t *testing.T) {
 	wrongPub := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
 	if _, err := LoadCatalogManifestsFile(singlePath, catalogVer, wrongPub); err == nil {
 		t.Fatal("expected wrong pubkey verification error")
+	}
+}
+
+func TestModelReadyArtifactCheckAndHeartbeatStateBypasses(t *testing.T) {
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := tokenizer.DefaultCatalog()
+	modelID := cat[0].ID
+	now := st.Now().UTC()
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts["o1"] = &store.Account{ID: "o1", Username: "o1", CreatedAt: now}
+		tx.Nodes["n-1"] = &store.NodeRecord{
+			ID: "n-1", OwnerAccountID: "o1", Status: "online", CreatedAt: now,
+			LastSeenAt: &now, LastBenchmarkAt: &now,
+			Models: []types.NodeModel{{ModelID: modelID, State: "on_disk", MaxSlots: 1}},
+		}
+		return nil
+	})
+	hub := NewHub(st, authCfg, cat)
+	artHash := strings.Repeat("a", 64)
+	tokHash := strings.Repeat("b", 64)
+	tplHash := strings.Repeat("c", 64)
+	catVer := "11111111-1111-4111-8111-000000000001"
+	hub.SetCatalogVersion(catVer)
+	hub.SetModelPins(map[string]tokenizer.ModelPin{
+		modelID: {TokenizerSHA256: tokHash, TemplateSHA256: tplHash},
+	})
+	if err := hub.SetCatalogManifests([]contracts.CatalogManifest{{
+		Model: contracts.ModelDefinition{
+			ID:                           modelID,
+			Object:                       "model",
+			Created:                      now.Unix(),
+			OwnedBy:                      "cordova",
+			ContextTokens:                4096,
+			MaxOutputTokens:              1024,
+			InputRatePiconeroPerMillion:  contracts.Money("1000"),
+			OutputRatePiconeroPerMillion: contracts.Money("2000"),
+			OwnerShareBps:                8000,
+			PriceVersion:                 "22222222-2222-4222-8222-222222222222",
+		},
+		ArtifactURL:        "https://example.invalid/model.gguf",
+		ArtifactSHA256:     contracts.Hash(artHash),
+		ArtifactSizeBytes:  1024,
+		TokenizerSHA256:    contracts.Hash(tokHash),
+		TemplateSHA256:     contracts.Hash(tplHash),
+		LlamaCommit:        strings.Repeat("1", 40),
+		MinMemoryBytes:     1024,
+		MemoryPerSlotBytes: 512,
+		LicenseSPDX:        "Apache-2.0",
+		Version:            catVer,
+		Signature:          base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)),
+	}}); err != nil {
+		t.Fatalf("SetCatalogManifests: %v", err)
+	}
+
+	// 1. validateModelReady must reject mismatched ArtifactSHA256 against catalogManifests.
+	if hub.validateModelReady(&ModelReadyResp{
+		ModelID:         modelID,
+		ArtifactSHA256:  strings.Repeat("f", 64),
+		TokenizerSHA256: tokHash,
+		TemplateSHA256:  tplHash,
+	}) {
+		t.Fatal("expected validateModelReady to reject mismatched artifact_sha256")
+	}
+
+	// 2. Heartbeat cannot transition model to "loaded" without model.ready and drops invalid state enum.
+	nc := &nodeConn{nodeID: "n-1", ownerID: "o1", sessionID: uuid.NewString(), closed: make(chan struct{})}
+	hub.nodesMu.Lock()
+	hub.nodes["n-1"] = nc
+	hub.nodesMu.Unlock()
+	sanitized := hub.sanitizeHeartbeatModelsForSession(nc, nil, []types.NodeModel{
+		{ModelID: modelID, State: "loaded"},
+	})
+	if len(sanitized) != 1 || sanitized[0].State != "on_disk" {
+		t.Fatalf("expected unverified heartbeat loaded downgraded to on_disk, got %+v", sanitized)
+	}
+	badEnum := hub.sanitizeHeartbeatModelsForSession(nc, nil, []types.NodeModel{
+		{ModelID: modelID, State: "bogus_state"},
+	})
+	if len(badEnum) != 0 {
+		t.Fatalf("expected invalid heartbeat state enum dropped, got %+v", badEnum)
+	}
+
+	// 3. model.state cannot transition to "loaded" without model.ready in current session.
+	pState, _ := json.Marshal(map[string]any{
+		"model_id": modelID, "state": "loaded", "artifact_sha256": nil, "active_slots": 0, "max_slots": 1, "reason_code": nil,
+	})
+	hub.handleControlMessage(nc, &Envelope{V: 1, Type: "model.state", Payload: pState})
+	_ = st.WithReadLock(func(tx *store.Tx) error {
+		if tx.Nodes["n-1"].Models[0].State != "on_disk" {
+			t.Fatalf("expected unverified model.state loaded rejected, got %q", tx.Nodes["n-1"].Models[0].State)
+		}
+		return nil
+	})
+	if hub.IsModelVerifiedInSession("n-1", nc.sessionID, modelID) {
+		t.Fatal("model must not be marked verified before model.ready")
+	}
+
+	// 4. Valid model.ready marks model verified in session and enables loaded in heartbeat.
+	pReady, _ := json.Marshal(ModelReadyResp{
+		ModelID:               modelID,
+		CommandID:             "cmd-1",
+		ArtifactSHA256:        artHash,
+		TokenizerSHA256:       tokHash,
+		TemplateSHA256:        tplHash,
+		MaxSlots:              1,
+		VerifiedCapacityBytes: 1024,
+	})
+	hub.handleControlMessage(nc, &Envelope{V: 1, Type: "model.ready", Payload: pReady})
+	if !hub.IsModelVerifiedInSession("n-1", nc.sessionID, modelID) {
+		t.Fatal("expected model verified after valid model.ready")
+	}
+	sanitized = hub.sanitizeHeartbeatModelsForSession(nc, nil, []types.NodeModel{
+		{ModelID: modelID, State: "loaded"},
+	})
+	if len(sanitized) != 1 || sanitized[0].State != "loaded" {
+		t.Fatalf("expected verified heartbeat to keep loaded, got %+v", sanitized)
+	}
+}
+
+func TestLiveWSConnCapNonBlockingNotifyAndBogusLastEventID(t *testing.T) {
+	st, err := store.NewMemoryStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCfg, err := auth.NewConfig("test-pepper-0123456789abcdef0123456789", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(st, authCfg, tokenizer.DefaultCatalog())
+	now := st.Now().UTC()
+	accID := "acc-live-cap"
+	sesID := "ses-live-cap"
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.Accounts[accID] = &store.Account{ID: accID, Username: "livecap", CreatedAt: now}
+		tx.Sessions[auth.SHA256Hex("tok")] = &store.Session{
+			ID: sesID, AccountID: accID, TokenHash: auth.SHA256Hex("tok"),
+			CreatedAt: now, LastSeen: now, ExpiresAt: now.Add(time.Hour), AbsExpiry: now.Add(24 * time.Hour),
+		}
+		return nil
+	})
+
+	// 1. Non-blocking NotifyAccount: full notifyCh drops without blocking.
+	fullClient := &liveClient{
+		accountID: accID,
+		sessionID: sesID,
+		topics:    map[string]bool{"nodes": true},
+		notifyCh:  make(chan liveEventWire, 2),
+		done:      make(chan struct{}),
+	}
+	fullClient.enqueueEvent(liveEventWire{EventID: "1", Topic: "nodes"})
+	fullClient.enqueueEvent(liveEventWire{EventID: "2", Topic: "nodes"})
+	fullClient.enqueueEvent(liveEventWire{EventID: "3", Topic: "nodes"}) // must drop, not block
+	if len(fullClient.notifyCh) != 2 {
+		t.Fatalf("expected bounded notifyCh len=2, got %d", len(fullClient.notifyCh))
+	}
+
+	// 2. Per-account connection cap (MaxLiveConnsPerAccount) rejects new sockets with 429.
+	hub.liveMu.Lock()
+	hub.liveClients[accID] = make(map[*liveClient]struct{})
+	for i := 0; i < MaxLiveConnsPerAccount; i++ {
+		hub.liveClients[accID][&liveClient{accountID: accID}] = struct{}{}
+	}
+	hub.liveMu.Unlock()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/live", nil)
+	hub.ServeLiveWSWithSession(rec, req, sesID, accID, "127.0.0.1")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 at per-account /api/live cap, got %d", rec.Code)
+	}
+
+	// Reset liveClients and verify bogus last_event_id emits live.resync.
+	hub.liveMu.Lock()
+	delete(hub.liveClients, accID)
+	hub.liveMu.Unlock()
+
+	rawTicket := "ticket-bogus-cursor"
+	_ = st.WithLock(func(tx *store.Tx) error {
+		tx.LiveTickets[auth.SHA256Hex(rawTicket)] = &store.LiveTicket{
+			TokenHash: auth.SHA256Hex(rawTicket),
+			SessionID: sesID,
+			AccountID: accID,
+			ExpiresAt: now.Add(time.Minute),
+		}
+		return nil
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.ServeLiveWSWithSession(w, r, sesID, accID, r.Host)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/live"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{ts.URL}},
+	})
+	if err != nil {
+		t.Fatalf("dial live ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	authPayload, _ := json.Marshal(map[string]any{"ticket": rawTicket})
+	authBytes, _ := json.Marshal(Envelope{V: 1, Type: "live.auth", MessageID: uuid.NewString(), Seq: 1, SentAt: now.Format(time.RFC3339), Payload: authPayload})
+	if err := conn.Write(ctx, websocket.MessageText, authBytes); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = conn.Read(ctx) // live.ready
+	if err != nil {
+		t.Fatal(err)
+	}
+	subPayload, _ := json.Marshal(map[string]any{"topics": []string{"nodes"}, "last_event_id": "nonexistent-cursor-id"})
+	subBytes, _ := json.Marshal(Envelope{V: 1, Type: "live.subscribe", MessageID: uuid.NewString(), SessionID: &sesID, Seq: 2, SentAt: now.Format(time.RFC3339), Payload: subPayload})
+	if err := conn.Write(ctx, websocket.MessageText, subBytes); err != nil {
+		t.Fatal(err)
+	}
+	_, rawResync, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resyncEnv Envelope
+	if err := json.Unmarshal(rawResync, &resyncEnv); err != nil || resyncEnv.Type != "live.resync" {
+		t.Fatalf("expected live.resync for bogus last_event_id, got %s", string(rawResync))
 	}
 }

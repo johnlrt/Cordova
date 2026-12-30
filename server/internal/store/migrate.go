@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +16,38 @@ import (
 var (
 	ErrSchemaMissing  = errors.New("redis schema_version missing; run cordova-migrate")
 	ErrSchemaMismatch = errors.New("redis schema_version mismatch")
+	ErrMigrationLock  = errors.New("redis migration lock is already held")
 )
+
+var releaseMigrationLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+const migrationLockTTL = 60 * time.Second
+
+func (r *RedisStore) acquireMigrationLock(ctx context.Context) (func(), error) {
+	var tokBytes [16]byte
+	if _, err := rand.Read(tokBytes[:]); err != nil {
+		return nil, err
+	}
+	tok := hex.EncodeToString(tokBytes[:])
+	lockKey := r.k("migrate:lock")
+	ok, err := r.client.SetNX(ctx, lockKey, tok, migrationLockTTL).Result()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrMigrationLock
+	}
+	return func() {
+		relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = releaseMigrationLockScript.Run(relCtx, r.client, []string{lockKey}, tok).Err()
+	}, nil
+}
 
 func (r *RedisStore) EnsureSchemaVersion(ctx context.Context, expected int) error {
 	val, err := r.client.Get(ctx, r.k("schema_version")).Result()
@@ -46,6 +79,19 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 		return false, err
 	}
 
+	releaseLock, err := r.acquireMigrationLock(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer releaseLock()
+
+	// Re-check schema version under distributed lock so concurrent migrators are idempotent.
+	if err := r.EnsureSchemaVersion(ctx, SchemaVersion); err == nil {
+		return false, nil
+	} else if !errors.Is(err, ErrSchemaMissing) {
+		return false, err
+	}
+
 	rawLegacy, err := r.client.Get(ctx, legacyKey).Bytes()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return false, err
@@ -61,11 +107,39 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 		}
 		(&MemoryStore{}).ensureMaps(&legacyTx)
 
+		// Pre-check existing stream / list lengths so retries after partial failure never duplicate rows.
+		existingLedgerLen, err := r.client.XLen(ctx, r.k("ledger")).Result()
+		if err != nil {
+			return false, err
+		}
+		acctLedgerLens := make(map[string]int64)
+		for _, row := range legacyTx.AccountLedger {
+			if _, checked := acctLedgerLens[row.AccountID]; checked {
+				continue
+			}
+			n, lErr := r.client.LLen(ctx, r.k("account-ledger:"+row.AccountID)).Result()
+			if lErr != nil {
+				return false, lErr
+			}
+			acctLedgerLens[row.AccountID] = n
+		}
+
 		emptySnap := captureSnapshot(newEmptyTx())
 		targetSnap := captureSnapshot(&legacyTx)
 
 		if _, err := conn.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 			r.diffPersistTx(ctx, pipe, emptySnap, &legacyTx, targetSnap)
+			// Migrate DailySpentPiconero counters to Redis spend:<account>:<date> and key-spend:<key>:<date>.
+			for accID, acc := range legacyTx.Accounts {
+				if acc != nil && acc.DailySpentPiconero > 0 && acc.DailySpentDate != "" {
+					pipe.SetNX(ctx, r.k("spend:"+accID+":"+acc.DailySpentDate), acc.DailySpentPiconero.String(), 0)
+				}
+			}
+			for keyID, k := range legacyTx.APIKeys {
+				if k != nil && k.DailySpentPiconero > 0 && k.DailySpentDate != "" {
+					pipe.SetNX(ctx, r.k("key-spend:"+keyID+":"+k.DailySpentDate), k.DailySpentPiconero.String(), 0)
+				}
+			}
 			if legacyTx.PlatformEquity > 0 || legacyTx.CashHot > 0 || legacyTx.CashCold > 0 || legacyTx.CashInTransit > 0 || legacyTx.NetworkFeeExpense > 0 || legacyTx.VerificationExpense > 0 || legacyTx.ChainLossExpense > 0 {
 				pipe.HSetNX(ctx, r.k("platform-balance"), "equity", legacyTx.PlatformEquity.String())
 				pipe.HSetNX(ctx, r.k("platform-balance"), "cash_hot", legacyTx.CashHot.String())
@@ -85,44 +159,49 @@ func (r *RedisStore) MigrateFromLegacy(ctx context.Context, legacyKey string) (b
 			// Preserve full legacy ledger, account ledger rows, operation tombstones, terminal markers, and wallet cursor (LOG-H5).
 			const genesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
 			lastHash := ""
-			for _, entry := range legacyTx.Ledger {
-				prev := entry.PreviousHash
-				if prev == "" {
-					prev = genesisHash
+			if existingLedgerLen == 0 {
+				for _, entry := range legacyTx.Ledger {
+					prev := entry.PreviousHash
+					if prev == "" {
+						prev = genesisHash
+					}
+					postingsJSON, mErr := json.Marshal(entry.Postings)
+					if mErr != nil {
+						return mErr
+					}
+					vals := map[string]any{
+						"ledger_id":  entry.LedgerID,
+						"op_id":      entry.OperationID,
+						"kind":       entry.Kind,
+						"postings":   string(postingsJSON),
+						"ref_id":     entry.ReferenceID,
+						"prev_hash":  prev,
+						"entry_hash": entry.EntryHash,
+						"ts":         entry.CreatedAt.UTC().Format(time.RFC3339Nano),
+					}
+					if entry.RequestID != nil {
+						vals["req_id"] = *entry.RequestID
+					}
+					if entry.AttemptID != nil {
+						vals["attempt_id"] = *entry.AttemptID
+					}
+					if entry.PriceVersion != nil && *entry.PriceVersion != "" {
+						vals["price_version"] = *entry.PriceVersion
+					}
+					pipe.XAdd(ctx, &redis.XAddArgs{
+						Stream: r.k("ledger"),
+						Values: vals,
+					})
+					lastHash = entry.EntryHash
 				}
-				postingsJSON, mErr := json.Marshal(entry.Postings)
-				if mErr != nil {
-					return mErr
-				}
-				vals := map[string]any{
-					"ledger_id":  entry.LedgerID,
-					"op_id":      entry.OperationID,
-					"kind":       entry.Kind,
-					"postings":   string(postingsJSON),
-					"ref_id":     entry.ReferenceID,
-					"prev_hash":  prev,
-					"entry_hash": entry.EntryHash,
-					"ts":         entry.CreatedAt.UTC().Format(time.RFC3339Nano),
-				}
-				if entry.RequestID != nil {
-					vals["req_id"] = *entry.RequestID
-				}
-				if entry.AttemptID != nil {
-					vals["attempt_id"] = *entry.AttemptID
-				}
-				if entry.PriceVersion != nil && *entry.PriceVersion != "" {
-					vals["price_version"] = *entry.PriceVersion
-				}
-				pipe.XAdd(ctx, &redis.XAddArgs{
-					Stream: r.k("ledger"),
-					Values: vals,
-				})
-				lastHash = entry.EntryHash
 			}
 			if lastHash != "" {
 				pipe.SetNX(ctx, r.k("ledger-head"), lastHash, 0)
 			}
 			for _, row := range legacyTx.AccountLedger {
+				if acctLedgerLens[row.AccountID] > 0 {
+					continue
+				}
 				rb, mErr := json.Marshal(row)
 				if mErr != nil {
 					return mErr

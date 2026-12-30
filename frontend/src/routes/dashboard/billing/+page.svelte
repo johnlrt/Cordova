@@ -207,7 +207,8 @@
 
 <div class="card">
 	<h2>Deposits</h2>
-	<div class="table-wrap">
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="table-wrap" role="region" aria-label="Deposits table" tabindex="0">
 		<table>
 			<thead>
 				<tr>
@@ -237,7 +238,8 @@
 
 <div class="card">
 	<h2>Ledger History</h2>
-	<div class="table-wrap">
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="table-wrap" role="region" aria-label="Ledger history table" tabindex="0">
 		<table>
 			<thead>
 				<tr>

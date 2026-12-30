@@ -40,7 +40,7 @@ func (b *recordingBus) Close() {}
 func serveMockNodeCompletions(t *testing.T, conn *websocket.Conn, sid *string, text string) {
 	t.Helper()
 	go func() {
-		var outSeq uint32 = 2
+		var outSeq uint32 = 3
 		for {
 			_, raw, err := conn.Read(context.Background())
 			if err != nil {

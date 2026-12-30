@@ -53,12 +53,16 @@ pub fn probe_hardware() -> Hardware {
     }
 }
 
-pub fn probe_total_ram_bytes() -> u64 {
+const DEFAULT_FALLBACK_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+fn detect_platform_ram_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
             if let Some(bytes) = parse_linux_meminfo_bytes(&meminfo) {
-                return bytes;
+                if bytes > 0 {
+                    return Some(bytes);
+                }
             }
         }
     }
@@ -67,7 +71,9 @@ pub fn probe_total_ram_bytes() -> u64 {
         if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
             if out.status.success() {
                 if let Ok(val) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                    return val;
+                    if val > 0 {
+                        return Some(val);
+                    }
                 }
             }
         }
@@ -85,13 +91,31 @@ pub fn probe_total_ram_bytes() -> u64 {
             if out.status.success() {
                 if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
                     if v > 0 {
-                        return v;
+                        return Some(v);
                     }
                 }
             }
         }
     }
-    8 * 1024 * 1024 * 1024
+    None
+}
+
+fn resolve_ram_bytes_or_default(detected: Option<u64>) -> u64 {
+    match detected {
+        Some(bytes) if bytes > 0 => bytes,
+        _ => {
+            eprintln!(
+                "warn: failed to detect total system RAM on {}; falling back to {} bytes (8 GiB)",
+                std::env::consts::OS,
+                DEFAULT_FALLBACK_RAM_BYTES
+            );
+            DEFAULT_FALLBACK_RAM_BYTES
+        }
+    }
+}
+
+pub fn probe_total_ram_bytes() -> u64 {
+    resolve_ram_bytes_or_default(detect_platform_ram_bytes())
 }
 
 pub fn parse_linux_meminfo_bytes(content: &str) -> Option<u64> {
@@ -274,5 +298,21 @@ NVIDIA GeForce RTX 4090, 24564, 15000
         );
 
         assert_eq!(parse_nvidia_smi_output("\n  \nbad,data\n"), None);
+    }
+
+    #[test]
+    fn test_resolve_ram_bytes_or_default_fallback() {
+        assert_eq!(
+            resolve_ram_bytes_or_default(Some(32 * 1024 * 1024 * 1024)),
+            32 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_ram_bytes_or_default(None),
+            DEFAULT_FALLBACK_RAM_BYTES
+        );
+        assert_eq!(
+            resolve_ram_bytes_or_default(Some(0)),
+            DEFAULT_FALLBACK_RAM_BYTES
+        );
     }
 }

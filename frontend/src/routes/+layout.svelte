@@ -9,10 +9,14 @@
 	let theme = $state<'auto' | 'dark' | 'light'>('auto');
 
 	onMount(() => {
-		const saved = localStorage.getItem('cordova-theme');
-		if (saved === 'dark' || saved === 'light') {
-			theme = saved;
-			document.documentElement.setAttribute('data-theme', saved);
+		try {
+			const saved = localStorage.getItem('cordova-theme');
+			if (saved === 'dark' || saved === 'light') {
+				theme = saved;
+				document.documentElement.setAttribute('data-theme', saved);
+			}
+		} catch {
+			// Ignore storage errors in restricted contexts
 		}
 		void sessionStore.refresh();
 	});
@@ -27,11 +31,19 @@
 	function cycleTheme() {
 		theme = theme === 'auto' ? 'light' : theme === 'light' ? 'dark' : 'auto';
 		if (theme === 'auto') {
-			localStorage.removeItem('cordova-theme');
 			document.documentElement.removeAttribute('data-theme');
+			try {
+				localStorage.removeItem('cordova-theme');
+			} catch {
+				// Ignore storage errors
+			}
 		} else {
-			localStorage.setItem('cordova-theme', theme);
 			document.documentElement.setAttribute('data-theme', theme);
+			try {
+				localStorage.setItem('cordova-theme', theme);
+			} catch {
+				// Ignore storage errors
+			}
 		}
 	}
 
@@ -54,7 +66,15 @@
 
 <header class="topbar">
 	<div class="topbar-left">
-		<a href="/" class="logo">◈ Cordova</a>
+		<a href="/" class="logo">
+			<svg class="logo-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z" />
+				<path d="M12 12L20 7.5" />
+				<path d="M12 12V21" />
+				<path d="M12 12L4 7.5" />
+			</svg>
+			<span>Cordova</span>
+		</a>
 		<nav class="public-nav" aria-label="Primary navigation">
 			{#if sessionStore.session}
 				<a href="/dashboard" class={page.url.pathname.startsWith('/dashboard') ? 'on' : ''}>Dashboard</a>

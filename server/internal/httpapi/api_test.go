@@ -223,7 +223,16 @@ func enrollAndConnectNode(t *testing.T, ts *httptest.Server, client *http.Client
 	if welcomeEnv.Type != "welcome" || welcomeEnv.SessionID == nil {
 		t.Fatalf("expected welcome, got %s", welcomeEnv.Type)
 	}
-	sendNodeWS(t, wsConn, 2, welcomeEnv.SessionID, nil, "heartbeat", map[string]any{
+	sendNodeWS(t, wsConn, 2, welcomeEnv.SessionID, nil, "model.ready", map[string]any{
+		"model_id":                testModelID,
+		"command_id":              "test-init-cmd",
+		"artifact_sha256":         strings.Repeat("a", 64),
+		"tokenizer_sha256":        strings.Repeat("b", 64),
+		"template_sha256":         strings.Repeat("c", 64),
+		"max_slots":               1,
+		"verified_capacity_bytes": 1024,
+	}, nil)
+	sendNodeWS(t, wsConn, 3, welcomeEnv.SessionID, nil, "heartbeat", map[string]any{
 		"active_leases": []string{},
 		"hardware":      sampleHardware(),
 		"models": []map[string]any{{
@@ -290,7 +299,7 @@ func TestEndToEndM1VerticalSlice(t *testing.T) {
 	_, wsConn, sid := enrollAndConnectNode(t, ts, client, reg.CSRFToken, "my-node", "a")
 
 	go func() {
-		var outSeq uint32 = 2
+		var outSeq uint32 = 3
 		for {
 			_, raw, err := wsConn.Read(context.Background())
 			if err != nil {
@@ -418,7 +427,7 @@ func TestNonBillableUsageZeroMonetaryPostings(t *testing.T) {
 	cancelAck := make(chan struct{}, 1)
 
 	go func() {
-		var seq uint32 = 2
+		var seq uint32 = 3
 		for {
 			_, raw, err := wsConn.Read(context.Background())
 			if err != nil {
@@ -743,7 +752,7 @@ func TestPerChunkOutputLimitEnforcedBeforeEmit(t *testing.T) {
 
 	cancelAck := make(chan struct{}, 1)
 	go func() {
-		var seq uint32 = 2
+		var seq uint32 = 3
 		for {
 			_, raw, err := wsConn.Read(context.Background())
 			if err != nil {
@@ -878,7 +887,7 @@ func TestOutputLimitRefundReserveBeforeRouteAndExcludeOwners(t *testing.T) {
 		}
 	}()
 	go func() {
-		var seq uint32 = 2
+		var seq uint32 = 3
 		for {
 			_, raw, rErr := ws1.Read(context.Background())
 			if rErr != nil {
@@ -1111,7 +1120,7 @@ func TestXRequestIDReplayDoesNotBypassBilling(t *testing.T) {
 	var dispatchCount int
 	var dispatchMu sync.Mutex
 	go func() {
-		var seq uint32 = 2
+		var seq uint32 = 3
 		for {
 			_, raw, err := wsConn.Read(context.Background())
 			if err != nil {
@@ -1569,7 +1578,7 @@ func TestReloginRevokesPriorSessionPrunesMapsAndEnforcesMaxConnAge(t *testing.T)
 		}
 	}()
 	// Send periodic heartbeats until server closes the connection due to MaxConnAge.
-	var seq uint32 = 2
+	var seq uint32 = 3
 	for i := 0; i < 6; i++ {
 		time.Sleep(50 * time.Millisecond)
 		seq++
@@ -1770,7 +1779,7 @@ func TestMidnightSpendDayAndIdempotency503ReleaseAndSSEFlush(t *testing.T) {
 	_, nodeConn, sid := enrollAndConnectNode(t, ts2, ownerClient, ownerReg.CSRFToken, "idem-node", "a")
 	defer nodeConn.Close(websocket.StatusNormalClosure, "")
 	go func() {
-		var seq uint32 = 2
+		var seq uint32 = 3
 		for {
 			_, raw, rErr := nodeConn.Read(context.Background())
 			if rErr != nil {
@@ -2053,7 +2062,7 @@ func TestExecRefundFailureRetainsActiveRequestAndRecovers(t *testing.T) {
 	_, nodeConn, sid := enrollAndConnectNode(t, ts, ownerClient, ownerReg.CSRFToken, "refund-fail-node", "b")
 	defer nodeConn.Close(websocket.StatusNormalClosure, "")
 	go func() {
-		var seq uint32 = 2
+		var seq uint32 = 3
 		for {
 			_, raw, rErr := nodeConn.Read(context.Background())
 			if rErr != nil {
@@ -2246,7 +2255,7 @@ func TestAuthOracleProxyTrustScopesAndNonStreamCancelRefund(t *testing.T) {
 
 	gotDelta := make(chan struct{})
 	go func() {
-		var seq uint32 = 2
+		var seq uint32 = 3
 		for {
 			_, raw, rErr := nodeConn.Read(context.Background())
 			if rErr != nil {
@@ -2367,5 +2376,229 @@ func TestP2SignedCursorsUsageDateRangeAndLazyBillingAddress(t *testing.T) {
 	respF.Body.Close()
 	if len(pageFiltered.Data) != 1 || pageFiltered.Data[0].RequestID != r2 {
 		t.Fatalf("expected 1 filtered usage row %s, got %+v", r2, pageFiltered.Data)
+	}
+}
+
+func TestAuthOriginAndContentTypeValidation(t *testing.T) {
+	ts, _ := setupTestServer(t)
+	cli := &http.Client{}
+
+	endpoints := []string{
+		"/api/auth/register",
+		"/api/auth/login",
+		"/api/auth/recover",
+	}
+	for _, ep := range endpoints {
+		// Cross-origin Origin must return 403.
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+ep, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://evil.example.invalid")
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s cross-origin: expected 403, got %d", ep, resp.StatusCode)
+		}
+
+		// text/plain Content-Type must return 415.
+		req2, _ := http.NewRequest(http.MethodPost, ts.URL+ep, strings.NewReader(`{}`))
+		req2.Header.Set("Content-Type", "text/plain")
+		req2.Header.Set("Origin", ts.URL)
+		resp2, err := cli.Do(req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp2.Body.Close()
+		if resp2.StatusCode != http.StatusUnsupportedMediaType {
+			t.Fatalf("%s text/plain: expected 415, got %d", ep, resp2.StatusCode)
+		}
+	}
+}
+
+type countingTestTokenizer struct {
+	countOutputCalls atomic.Int32
+	failOutput       atomic.Bool
+}
+
+func (c *countingTestTokenizer) PrepareInput(modelID string, messages []tokenizer.ChatMessage) (tokenizer.PrepareResult, error) {
+	n, ids, err := (tokenizer.SimpleEstimator{}).CountInput(modelID, messages)
+	return tokenizer.PrepareResult{InputTokens: n, InputTokenIDs: ids, Verified: true}, err
+}
+
+func (c *countingTestTokenizer) CountInput(modelID string, messages []tokenizer.ChatMessage) (int, []int, error) {
+	return (tokenizer.SimpleEstimator{}).CountInput(modelID, messages)
+}
+
+func (c *countingTestTokenizer) CountOutput(modelID string, text string) (int, error) {
+	c.countOutputCalls.Add(1)
+	if c.failOutput.Load() {
+		return 0, errors.New("tokenizer down")
+	}
+	return (tokenizer.SimpleEstimator{}).CountOutput(modelID, text)
+}
+
+func TestStreamingCountOutputCalledOnceAndNoFreeRefundOnTokFailure(t *testing.T) {
+	ts, srv := setupTestServer(t)
+	tok := &countingTestTokenizer{}
+	srv.Tok = tok
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	reg, _, keySecret := registerAndKey(t, ts, client, "streamtok1", "1000000000")
+	_, wsConn, sid := enrollAndConnectNode(t, ts, client, reg.CSRFToken, "tok-node", "d")
+
+	go func() {
+		var seq uint32 = 3
+		for {
+			_, raw, err := wsConn.Read(context.Background())
+			if err != nil {
+				return
+			}
+			var msg ws.Envelope
+			if json.Unmarshal(raw, &msg) != nil || msg.Type != "inference.start" {
+				continue
+			}
+			var p struct {
+				AttemptID string `json:"attempt_id"`
+				LeaseID   string `json:"lease_id"`
+			}
+			_ = json.Unmarshal(msg.Payload, &p)
+			seq++
+			sendNodeWS(t, wsConn, seq, sid, msg.RequestID, "inference.accepted", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID}, nil)
+			for i := 0; i < 4; i++ {
+				seq++
+				sendNodeWS(t, wsConn, seq, sid, msg.RequestID, "inference.delta", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID, "chunk_index": i, "text": "word "}, nil)
+			}
+			last := 3
+			seq++
+			sendNodeWS(t, wsConn, seq, sid, msg.RequestID, "inference.complete", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID, "last_chunk_index": last, "finish_reason": "stop"}, nil)
+		}
+	}()
+
+	// 1. Streaming 4 chunks calls CountOutput ONCE (not 4 times).
+	resp := postJSON(t, &http.Client{}, ts.URL+"/v1/chat/completions", "", keySecret, map[string]any{
+		"model":      testModelID,
+		"max_tokens": 16,
+		"stream":     true,
+		"messages":   []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	resp.Body.Close()
+	if tok.countOutputCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 CountOutput call for 4-chunk stream, got %d", tok.countOutputCalls.Load())
+	}
+
+	// 2. Post-stream tokenizer failure after SSE delivery must NOT issue a 100% free refund.
+	var balBefore types.Money
+	_ = srv.Store.WithReadLock(func(tx *store.Tx) error {
+		balBefore = tx.Accounts[reg.Account.ID].AvailablePiconero
+		return nil
+	})
+	tok.failOutput.Store(true)
+	resp2 := postJSON(t, &http.Client{}, ts.URL+"/v1/chat/completions", "", keySecret, map[string]any{
+		"model":      testModelID,
+		"max_tokens": 16,
+		"stream":     true,
+		"messages":   []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	_, _ = buf.ReadFrom(resp2.Body)
+	resp2.Body.Close()
+	var balAfter types.Money
+	_ = srv.Store.WithReadLock(func(tx *store.Tx) error {
+		balAfter = tx.Accounts[reg.Account.ID].AvailablePiconero
+		return nil
+	})
+	if balAfter >= balBefore {
+		t.Fatalf("expected conservative charge (no 100%% free refund) after SSE delivery; before=%d after=%d", balBefore, balAfter)
+	}
+}
+
+func TestKeyRevocationReturns401AndClearsActiveRequest(t *testing.T) {
+	ts, srv := setupTestServer(t)
+	srv.Tok = verifiedTestTokenizer{}
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	reg, keyID, keySecret := registerAndKey(t, ts, client, "revokemid", "1000000000")
+	_, wsConn, sid := enrollAndConnectNode(t, ts, client, reg.CSRFToken, "rev-node", "e")
+
+	started := make(chan struct{}, 1)
+	go func() {
+		var seq uint32 = 3
+		for {
+			_, raw, err := wsConn.Read(context.Background())
+			if err != nil {
+				return
+			}
+			var msg ws.Envelope
+			if json.Unmarshal(raw, &msg) != nil {
+				continue
+			}
+			if msg.Type == "inference.start" {
+				var p struct {
+					AttemptID string `json:"attempt_id"`
+					LeaseID   string `json:"lease_id"`
+				}
+				_ = json.Unmarshal(msg.Payload, &p)
+				seq++
+				sendNodeWS(t, wsConn, seq, sid, msg.RequestID, "inference.accepted", map[string]any{"attempt_id": p.AttemptID, "lease_id": p.LeaseID}, nil)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	statusCh := make(chan int, 1)
+	go func() {
+		resp := postJSON(t, &http.Client{}, ts.URL+"/v1/chat/completions", "", keySecret, map[string]any{
+			"model":      testModelID,
+			"max_tokens": 16,
+			"stream":     false,
+			"messages":   []map[string]string{{"role": "user", "content": "wait"}},
+		})
+		resp.Body.Close()
+		statusCh <- resp.StatusCode
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for inference.start")
+	}
+
+	// Revoke API key mid-request.
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/keys/"+keyID, nil)
+	delReq.Header.Set("Origin", ts.URL)
+	delReq.Header.Set("X-CSRF-Token", reg.CSRFToken)
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete key status=%d", delResp.StatusCode)
+	}
+
+	select {
+	case code := <-statusCh:
+		if code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on mid-request key revocation (not empty 200 OK), got %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for revoked request to terminate")
+	}
+
+	var activeCount int
+	_ = srv.Store.WithReadLock(func(tx *store.Tx) error {
+		activeCount = len(tx.ActiveRequests)
+		return nil
+	})
+	if activeCount != 0 {
+		t.Fatalf("expected active requests cleared after key revocation, got %d", activeCount)
 	}
 }

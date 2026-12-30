@@ -64,9 +64,10 @@ if sess ~= '' and curSess == sess and seq > 0 and seq <= curSeq then
 end
 
 local existingQuar = redis.call('HGET', rankKey, 'quarantined')
+local releaseQuar = ARGV[20]
 local newRank = ARGV[4]
 local quar = ARGV[8]
-if existingQuar == '1' then
+if existingQuar == '1' and releaseQuar ~= '1' then
   quar = '1'
   newRank = '0'
 end

@@ -332,7 +332,9 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 				if cand.WindowStart.IsZero() && !rec.CreatedAt.IsZero() {
 					cand.WindowStart = rec.CreatedAt.UTC()
 				}
-				cand.Quarantined = cand.Quarantined || rec.Status == "quarantined"
+				if env.EventType != "node.hold_released" {
+					cand.Quarantined = cand.Quarantined || rec.Status == "quarantined"
+				}
 				cand.Revoked = cand.Revoked || rec.RevokedAt != nil
 				if rec.VerifiedCapacityBytes != nil && *rec.VerifiedCapacityBytes > cand.TestedCapacityBytes {
 					cand.TestedCapacityBytes = *rec.VerifiedCapacityBytes
@@ -360,7 +362,7 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 		}
 	}
 
-	var succInc, finInc, hbInc bool
+	var succInc, finInc, hbInc, releaseQuar bool
 	var latSample int64 = -1
 	hbInterval := time.Duration(contracts.HeartbeatIntervalMS) * time.Millisecond
 	if hbInterval <= 0 {
@@ -413,6 +415,9 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 		}
 	case "node.quarantined":
 		cand.Quarantined = true
+	case "node.hold_released":
+		cand.Quarantined = false
+		releaseQuar = true
 	case "node.leave":
 		// Preserve metrics on clean disconnect.
 	}
@@ -448,6 +453,7 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 			boolStr(finInc),
 			strconv.FormatInt(latSample, 10),
 			boolStr(hbInc),
+			boolStr(releaseQuar),
 		).Result()
 		if lErr != nil {
 			return false, rank, lErr
@@ -492,6 +498,8 @@ func (p *Processor) HandleRawEvent(ctx context.Context, topic string, partition 
 				if snap.Quarantined {
 					rec.Status = "quarantined"
 					rec.ActiveSlots = 0
+				} else if releaseQuar && rec.Status == "quarantined" {
+					rec.Status = "offline"
 				}
 				if snap.Benchmarked && snap.TestedCapacityBytes > 0 {
 					capCopy := snap.TestedCapacityBytes

@@ -34,6 +34,7 @@ pub struct InferenceRequest {
     pub temperature: f64,
     pub top_p: f64,
     pub stop: Vec<String>,
+    pub seed: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -409,6 +410,10 @@ impl LlamaServerBackend {
         )
     }
 
+    /// Test-only helper that connects to an unauthenticated local HTTP imitator with
+    /// `require_slot_erase = false`. Production callers MUST use
+    /// [`LlamaServerBackend::start_from_config`] or [`LlamaServerBackend::connect_existing_strict`].
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn connect_existing(endpoint: String, model_id: String) -> Self {
         let (slot_sem, free_slots) = Self::init_slot_pool(LLAMA_MAX_SLOTS);
         Self {
@@ -666,15 +671,29 @@ impl LlamaServerBackend {
             return Ok(());
         }
         let url = format!("{}/slots/{}?action=erase", self.endpoint, slot_id);
-        let mut req = self.client.post(&url).timeout(Duration::from_secs(2));
-        if let Some(sec) = self.api_secret.lock().await.clone() {
-            req = req.bearer_auth(sec);
+        let backoffs_ms: &[u64] = &[50, 100, 150, 250, 350, 500, 600];
+        let mut attempt = 0usize;
+        loop {
+            let mut req = self.client.post(&url).timeout(Duration::from_secs(2));
+            if let Some(sec) = self.api_secret.lock().await.clone() {
+                req = req.bearer_auth(sec);
+            }
+            let resp = req.send().await.context("slot erase HTTP call failed")?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let body = resp.text().await.unwrap_or_default();
+            let is_slot_busy = (status == StatusCode::BAD_REQUEST
+                || status == StatusCode::CONFLICT)
+                && body.to_ascii_lowercase().contains("slot is processing");
+            if is_slot_busy && attempt < backoffs_ms.len() {
+                tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
+                attempt += 1;
+                continue;
+            }
+            bail!("slot erase returned HTTP {} ({})", status, body.trim());
         }
-        let resp = req.send().await.context("slot erase HTTP call failed")?;
-        if !resp.status().is_success() {
-            bail!("slot erase returned HTTP {}", resp.status());
-        }
-        Ok(())
     }
 
     pub async fn kill_child(&self) {
@@ -998,7 +1017,7 @@ impl InferenceBackend for LlamaServerBackend {
         let slot_id = slot_guard.slot_id;
 
         // B5: Enforce cache_prompt=false and feed exact server-verified input_token_ids (or dev-tokenized IDs when explicitly enabled)
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "prompt": prompt_tokens,
             "n_predict": req.max_tokens,
             "temperature": req.temperature,
@@ -1008,6 +1027,11 @@ impl InferenceBackend for LlamaServerBackend {
             "cache_prompt": false,
             "id_slot": slot_id,
         });
+        if let Some(seed) = req.seed {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("seed".to_string(), serde_json::json!(seed));
+            }
+        }
         let mut post = self
             .client
             .post(format!("{}/completion", self.endpoint))
@@ -1021,6 +1045,7 @@ impl InferenceBackend for LlamaServerBackend {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
                     let status = r.status();
+                    drop(r);
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1074,6 +1099,7 @@ impl InferenceBackend for LlamaServerBackend {
                 .content_length()
                 .is_some_and(|len| len as usize > MAX_JSON_RESPONSE_BYTES)
             {
+                drop(resp);
                 if self
                     .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                     .await
@@ -1108,6 +1134,7 @@ impl InferenceBackend for LlamaServerBackend {
                     }
                 },
                 _ = wait_cancelled(&mut cancel_rx) => {
+                    // `resp.text()` future owns `resp` and was dropped by select! before cleanup runs.
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1223,6 +1250,7 @@ impl InferenceBackend for LlamaServerBackend {
                     None => break,
                 },
                 _ = wait_cancelled(&mut cancel_rx) => {
+                    drop(stream);
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1236,6 +1264,7 @@ impl InferenceBackend for LlamaServerBackend {
             let bytes = match item {
                 Ok(b) => b,
                 Err(_) => {
+                    drop(stream);
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1252,6 +1281,7 @@ impl InferenceBackend for LlamaServerBackend {
                 }
             };
             if raw_buf.len() + buf.len() + bytes.len() > MAX_SSE_BUFFER_BYTES {
+                drop(stream);
                 if self
                     .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                     .await
@@ -1279,6 +1309,7 @@ impl InferenceBackend for LlamaServerBackend {
                     continue;
                 }
                 let Some(rest) = line.strip_prefix("data:") else {
+                    drop(stream);
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1295,6 +1326,7 @@ impl InferenceBackend for LlamaServerBackend {
                 };
                 let rest = rest.trim();
                 if rest == "[DONE]" {
+                    drop(stream);
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1313,6 +1345,7 @@ impl InferenceBackend for LlamaServerBackend {
                 let v = match serde_json::from_str::<serde_json::Value>(rest) {
                     Ok(v) => v,
                     Err(_) => {
+                        drop(stream);
                         if self
                             .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                             .await
@@ -1329,6 +1362,7 @@ impl InferenceBackend for LlamaServerBackend {
                     }
                 };
                 if extract_error_message(&v).is_some() {
+                    drop(stream);
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1345,6 +1379,7 @@ impl InferenceBackend for LlamaServerBackend {
                 }
                 if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
                     if !c.is_empty() && tx.send(BackendChunk::Delta(c.to_string())).await.is_err() {
+                        drop(stream);
                         if self
                             .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                             .await
@@ -1356,6 +1391,7 @@ impl InferenceBackend for LlamaServerBackend {
                     }
                 }
                 if v.get("stop").and_then(|x| x.as_bool()) == Some(true) {
+                    drop(stream);
                     if self
                         .handle_slot_cleanup_with_gen(slot_id, observed_gen)
                         .await
@@ -1379,6 +1415,7 @@ impl InferenceBackend for LlamaServerBackend {
                 }
             }
         }
+        drop(stream);
         if self
             .handle_slot_cleanup_with_gen(slot_id, observed_gen)
             .await
@@ -1499,6 +1536,7 @@ mod tests {
                 temperature: 0.7,
                 top_p: 1.0,
                 stop: vec![],
+                seed: None,
             },
             tx,
         )
@@ -1528,6 +1566,7 @@ mod tests {
                 temperature: 0.7,
                 top_p: 1.0,
                 stop: vec![],
+                seed: None,
             },
             tx2,
         )
@@ -1632,6 +1671,7 @@ mod tests {
             temperature: 0.7,
             top_p: 1.0,
             stop: vec![],
+            seed: None,
         };
 
         // Start slot 0 cancellable request
@@ -1741,6 +1781,7 @@ mod tests {
             temperature: 0.7,
             top_p: 1.0,
             stop: vec![],
+            seed: None,
         };
 
         // 1. Endpoint without api_key fails closed
@@ -1838,6 +1879,116 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FOUND);
         assert!(!redir_hit.load(Ordering::SeqCst));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_erase_slot_retries_on_processing_and_forwards_seed() {
+        let erase_calls = Arc::new(AtomicU32::new(0));
+        let seen_seed = Arc::new(StdMutex::new(None::<i64>));
+        let stream_closed_before_erase = Arc::new(AtomicBool::new(false));
+        let stream_active = Arc::new(AtomicBool::new(false));
+
+        let ec = erase_calls.clone();
+        let ss = seen_seed.clone();
+        let scbe = stream_closed_before_erase.clone();
+        let sa = stream_active.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let ec = ec.clone();
+                let ss = ss.clone();
+                let scbe = scbe.clone();
+                let sa = sa.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.starts_with("POST /completion ") {
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            let body = &req[idx + 4..];
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                                *ss.lock().unwrap() = v.get("seed").and_then(|x| x.as_i64());
+                            }
+                        }
+                        sa.store(true, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"tokens_predicted\":1}\n\n",
+                            )
+                            .await;
+                        let _ = s.shutdown().await;
+                        sa.store(false, Ordering::SeqCst);
+                    } else if req.starts_with("POST /slots/") {
+                        if !sa.load(Ordering::SeqCst) {
+                            scbe.store(true, Ordering::SeqCst);
+                        }
+                        let attempt = ec.fetch_add(1, Ordering::SeqCst);
+                        if attempt < 2 {
+                            let body = r#"{"error":{"message":"Slot is processing"}}"#;
+                            let code = if attempt == 0 {
+                                "400 Bad Request"
+                            } else {
+                                "409 Conflict"
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                code,
+                                body.len(),
+                                body
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let bk = LlamaServerBackend::connect_existing_strict(
+            format!("http://{addr}"),
+            "cordova-chat-small-v1".into(),
+            "sec".into(),
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        bk.generate(
+            InferenceRequest {
+                model_id: "cordova-chat-small-v1".into(),
+                input_token_ids: vec![1, 2],
+                tokenization_verified: true,
+                dev_messages: vec![],
+                max_tokens: 8,
+                temperature: 0.0,
+                top_p: 1.0,
+                stop: vec![],
+                seed: Some(424242),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let mut saw_done = false;
+        while let Some(c) = rx.recv().await {
+            if matches!(c, BackendChunk::Done { .. }) {
+                saw_done = true;
+            }
+        }
+        assert!(saw_done);
+        assert!(!bk.is_quarantined());
+        assert_eq!(erase_calls.load(Ordering::SeqCst), 3);
+        assert!(stream_closed_before_erase.load(Ordering::SeqCst));
+        assert_eq!(*seen_seed.lock().unwrap(), Some(424242));
         srv.abort();
     }
 }
