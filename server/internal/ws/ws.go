@@ -255,6 +255,7 @@ func (nc *nodeConn) close(code websocket.StatusCode, reason string) {
 		close(nc.closed)
 		if nc.conn != nil {
 			_ = nc.conn.Close(code, reason)
+			_ = nc.conn.CloseNow()
 		}
 		nc.attempts.Range(func(k, v any) bool {
 			att := v.(*activeAttempt)

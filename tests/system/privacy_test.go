@@ -117,6 +117,7 @@ func TestEndToEndPrivacySentinel(t *testing.T) {
 			}, nil)
 			send("inference.complete", reqID, map[string]any{
 				"attempt_id": attemptID, "lease_id": leaseID, "finish_reason": "stop",
+				"last_chunk_index":     0,
 				"claimed_input_tokens": 15, "claimed_output_tokens": honestOutTok,
 			}, nil)
 		}

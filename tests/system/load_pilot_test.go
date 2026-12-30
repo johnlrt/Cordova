@@ -177,6 +177,7 @@ func TestLoadPilot100SocketsAnd20Streams(t *testing.T) {
 		}
 		send("inference.complete", reqID, map[string]any{
 			"attempt_id": attemptID, "lease_id": leaseID, "finish_reason": "stop",
+			"last_chunk_index":     0,
 			"claimed_input_tokens": 5, "claimed_output_tokens": 1,
 		}, nil)
 	}
