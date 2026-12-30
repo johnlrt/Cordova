@@ -606,15 +606,20 @@ func (r *Router) adjustNodeActiveSlots(ctx context.Context, nodeID, modelID stri
 	_ = store.UpdateNodeHeartbeat(ctx, r.store, nodeID, func(rec *store.NodeRecord) {
 		var total int
 		matched := false
-		for i := range rec.Models {
-			if rec.Models[i].ModelID == modelID {
-				matched = true
-				rec.Models[i].ActiveSlots += delta
-				if rec.Models[i].ActiveSlots < 0 {
-					rec.Models[i].ActiveSlots = 0
+		if len(rec.Models) > 0 {
+			models := make([]types.NodeModel, len(rec.Models))
+			copy(models, rec.Models)
+			for i := range models {
+				if models[i].ModelID == modelID {
+					matched = true
+					models[i].ActiveSlots += delta
+					if models[i].ActiveSlots < 0 {
+						models[i].ActiveSlots = 0
+					}
 				}
+				total += models[i].ActiveSlots
 			}
-			total += rec.Models[i].ActiveSlots
+			rec.Models = models
 		}
 		if matched {
 			rec.ActiveSlots = total
@@ -647,8 +652,13 @@ func (r *Router) clearNodeActiveSlots(ctx context.Context, nodeID string) {
 	}
 	_ = store.UpdateNodeHeartbeat(ctx, r.store, nodeID, func(rec *store.NodeRecord) {
 		rec.ActiveSlots = 0
-		for i := range rec.Models {
-			rec.Models[i].ActiveSlots = 0
+		if len(rec.Models) > 0 {
+			models := make([]types.NodeModel, len(rec.Models))
+			copy(models, rec.Models)
+			for i := range models {
+				models[i].ActiveSlots = 0
+			}
+			rec.Models = models
 		}
 	})
 }
@@ -683,7 +693,7 @@ func (r *Router) onNodeStateChange(nodeID, sessionID, ownerID, status string, mo
 				if rec.LatencyMS != nil && *rec.LatencyMS > 0 {
 					p50MS = clampLatencyMS(*rec.LatencyMS)
 				}
-				storeModels = rec.Models
+				storeModels = append([]types.NodeModel(nil), rec.Models...)
 			}
 		}
 	}

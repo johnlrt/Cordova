@@ -176,6 +176,10 @@ services:
       - ${CORDOVA_SECRETS_DIR:-/run/secrets}/redis_password_projections:/run/secrets/redis_password_projections:ro
       - ${CORDOVA_SECRETS_DIR:-/run/secrets}/kafka_sasl_password_projections:/run/secrets/kafka_sasl_password_projections:ro
 
+  alertmanager:
+    volumes:
+      - ${CORDOVA_SECRETS_DIR:?CORDOVA_SECRETS_DIR required}/alertmanager_webhook_url:/run/secrets/alertmanager_webhook_url:ro
+
   backup:
     image: ${GHCR_REGISTRY:-ghcr.io/cordova}/cordova-backup@sha256:${CORDOVA_BACKUP_SHA256:?CORDOVA_BACKUP_SHA256 required}
     environment:

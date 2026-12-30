@@ -839,6 +839,17 @@ if [ "$HOST_ROLE" = "primary" ] || [ "$HOST_ROLE" = "both" ]; then
   write_monero_rpc_conf
   write_secret_hex "$SECRETS_DIR/payments_metadata_key" 32
   write_secret_hex "$SECRETS_DIR/restic_password" 24
+  if should_write "$SECRETS_DIR/alertmanager_webhook_url"; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      log "DRY-RUN write placeholder secret (0600): $SECRETS_DIR/alertmanager_webhook_url"
+    else
+      printf '%s\n' 'https://alerts.example.invalid/cordova-webhook-unconfigured' > "$SECRETS_DIR/alertmanager_webhook_url"
+      chmod 0600 "$SECRETS_DIR/alertmanager_webhook_url"
+      log "CREATE placeholder secret (0600): $SECRETS_DIR/alertmanager_webhook_url"
+    fi
+  else
+    log "KEEP secret: $SECRETS_DIR/alertmanager_webhook_url"
+  fi
 else
   # Replica role still needs its replication/ACL secret (copy real value from primary in 2-host setup)
   write_secret_hex "$SECRETS_DIR/redis_password_server" 24
@@ -939,6 +950,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" -eq 0 ]; 
   if [ "$HOST_ROLE" = "primary" ] || [ "$HOST_ROLE" = "both" ]; then
     chown 1000:1000 "$KAFKA_TLS_DIR/broker.key" "$KAFKA_TLS_DIR/kafka.keystore.p12" "$KAFKA_TLS_DIR/kafka.truststore.p12" "$KAFKA_TLS_DIR/kafka_creds.properties" "$KAFKA_TLS_DIR/kafka_jaas.conf" "$SECRETS_DIR/monero-wallet-rpc.conf" 2>/dev/null || true
     chown 101:101 "$NGINX_TLS_DIR/server.key" 2>/dev/null || true
+    chown 65534:65534 "$SECRETS_DIR/alertmanager_webhook_url" 2>/dev/null || true
     for ksvc in server event-publisher ranker projections; do
       chown 10001:10001 "$KAFKA_TLS_DIR/clients/${ksvc}.key" 2>/dev/null || true
     done
@@ -959,7 +971,7 @@ log ""
 log "=== Operator Notes ==="
 log "- Container UID ownership reminder for Linux bind mounts:"
 log "    redis (999:999), kafka (1000:1000), monero-wallet-rpc (1000:1000),"
-log "    nginx (101:101), server/payments/publisher/ranker/projections/backup (10001:10001)."
+log "    nginx (101:101), alertmanager (65534:65534), server/payments/publisher/ranker/projections/backup (10001:10001)."
 log "- Keep secrets/env/keys strictly outside git. Never set MONERO_NETWORK=mainnet on staging."
 log "- Replace COLD_ATTESTATION_PUBKEY_HEX, GHCR_REGISTRY, CORDOVA_IMAGE_SHA256, LLAMA_SERVER_BIN, and RESTIC_REPOSITORY in $ENV_FILE before starting services."
 log "- For Kafka SCRAM-SHA-256 users (cordova-broker, cordova-publisher, cordova-ranker, cordova-projections) and ACLs, see docs/staging-checklist.md."

@@ -141,7 +141,7 @@ func seedAndConnectNode(
 			SecretVersion:   1,
 			Rank:            &rCopy,
 			LatencyMS:       &lCopy,
-			Models:          models,
+			Models:          append([]types.NodeModel(nil), models...),
 			Status:          "offline",
 			LastBenchmarkAt: func() *time.Time { t := st.Now().UTC(); return &t }(),
 			CreatedAt:       st.Now(),

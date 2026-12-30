@@ -10,6 +10,7 @@ for cf in infra/compose*.yaml; do
   BAD_PORTS="$(grep -E '6379:|9092:|18082:|18081:' "$cf" || true)"
   if [ -n "$BAD_PORTS" ]; then
     if [ "$cf" = "infra/compose.prod.yaml" ]; then
+      # shellcheck disable=SC2016
       BAD_PORTS="$(printf '%s\n' "$BAD_PORTS" | grep -vF '${REDIS_REPLICA_BIND_IP:?REDIS_REPLICA_BIND_IP required for off-host replica}:6379:6379' || true)"
     fi
     if [ -n "$BAD_PORTS" ]; then
