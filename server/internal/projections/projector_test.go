@@ -87,9 +87,10 @@ func TestProjectorUsageAnalyticsPrecisionAndOffsetDedupe(t *testing.T) {
 	}
 
 	// Verify live:<account> stream exists and has WRONGTYPE-free XRANGE entries
+	// (2 usage + 2 billing live events for the 2 non-zero charge events per GOL-L2).
 	liveEntries, err := rdb.XRange(ctx, prefix+"live:acc-1", "-", "+").Result()
-	if err != nil || len(liveEntries) != 2 {
-		t.Fatalf("expected 2 entries in live:acc-1 stream, got %d err=%v", len(liveEntries), err)
+	if err != nil || len(liveEntries) != 4 {
+		t.Fatalf("expected 4 entries (2 usage + 2 billing) in live:acc-1 stream, got %d err=%v", len(liveEntries), err)
 	}
 
 	// 2. OccurredAt determines hour bucket even when consumer clock lags 4 days behind (LOG-H10).

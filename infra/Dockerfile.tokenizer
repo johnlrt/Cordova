@@ -8,6 +8,8 @@ RUN CGO_ENABLED=0 go build -o /cordova-tokenizer ./cmd/tokenizer
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS llama-builder
 ARG LLAMA_CPP_COMMIT=5dbb191752a217f1269217fbaa3cb71b811da5d8
+SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
+# hadolint ignore=DL3018
 RUN apk add --no-cache \
       build-base \
       cmake \
@@ -30,6 +32,7 @@ RUN apk add --no-cache \
  && cp "$(find /build/bin -type f -name 'llama-server' | head -n 1)" /llama-server
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+# hadolint ignore=DL3018
 RUN apk upgrade --no-cache \
  && apk add --no-cache libstdc++ libgcc libgomp \
  && adduser -D -u 10001 cordova \
