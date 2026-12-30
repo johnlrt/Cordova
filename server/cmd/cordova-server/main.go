@@ -353,6 +353,9 @@ func main() {
 
 	hub := ws.NewHub(st, authCfg, catalog, bus)
 	hub.SetCatalogVersion(catalogVersion)
+	if devMode && devPassthrough {
+		hub.SetDevAllowUnverifiedHeartbeatLoaded(true)
+	}
 	catalogManifests, err := configureCatalogManifests(
 		catalogManifestsFile,
 		catalogPubKeyHex,

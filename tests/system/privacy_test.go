@@ -126,13 +126,13 @@ func TestEndToEndPrivacySentinel(t *testing.T) {
 	mode = "success"
 	code, body, _ := doChatCompletion(t, baseURL, apiKey, true, promptSentinel)
 	if code != 200 || !strings.Contains(body, outputSentinel) {
-		t.Fatalf("streaming chat unexpected status=%d", code)
+		t.Fatalf("streaming chat unexpected status=%d body=%s server_logs:\n%s", code, body, srvProc.out.String())
 	}
 
 	// 2. Non-streaming success path
 	code, body, _ = doChatCompletion(t, baseURL, apiKey, false, promptSentinel+" nonstream")
 	if code != 200 || !strings.Contains(body, outputSentinel) {
-		t.Fatalf("non-streaming chat unexpected status=%d", code)
+		t.Fatalf("non-streaming chat unexpected status=%d body=%s server_logs:\n%s", code, body, srvProc.out.String())
 	}
 
 	// 3. Client cancel mid-stream

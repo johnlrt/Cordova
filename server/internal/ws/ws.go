@@ -403,23 +403,24 @@ func (lc *liveClient) sendEnvelope(ctx context.Context, msgType string, reqID *s
 }
 
 type Hub struct {
-	store             store.Store
-	authCfg           *auth.Config
-	bus               events.Bus
-	catalog           []types.Model
-	catalogManifests  []contracts.CatalogManifest
-	catalogVer        string
-	modelPins         map[string]tokenizer.ModelPin
-	tok               tokenizer.Tokenizer
-	benchEval         BenchmarkEvaluator
-	MaxConnAge        time.Duration
-	nodesMu           sync.RWMutex
-	nodes             map[string]*nodeConn
-	onNodeStateChange NodeStateCallback
-	liveMu            sync.RWMutex
-	liveClients       map[string]map[*liveClient]struct{} // accountID -> set
-	autoBenchMu       sync.Mutex
-	autoBenchLast     map[string]time.Time
+	store                       store.Store
+	authCfg                     *auth.Config
+	bus                         events.Bus
+	catalog                     []types.Model
+	catalogManifests            []contracts.CatalogManifest
+	catalogVer                  string
+	modelPins                   map[string]tokenizer.ModelPin
+	tok                         tokenizer.Tokenizer
+	benchEval                   BenchmarkEvaluator
+	devAllowUnverifiedHeartbeat bool
+	MaxConnAge                  time.Duration
+	nodesMu                     sync.RWMutex
+	nodes                       map[string]*nodeConn
+	onNodeStateChange           NodeStateCallback
+	liveMu                      sync.RWMutex
+	liveClients                 map[string]map[*liveClient]struct{} // accountID -> set
+	autoBenchMu                 sync.Mutex
+	autoBenchLast               map[string]time.Time
 }
 
 func NewHub(st store.Store, authCfg *auth.Config, catalog []types.Model, bus ...events.Bus) *Hub {
@@ -446,6 +447,21 @@ func (h *Hub) SetCatalogVersion(ver string) {
 	h.nodesMu.Lock()
 	h.catalogVer = strings.TrimSpace(ver)
 	h.nodesMu.Unlock()
+}
+
+// SetDevAllowUnverifiedHeartbeatLoaded enables accepting state:"loaded" in heartbeat
+// without a prior model.ready frame. Strictly for DEV_MODE=1 && DEV_PASSTHROUGH_MESSAGES=1
+// mock-node smoke runs; forbidden in production.
+func (h *Hub) SetDevAllowUnverifiedHeartbeatLoaded(allow bool) {
+	h.nodesMu.Lock()
+	h.devAllowUnverifiedHeartbeat = allow
+	h.nodesMu.Unlock()
+}
+
+func (h *Hub) allowsUnverifiedHeartbeatLoaded() bool {
+	h.nodesMu.RLock()
+	defer h.nodesMu.RUnlock()
+	return h.devAllowUnverifiedHeartbeat
 }
 
 func (h *Hub) catalogVersion() string {
@@ -578,9 +594,14 @@ func (h *Hub) sanitizeHeartbeatModelsForSession(nc *nodeConn, existing []types.N
 		}
 		seen[m.ModelID] = true
 		prev, had := byID[m.ModelID]
-		// Forbid transitioning or claiming "loaded" via heartbeat unless verified by model.ready in this session.
+		// Forbid transitioning or claiming "loaded" via heartbeat unless verified by model.ready in this session
+		// (or explicitly opted-in for DEV_MODE=1 && DEV_PASSTHROUGH_MESSAGES=1 mock smoke runs).
 		if m.State == "loaded" && (nc == nil || !nc.isModelVerified(m.ModelID)) {
-			m.State = "on_disk"
+			if nc != nil && h.allowsUnverifiedHeartbeatLoaded() {
+				nc.markModelVerified(m.ModelID)
+			} else {
+				m.State = "on_disk"
+			}
 		}
 		// Never trust heartbeat to inflate MaxSlots above server-calibrated bound or forge ActiveSlots/VerifiedCapacityBytes.
 		maxSlots := 1
