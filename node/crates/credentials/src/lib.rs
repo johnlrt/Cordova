@@ -280,6 +280,7 @@ fn apply_windows_owner_only_acl(target: &Path, is_dir: bool) -> Result<()> {
 
 fn write_restricted_file(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
+        #[cfg(windows)]
         let parent_existed = parent.exists();
         fs::create_dir_all(parent)?;
         #[cfg(unix)]

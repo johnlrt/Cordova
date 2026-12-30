@@ -503,6 +503,15 @@ func connectMockNodeErr(parentCtx context.Context, baseURL, nodeID, nodeSecret s
 		return env.Type
 	}
 
+	sendFrame("model.ready", nil, map[string]any{
+		"model_id":                "cordova-chat-small-v1",
+		"command_id":              uuid.NewString(),
+		"artifact_sha256":         strings.Repeat("b", 64),
+		"tokenizer_sha256":        strings.Repeat("c", 64),
+		"template_sha256":         strings.Repeat("d", 64),
+		"max_slots":               4,
+		"verified_capacity_bytes": uint64(8_000_000_000),
+	}, nil)
 	models := []map[string]any{{
 		"model_id": "cordova-chat-small-v1", "state": "loaded", "max_slots": 4, "active_slots": 0,
 	}}
