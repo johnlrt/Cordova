@@ -1,9 +1,0 @@
-# Local LAN-demo override for 3-PC Wi-Fi hotspot / LAN testing.
-# Intended for use together with infra/compose.yaml and infra/compose.dev.yaml:
-#   docker compose -f infra/compose.yaml -f infra/compose.dev.yaml -f infra/compose.lan.yaml up -d
-# Replaces nginx's default 127.0.0.1:8443:8443 binding so external LAN nodes and
-# clients can connect to the gateway over the host's hotspot/LAN IP on port 8443.
-services:
-  nginx:
-    ports: !override
-      - "0.0.0.0:8443:8443"
