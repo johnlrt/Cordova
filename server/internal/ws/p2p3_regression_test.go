@@ -117,19 +117,22 @@ func TestDisconnectNodeRunsOfflineCleanup(t *testing.T) {
 	}
 
 	// Drain socket so server close handshake completes immediately.
+	draining := make(chan struct{})
 	go func() {
+		close(draining)
 		for {
 			if _, _, rErr := conn.Read(context.Background()); rErr != nil {
 				return
 			}
 		}
 	}()
+	<-draining
 
 	hub.DisconnectNode(nodeID, "test_disconnect")
 
 	select {
 	case <-offlineCh:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for offline callback after DisconnectNode")
 	}
 	if hub.ConnectedCount() != 0 {

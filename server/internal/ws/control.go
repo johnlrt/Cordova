@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"sync"
@@ -773,7 +774,7 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 		}
 
 		if ev := h.benchmarkEvaluator(); ev != nil {
-			_, _ = ev.EvaluateBenchmark(context.Background(), BenchmarkEvalInput{
+			if _, evErr := ev.EvaluateBenchmark(context.Background(), BenchmarkEvalInput{
 				BenchmarkID:           p.BenchmarkID,
 				NodeID:                nc.nodeID,
 				ModelID:               bench.modelID,
@@ -786,7 +787,9 @@ func (h *Hub) handleControlMessage(nc *nodeConn, msg *Envelope) bool {
 				ReportedPeakVRAMBytes: p.ReportedPeakVRAMBytes,
 				EstimatedPerSlotBytes: h.estimatedPerSlotBytes(bench.modelID),
 				SlotOutputs:           slotOutputs,
-			})
+			}); evErr != nil {
+				log.Printf("benchmark evaluation failed: node_id=%s benchmark_id=%s err=%v", nc.nodeID, p.BenchmarkID, evErr)
+			}
 			_ = h.store.WithLock(func(tx *store.Tx) error {
 				if rec, ok := tx.Nodes[nc.nodeID]; ok {
 					rec.LastSeenAt = &now

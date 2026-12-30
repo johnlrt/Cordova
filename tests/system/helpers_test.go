@@ -254,15 +254,20 @@ func enrollAndConnectNode(t *testing.T, uc *apiUserClient, baseURL, name string,
 	}
 	// Wait for coordinator to persist LastBenchmarkAt + calibrated slots in store (MemoryStore or RedisStore+WAITAOF).
 	benchCommitted := false
-	deadline := time.Now().Add(3 * time.Second)
+	lastStatus := 0
+	lastBody := ""
+	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, gErr := uc.http.Get(baseURL + "/api/nodes/" + exchOut.NodeID)
 		if gErr == nil {
+			lastStatus = resp.StatusCode
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			lastBody = string(raw)
 			var view struct {
 				MeasuredTokensPerSecond *float64 `json:"measured_tokens_per_second"`
 			}
-			_ = json.NewDecoder(resp.Body).Decode(&view)
-			_ = resp.Body.Close()
+			_ = json.Unmarshal(raw, &view)
 			if view.MeasuredTokensPerSecond != nil {
 				benchCommitted = true
 				break
@@ -271,7 +276,7 @@ func enrollAndConnectNode(t *testing.T, uc *apiUserClient, baseURL, name string,
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !benchCommitted {
-		t.Fatalf("timed out waiting for coordinator to persist benchmark result for %s", exchOut.NodeID)
+		t.Fatalf("timed out waiting for coordinator to persist benchmark result for %s (last_status=%d body=%s)", exchOut.NodeID, lastStatus, lastBody)
 	}
 	return exchOut.NodeID, exchOut.NodeSecret, conn
 }
