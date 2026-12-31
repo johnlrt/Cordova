@@ -44,7 +44,7 @@ jobs:
             llama_bin: llama-server.exe
             native_test: true
           - target: x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             os: macos
             arch: x86_64
             ext: tar.gz
@@ -52,7 +52,7 @@ jobs:
             llama_bin: llama-server
             native_test: false
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             os: macos
             arch: aarch64
             ext: tar.gz
@@ -94,6 +94,7 @@ jobs:
                   -DLLAMA_BUILD_EXAMPLES=OFF \
                   -DLLAMA_CURL=OFF \
                   -DGGML_NATIVE=OFF \
+                  -DGGML_OPENMP=OFF \
                   -DBUILD_SHARED_LIBS=OFF
                 cmake --build /build --target llama-server -j 4
                 BIN_FOUND="$(find /build/bin -type f -name llama-server | head -n 1)"
