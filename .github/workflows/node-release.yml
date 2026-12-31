@@ -93,6 +93,7 @@ jobs:
                   -DLLAMA_BUILD_TESTS=OFF \
                   -DLLAMA_BUILD_EXAMPLES=OFF \
                   -DLLAMA_CURL=OFF \
+                  -DLLAMA_OPENSSL=OFF \
                   -DGGML_NATIVE=OFF \
                   -DGGML_OPENMP=OFF \
                   -DBUILD_SHARED_LIBS=OFF
@@ -110,6 +111,7 @@ jobs:
               -DLLAMA_BUILD_TESTS=OFF
               -DLLAMA_BUILD_EXAMPLES=OFF
               -DLLAMA_CURL=OFF
+              -DLLAMA_OPENSSL=OFF
               -DGGML_NATIVE=OFF
               -DBUILD_SHARED_LIBS=OFF
             )
