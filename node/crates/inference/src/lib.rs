@@ -375,6 +375,7 @@ pub struct LlamaServerBackend {
     client: Client,
     api_secret: Mutex<Option<String>>,
     managed_spec: Option<(PathBuf, PathBuf, u16, Duration)>,
+    slot_save_dir: Option<PathBuf>,
     child: Mutex<Option<Child>>,
     respawn_lock: Mutex<()>,
     child_generation: Arc<AtomicU64>,
@@ -385,6 +386,27 @@ pub struct LlamaServerBackend {
     active_slots: Arc<AtomicU32>,
     slot_sem: Arc<Semaphore>,
     free_slots: Arc<StdMutex<Vec<u32>>>,
+}
+
+impl Drop for LlamaServerBackend {
+    fn drop(&mut self) {
+        if let Some(dir) = self.slot_save_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn create_slot_save_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("cordova-llama-slots-{}", generate_api_secret()));
+    std::fs::create_dir(&dir)
+        .with_context(|| format!("create llama slot-save-path dir {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    }
+    Ok(dir)
 }
 
 fn generate_api_secret() -> String {
@@ -422,6 +444,7 @@ impl LlamaServerBackend {
             client: build_loopback_client().expect("build loopback HTTP client"),
             api_secret: Mutex::new(None),
             managed_spec: None,
+            slot_save_dir: None,
             child: Mutex::new(None),
             respawn_lock: Mutex::new(()),
             child_generation: Arc::new(AtomicU64::new(0)),
@@ -453,6 +476,7 @@ impl LlamaServerBackend {
             client: build_loopback_client().expect("build loopback HTTP client"),
             api_secret: Mutex::new(Some(api_secret)),
             managed_spec: None,
+            slot_save_dir: None,
             child: Mutex::new(None),
             respawn_lock: Mutex::new(()),
             child_generation: Arc::new(AtomicU64::new(0)),
@@ -508,8 +532,21 @@ impl LlamaServerBackend {
                     *port
                 };
 
-                let child =
-                    Self::spawn_process(bin_path, model_path, actual_port, &api_secret, max_slots)?;
+                let slot_save_dir = create_slot_save_dir()?;
+                let child = match Self::spawn_process(
+                    bin_path,
+                    model_path,
+                    actual_port,
+                    &api_secret,
+                    max_slots,
+                    &slot_save_dir,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&slot_save_dir);
+                        return Err(e);
+                    }
+                };
                 let (slot_sem, free_slots) = Self::init_slot_pool(max_slots);
                 let bk = Self {
                     endpoint: format!("http://127.0.0.1:{}", actual_port),
@@ -522,6 +559,7 @@ impl LlamaServerBackend {
                         actual_port,
                         cfg.ready_timeout,
                     )),
+                    slot_save_dir: Some(slot_save_dir),
                     child: Mutex::new(Some(child)),
                     respawn_lock: Mutex::new(()),
                     child_generation: Arc::new(AtomicU64::new(1)),
@@ -545,6 +583,7 @@ impl LlamaServerBackend {
         port: u16,
         api_secret: &str,
         max_slots: u32,
+        slot_save_dir: &Path,
     ) -> Result<Child> {
         let mut cmd = Command::new(bin_path);
         cmd.arg("-m")
@@ -556,6 +595,8 @@ impl LlamaServerBackend {
             .arg("--parallel")
             .arg(max_slots.max(1).to_string())
             .arg("--slots")
+            .arg("--slot-save-path")
+            .arg(slot_save_dir)
             .arg("--cache-reuse")
             .arg("0")
             .arg("--no-webui")
@@ -730,8 +771,24 @@ impl LlamaServerBackend {
                 self.kill_child().await;
                 let new_secret = generate_api_secret();
                 *self.api_secret.lock().await = Some(new_secret.clone());
-                match Self::spawn_process(bin_path, model_path, *port, &new_secret, self.max_slots)
-                {
+                let slot_dir = match self.slot_save_dir.clone() {
+                    Some(d) => {
+                        if !d.exists() {
+                            std::fs::create_dir_all(&d)
+                                .context("recreate llama slot-save-path directory")?;
+                        }
+                        d
+                    }
+                    None => create_slot_save_dir()?,
+                };
+                match Self::spawn_process(
+                    bin_path,
+                    model_path,
+                    *port,
+                    &new_secret,
+                    self.max_slots,
+                    &slot_dir,
+                ) {
                     Ok(new_child) => {
                         *self.child.lock().await = Some(new_child);
                         if let Err(re) = self.wait_until_ready(*ready_timeout, true).await {

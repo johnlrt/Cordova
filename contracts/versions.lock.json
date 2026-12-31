@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-13T18:00:00Z",
+  "updated_at": "2026-12-31T09:00:00Z",
   "toolchains": {
     "go": {
       "version": "1.27.5",
@@ -48,10 +48,10 @@
       "input_rate_piconero_per_million": "10000000000",
       "output_rate_piconero_per_million": "20000000000",
       "owner_share_bps": 8000,
-      "artifact_sha256": null,
-      "tokenizer_sha256": null,
-      "template_sha256": null,
-      "verification_status": "pending_operator_artifact"
+      "artifact_sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+      "tokenizer_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+      "template_sha256": "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f",
+      "verification_status": "verified_operator_artifact"
     }
   ]
 }

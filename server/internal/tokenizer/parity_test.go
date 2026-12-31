@@ -111,7 +111,7 @@ func main() {
 		_ = os.WriteFile(filepath.Join(stateDir, "pid-"+strconv.Itoa(os.Getpid())+".meta"), []byte(meta), 0o600)
 	}
 	effectiveKey := os.Getenv("LLAMA_API_KEY")
-	if *cacheReuse != 0 || !*noWebUI || !*slots || !*logDisable || *slotSave != "" || *apiKey != "" || effectiveKey == "" {
+	if *cacheReuse != 0 || !*noWebUI || !*slots || !*logDisable || *slotSave == "" || *apiKey != "" || effectiveKey == "" {
 		os.Exit(2)
 	}
 

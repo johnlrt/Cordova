@@ -129,6 +129,7 @@ type childProc struct {
 	cmd     *exec.Cmd
 	baseURL string
 	apiKey  string
+	slotDir string
 	doneCh  chan struct{}
 }
 
@@ -632,6 +633,11 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 	}
 	apiKey := hex.EncodeToString(keyBytes)
 
+	slotDir, err := os.MkdirTemp("", "cordova-tok-slots-*")
+	if err != nil {
+		return nil, err
+	}
+
 	args := []string{
 		"--model", mm.spec.GGUFPath,
 		"--host", "127.0.0.1",
@@ -640,6 +646,7 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 		"--parallel", strconv.Itoa(len(mm.slotBusy)),
 		"--cache-reuse", "0",
 		"--slots",
+		"--slot-save-path", slotDir,
 		"--log-disable",
 		"--no-webui",
 	}
@@ -650,6 +657,7 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 	configureChildProcAttr(cmd)
 
 	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(slotDir)
 		return nil, err
 	}
 
@@ -658,6 +666,7 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 		cmd:     cmd,
 		baseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
 		apiKey:  apiKey,
+		slotDir: slotDir,
 		doneCh:  make(chan struct{}),
 	}
 	go func() {
@@ -673,6 +682,9 @@ func (mm *managedModel) spawnChildLocked(ctx context.Context) (*childProc, error
 	for {
 		select {
 		case <-proc.doneCh:
+			if proc.slotDir != "" {
+				_ = os.RemoveAll(proc.slotDir)
+			}
 			return nil, fmt.Errorf("llama-server exited during startup")
 		case <-waitCtx.Done():
 			killChildProcess(proc)
